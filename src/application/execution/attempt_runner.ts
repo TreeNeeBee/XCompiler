@@ -29,7 +29,6 @@ import {
   buildDownstreamContextSnippet,
   computeIncrementalAllowedWrites,
   computeStepAllowedWrites,
-  ownedAffectedArtifacts,
   stepContextChars,
 } from './execution_context.js';
 import { earlierPhaseTestOwners } from './earlier_phase_test_owners.js';
@@ -50,7 +49,7 @@ import {
   mergePairedSourceTestQuality,
 } from './paired_test_contract.js';
 import { normalizeGitPath } from './v_model_policy.js';
-import { latestChangeRequestRejection, ticketContextSnapshot } from './ticket_prompt_context.js';
+import { ticketContextSnapshot } from './ticket_prompt_context.js';
 import { TEST_FIXTURE_DIR } from '../../domain/quality/external_dependency.js';
 import { getLanguageProfile, type LanguageProfile } from './language_support.js';
 import { inspectLanguageProjectContract } from './language_project_contract.js';
@@ -108,8 +107,7 @@ import {
   type AttemptFailureKind,
 } from './failure_classification.js';
 import {
-  collectTestOutcomes, collectVerificationRuns, newVerificationRuns, unresolvedTestFailures, type TestOutcome,
-  verificationRunsWithinScope,
+  collectTestOutcomes, collectVerificationRuns, unresolvedTestFailures, type TestOutcome,
 } from './test_outcome.js';
 import { acceptedContractChanges } from './accepted_contract_changes.js';
 import { getPromptLocale, tFor } from '../../i18n/index.js';
@@ -140,14 +138,6 @@ import {
 import { resolveCorrectionChainOrigin } from './correction_provenance.js';
 import { moveIntoRuntimeTemp, stepAttemptTempDir, workingChanges } from '../../workspace/runtime_temp.js';
 import { runtimeOwnedFile } from '../../domain/workspace/runtime_owned_file.js';
-
-const CR_REDELIVERY_NO_PROGRESS = 'cr_redelivery_no_progress';
-
-class ChangeRequestRedeliveryError extends Error {
-  constructor(readonly deliveryRequestId: string, readonly paths: string[]) {
-    super('CR replacement has neither changed scoped artifacts nor added verified test coverage since the reporter rejected it.');
-  }
-}
 
 export {
   prioritizeAttemptFailureEvidence,
@@ -829,49 +819,7 @@ export class DomainAttemptRunner {
       // dependencies and left the environment without them hands every later Step a project whose
       // toolchain is not installed.
       await this.syncSandboxIfManifestChanged(scope, changedFiles);
-      const rejection = changeRequest && latestChangeRequestRejection(changeRequest, input.domainStep.id);
-      const reviewRuns = changeRequest && rejection && verificationRuns?.length ? verificationRunsWithinScope(verificationRuns, [
-        ...environment.verificationScope.testArgs,
-        ...changeRequest.originFailures.filter(failure => failure.verificationStepId === input.domainStep.id)
-          .flatMap(failure => failure.identity.testSelectors),
-        ...(environment.context.supplementalTestRoot ? [environment.context.supplementalTestRoot] : []),
-        ...(await environment.context.inheritedGateTests?.() ?? []),
-      ]) : [];
-      let commit: string;
-      try {
-        commit = await this.recordTicketCommit(scope, input, 'verified', 'verified change', changeRequest && rejection ? async () => {
-          const replacement = await this.requireChangeRequestRedeliveryProgress(
-            scope, input.executionStep, changeRequest, environment.context, rejection, reviewRuns,
-          );
-          // The correction can already be committed in a retained attempt. Include it in the handoff
-          // even when this attempt's working copy was clean, so the reporter reads it again.
-          for (const entry of replacement) {
-            if (changedFiles.includes(entry.path)) continue;
-            changedFiles.push(entry.path);
-            changes.push(entry);
-          }
-        } : undefined);
-      } catch (error) {
-        if (!(error instanceof ChangeRequestRedeliveryError)) throw error;
-        const failureLog = [error.message, ...(error.paths.length
-          ? [`Relevant artifacts: ${error.paths.join(', ')}`] : [])].join('\n');
-        return await this.failAttempt(scope, baseline, input, {
-          reason: error.message,
-          failureLog,
-          failure: {
-            kind: 'execution', category: 'quality', code: CR_REDELIVERY_NO_PROGRESS,
-            message: failureLog, retryable: true, switchProvider: false,
-            details: { deliveryRequestId: error.deliveryRequestId, paths: error.paths },
-          },
-          gateFindings: [{
-            category: 'quality-shortfall', code: CR_REDELIVERY_NO_PROGRESS, target: 'current-step',
-            summary: error.message, evidence: [error.deliveryRequestId], affectedArtifacts: error.paths,
-            dependencyPackages: [],
-          }],
-          executor: result,
-          wikiEntryIds: wikiMatches.map(match => match.entry.id),
-        });
-      }
+      const commit = await this.recordTicketCommit(scope, input, 'verified', 'verified change');
       return {
         ok: true,
         assessment,
@@ -1084,20 +1032,7 @@ export class DomainAttemptRunner {
       'docs/02-high-level-design.md',
       'docs/03-detailed-design.md',
     ]);
-    // A verdict lives in the immutable delivery record rather than in the execution-error log.
-    // Keep it alongside live retry evidence instead of burying it in a growing Ticket snapshot.
     const snippets: NonNullable<ExecutionPromptContext['contextSnippets']> = [];
-    const rejection = input.mode === 'change-request' && input.ticket.type === 'change-request'
-      ? latestChangeRequestRejection(input.ticket, input.domainStep.id)
-      : undefined;
-    if (rejection) {
-      snippets.push({
-        source: 'runtime',
-        priority: 'required',
-        path: `.xcompiler/acceptance/${input.ticket.name}-latest.json`,
-        content: JSON.stringify(rejection, null, 2),
-      });
-    }
     if (retryFeedback) {
       snippets.push({
         source: 'runtime',
@@ -1120,8 +1055,6 @@ export class DomainAttemptRunner {
               input.ticket.contractDelta.summary,
               ...input.ticket.contractDelta.before,
               ...input.ticket.contractDelta.affectedArtifacts,
-              rejection?.reason ?? '',
-              ...(rejection?.evidenceRefs ?? []),
               retryFeedback ?? '',
             ].join('\n')
           : retryFeedback;
@@ -1671,77 +1604,16 @@ export class DomainAttemptRunner {
     input: AttemptInput,
     kind: TicketCommit['kind'],
     summary: string,
-    validateIndex?: () => Promise<void>,
   ): Promise<string> {
     await this.setAsideRunOutputs(scope, input);
     const revision = await scope.git.snapshot(
       input.domainStep.id,
       input.domainStep.attempts,
       summary,
-      validateIndex,
     );
     await this.recordTicketRevision(input, revision, kind, summary);
     await this.options.recordChangeSetRevision?.(input.ticket.id, revision);
     return revision;
-  }
-
-  private async requireChangeRequestRedeliveryProgress(
-    scope: ExecutionScope,
-    step: ExecutionStep,
-    ticket: Extract<Ticket, { type: 'change-request' }>,
-    context: ToolContext,
-    rejection: NonNullable<ReturnType<typeof latestChangeRequestRejection>>,
-    verificationRuns: NonNullable<QualityAssessment['verificationRuns']>,
-  ): Promise<Changelist['entries']> {
-    const inherited = [...(context.inheritedTestAssets ?? []), ...(context.supplementalTestRoot ? [context.supplementalTestRoot] : [])];
-    const owned = [...step.outputs, ...inherited];
-    const declared = ticket.contractDelta.affectedArtifacts;
-    const affected = [...ownedAffectedArtifacts(step, declared, inherited),
-      ...declared.filter(artifact => isAllowedWrite(artifact, owned))];
-    const paths = [...new Set(affected.length ? affected : owned)].sort();
-    if (rejection.candidateRevision) {
-      // Compare staged blob identities against the rejected tree. This includes new/untracked
-      // deliverables and ignores commit metadata, mode-only differences and writes later undone.
-      const diff = await scope.git.raw().raw([
-        'diff', '--cached', '--raw', '--no-abbrev', '--no-renames', '-z', rejection.candidateRevision, '--',
-      ]);
-      const entries: Changelist['entries'] = [];
-      const fields = diff.split('\0');
-      for (let index = 0; index + 1 < fields.length; index += 2) {
-        const [, , oldObject, newObject, status] = fields[index]!.split(' ');
-        const file = normalizeGitPath(fields[index + 1]!);
-        if (oldObject !== newObject && isAllowedWrite(file, paths) &&
-          isAllowedWrite(file, owned) && isAllowedWrite(file, context.allowedWrites)) {
-          entries.push({ path: file, operation: gitChangeOperation(status ?? '', '') });
-        }
-      }
-      if (entries.length > 0) return entries;
-    }
-    if (verificationRuns.length > 0) {
-      const prior = await this.options.repository.read(rejection.assessmentId);
-      if (prior.objectType !== 'quality-assessment' || prior.subject.objectType !== 'step' ||
-        prior.subject.id !== ticket.targetStepId || !prior.passed) {
-        throw new Error('CR rejection does not reference its passing Step assessment');
-      }
-      if (prior.verificationRuns && newVerificationRuns(prior.verificationRuns, verificationRuns).length > 0) {
-        const seen = [...prior.verificationRuns];
-        if (rejection.candidateRevision && ticket.deliveries.length > 1) {
-          const git = scope.git.raw();
-          const tree = (await git.revparse([`${rejection.candidateRevision}^{tree}`])).trim();
-          for (const delivery of ticket.deliveries) {
-            if (delivery.requestId === rejection.deliveryRequestId || delivery.stepId !== ticket.targetStepId ||
-              !delivery.candidateRevision) continue;
-            const older = await this.options.repository.read(delivery.assessmentId);
-            if (older.objectType !== 'quality-assessment' || !older.verificationRuns?.length) continue;
-            if ((await git.revparse([`${delivery.candidateRevision}^{tree}`])).trim() === tree) {
-              seen.push(...older.verificationRuns);
-            }
-          }
-        }
-        if (newVerificationRuns(seen, verificationRuns).length > 0) return [];
-      }
-    }
-    throw new ChangeRequestRedeliveryError(rejection.deliveryRequestId, paths);
   }
 
   private async recordTicketRevision(
@@ -1786,7 +1658,7 @@ export class DomainAttemptRunner {
     const changedFiles = status.files.map((file) => normalizeGitPath(file.path));
     // Read the working copy before deciding, so "did this attempt achieve anything" is answered by
     // the files it left rather than by the label on how it ended.
-    const preserveCandidate = (classified.code !== CR_REDELIVERY_NO_PROGRESS || changedFiles.length > 0) && shouldPreserveFailedCandidate(
+    const preserveCandidate = shouldPreserveFailedCandidate(
       classified,
       failure.dependencyRequest !== undefined,
       changedFiles.length,

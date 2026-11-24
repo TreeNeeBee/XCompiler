@@ -94,8 +94,9 @@ esac
     await execute('bash', ['-ec', publish!], { cwd: root, env: {
       ...env, PACKAGE_SPEC: versionValues['npm-spec'], NPM_TAG: versionValues['npm-tag'],
     } });
-    const expected = [`publish ${archive} --provenance --access public --tag ${tag}`];
-    if (fallback) expected.push(`publish ${archive} --access public --tag ${tag}`);
+    const publishArgs = `publish ${archive} --access public${tag === 'next' ? ' --tag next' : ''}`;
+    const expected = [`${publishArgs} --provenance`];
+    if (fallback) expected.push(publishArgs);
     expect((await fs.readFile(log, 'utf8')).trim().split('\n')).toEqual(expected);
   } finally {
     await fs.rm(root, { recursive: true, force: true });

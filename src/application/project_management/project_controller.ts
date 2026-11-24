@@ -13,6 +13,7 @@ import {
 } from '../../domain/steps/step.js';
 import {
   isActiveTicket,
+  isChangeRequestPropagationPending,
   workStepId,
   TicketSchema,
   type BugTicket,
@@ -95,6 +96,10 @@ export class ProjectController {
 
   async resumeAcceptance(ticketId: ObjectId) {
     return this.corrective.resumeAcceptance(ticketId);
+  }
+
+  async resumePropagation(ticketId: ObjectId): Promise<void> {
+    await this.corrective.resumePropagation(ticketId);
   }
 
   async resumeProblemConfirmations(phaseId: ObjectId) {
@@ -661,7 +666,8 @@ export class ProjectController {
       throw new Error(`Cannot deliver ${phase.name}: Phase delivery assessment is invalid or failed`);
     }
     const incomplete = (await this.scheduler.phaseSteps(phase)).filter((step) => step.state !== 'closed');
-    const activeDefects = (await this.tickets.list()).filter((ticket) =>
+    const phaseTickets = await this.tickets.list();
+    const activeDefects = phaseTickets.filter((ticket) =>
       ticket.phaseId === phase.id &&
       (ticket.type === 'bug' || ticket.type === 'enhancement' || ticket.type === 'change-request') &&
       isActiveTicket(ticket),
@@ -672,8 +678,12 @@ export class ProjectController {
         `active Tickets [${activeDefects.map((ticket) => ticket.name).join(', ')}]`,
       );
     }
+    const pendingPropagation = phaseTickets.filter(ticket => ticket.phaseId === phase.id &&
+      ticket.type === 'change-request' && isChangeRequestPropagationPending(ticket));
+    if (pendingPropagation.length > 0) {
+      throw new Error(`Cannot deliver ${phase.name}: pending CR propagation [${pendingPropagation.map(ticket => ticket.name).join(', ')}]`);
+    }
     if (phase.state !== 'in_progress') throw new Error(`Phase ${phase.name} is not in progress`);
-    const phaseTickets = await this.tickets.list();
     const incompleteStories = phaseTickets.filter((ticket) =>
       ticket.phaseId === phase.id &&
       ticket.type === 'story' &&

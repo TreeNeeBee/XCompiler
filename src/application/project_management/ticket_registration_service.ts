@@ -183,7 +183,7 @@ export class TicketRegistrationService {
     const objects = await this.repository.list({ objectType: 'ticket', projectId });
     let count = 0;
     for (const object of objects) {
-      if (object.objectType !== 'ticket' || object.reporterActorId) continue;
+      if (object.objectType !== 'ticket' || object.type === 'change-request' || object.reporterActorId) continue;
       if (object.state === 'closed' || object.state === 'cancelled') continue;
       const ticket = await this.requireTicket(object.id);
       if (ticket.reporterActorId) continue;
@@ -391,6 +391,7 @@ export class TicketRegistrationService {
     ]);
     ticket = TicketSchema.parse({
       ...built.ticket,
+      ...(ticket.type === 'change-request' && ticket.state !== 'deliver' ? { reporterActorId: assignee.id } : {}),
       assignmentIds: [...ticket.assignmentIds, assignment.id],
       activeAssignmentId: assignment.id,
     });

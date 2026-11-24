@@ -10,6 +10,7 @@ import { ProjectStateService } from '../src/application/project_management/proje
 import { ProjectController, type ScheduledWork } from '../src/application/project_management/project_controller.js';
 import { workModeFor } from '../src/application/project_management/work_scheduler.js';
 import { TicketRegistrationService } from '../src/application/project_management/ticket_registration_service.js';
+import { TicketLifecycleService } from '../src/application/project_management/ticket_lifecycle_service.js';
 import { createObjectId, type ObjectId } from '../src/domain/identity/object_id.js';
 import { createObjectEnvelope, reviseObjectEnvelope } from '../src/domain/objects/object_envelope.js';
 import { materializeProjectGraph } from '../src/application/planning/project_graph_persistence_service.js';
@@ -242,7 +243,7 @@ describe('PM WorkScheduler', () => {
     expect(routed.assignment.id).toBe(activeAssignmentId);
   });
 
-  it('resumes a rejected CR after its replacement attempt is deferred', async () => {
+  it('resumes a legacy rejected CR after its replacement attempt is deferred', async () => {
     const fixture = await setup();
     const phase = fixture.graph.phases[0]!;
     const target = fixture.graph.steps[0]!;
@@ -255,18 +256,24 @@ describe('PM WorkScheduler', () => {
       contractDelta: { summary: 'Clarify the service contract', before: ['Ambiguous output'], after: ['Explicit output'], affectedArtifacts: target.outputs },
       implementationPlan: ['Document the required output'], verificationGate: ['The output is unambiguous'],
     });
-    const controller = new ProjectController(fixture.repository, { reviewTicket: async ({ payload }) => ({
-      kind: 'ticket-acceptance', decision: 'reject', reason: 'The required output is still ambiguous.', evidenceRefs: [payload.subjectId], propagation: null,
-    }) });
+    const controller = new ProjectController(fixture.repository);
     const assigned = await fixture.registration.routeAndAssign(request.id);
     const work = await controller.start({ phase, step: target, ticket: assigned.ticket });
     const kpis = await Promise.all(target.kpiIds.map(id => fixture.repository.read(id)));
     const assessment = await new QualityAssessmentService(fixture.repository).assessStep({ step: work.step,
       metrics: kpis.flatMap(kpi => kpi.objectType === 'kpi' ? [{ metric: kpi.metric, value: kpi.target }] : []),
     });
-    expect(await controller.completeChangeRequestStep({ work, qualityAssessmentId: assessment.id,
+    await workflow.deliverForReview({ ticketId: request.id, stepId: target.id, qualityAssessmentId: assessment.id,
       summary: 'Submitted the first contract revision', entries: [{ path: target.outputs[0]!, operation: 'update' }], commit: 'a'.repeat(40),
-    })).toMatchObject({ status: 'rejected', closed: false });
+    });
+    await workflow.recordAcceptance(request.id, assigned.assignment.assigneeActorId, {
+      kind: 'ticket-acceptance', decision: 'reject', reason: 'The required output is still ambiguous.',
+      evidenceRefs: [request.id], propagation: null,
+    });
+    await new TicketLifecycleService(fixture.repository).transition(request.id, 'reopened', {
+      initiatorActorId: assigned.assignment.assigneeActorId, reasonCode: 'ticket.acceptance_reject',
+      reason: 'Recorded a rejection under the legacy policy.',
+    });
     const retry = await controller.next(phase.id);
     expect(retry?.ticket.id).toBe(request.id);
     const reassigned = await fixture.registration.routeAndAssign(request.id);
@@ -444,6 +451,31 @@ describe('PM WorkScheduler', () => {
       evidence: ['deliverables complete', 'integrated tests pass', 'live scenario passes'],
     });
     await fixture.controller.attachPhaseQuality(phase.id, assessment.id);
+    const step = await fixture.repository.read(phase.stepIds.at(-1)!);
+    if (step.objectType !== 'step') throw new Error('expected Step');
+    const workflow = new TicketWorkflow(fixture.repository);
+    const story = await workflow.storyForStep(step.id);
+    const actorId = await fixture.registration.discovererActorIdForStep(step.id);
+    const deliveryRequestId = createObjectId();
+    const now = new Date().toISOString();
+    const request = TicketSchema.parse({
+      ...createObjectEnvelope({ name: 'CR-P1-099', objectType: 'ticket', projectId: step.projectId, now }),
+      type: 'change-request', changeKind: 'contract-change', phaseId: phase.id, state: 'closed',
+      creatorActorId: actorId, reporterActorId: actorId, priority: 1, rootTicketId: story.rootTicketId,
+      source: { kind: 'runtime', correlationId: createObjectId() }, submittedAt: now, description: 'Verified change',
+      sourceTicketIds: [story.id], sourceStepId: step.id, targetStepId: step.id, triggerStepId: step.id,
+      propagationStepIds: [step.id], contractDelta: { summary: 'Verified change' },
+      implementationPlan: ['Apply the change'], verificationGate: ['Pass the local gate'],
+      acceptance: ['Pass the local gate'],
+      stageClosure: { deliveryRequestId, reporterActorId: actorId, checkedAt: now },
+      propagationReview: { deliveryRequestId, requestId: createObjectId(), actorId },
+    });
+    if (request.type !== 'change-request') throw new Error('expected CR');
+    await fixture.repository.insert(request, request.state);
+    await expect(fixture.controller.completePhase(phase.id)).rejects.toThrow('pending CR propagation [CR-P1-099]');
+    await fixture.repository.update(TicketSchema.parse({
+      ...request, ...reviseObjectEnvelope(request), propagationReview: { ...request.propagationReview!, completedAt: now },
+    }), request.state);
     const result = await fixture.controller.completePhase(fixture.graph.phases[0]!.id);
     expect(result.projectDelivered).toBe(true);
     expect(asObject(await fixture.repository.read(fixture.graph.phases[0]!.id), 'phase').state).toBe('closed');

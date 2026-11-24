@@ -60,8 +60,8 @@ V 模型行为：
 - 两条 CR 传导同一跳（相同源 Step、相同目标 Step、相同起因失败）时并入已承载该跳的那条，不各自开链。
 - 同一失败反复出现时 Ticket 会停止，而不是耗尽预算，停止信息写明是哪个失败。是否「同一个失败」由结构化签名判定：签名只含失败本身（失败用例、失败类型、原因的稳定部分），不含工具命令行、运行器分配的临时目录、地址或计数器——这些在两次完全相同的失败之间也会变。
 - 上游修复先形成 CR，携带契约差异、影响 Step/产物、实施方案、changelist、commit 和验证门禁；下游只实施增量变化。
-- CR 的下游验证发现缺陷时可以创建关联 Bug，父 CR 等待纠正工作完成。每张 CR 的目标 Step 通过自身门禁后提交候选，由原 reporter 独立验收并决定是否向下游传导。驳回会重开原 CR，补交需要修改受影响的产物，或提供范围内新增且实际通过的测试证据。重启按请求身份恢复已记录的交付和裁决。
-- 修复后的 Bug 等关联 CR 关闭和修复候选完成集成后，由原 reporter 在原 Step 按记录的范围复验。关票要求完整通过的评估。由 Phase 交付门禁发现的 Bug 还要复跑原门禁。运行时记录 pytest 或 Vitest 实际观测到的逐用例结果。原失败再次出现就重开原票，独立失败另建关联 Bug。原票保留已观测到的通过用例，等新缺陷修复且完整复验通过后再关闭。
+- CR 的目标 Step 验证发现缺陷时，可以创建关联 Bug 并等待纠正。处理目标 Step 的 Actor 同时是 CR 的 reporter。目标 Step 自身门禁通过后，按本次候选和评估关闭 CR。下游是否需要继续传导，由 PM 单独跟踪。
+- 修复后的 Bug 等关联 CR 关闭、传导完成及修复候选集成后，由原 reporter 在原 Step 按记录的范围复验。由 Phase 交付门禁发现的 Bug 还要复跑原门禁。原失败再次出现就重开原票，独立失败另建关联 Bug。原票保留通过用例的证据，等待完整复验通过。
 - PM 在分派前比对独立提交的 Bug，把目标 Step 和失败身份都相同的重复票挂到最早仍有效的原票上，并记录路由决策。原票进入终态后，PM 处置重复票。
 - CR 携带开链时确定的传导范围，因此仅修改配对基线测试的修复可直达其验证 Step，不必逐跳走完中间各阶段。
 - PM 从持久化票据生成串行队列，一个 Step 可处理多张票。已就绪的 Bug 复验优先于同一步的常规工作。执行者名额不足时，票据留队，PM 继续检查其他就绪工作。重试预算从开始执行时计入。原 reporter 复验时遇到框架异常，证据保留在原 Bug，尝试次数和执行名额归还。
@@ -166,7 +166,7 @@ xcompiler bootstrap -r path/to/XCompiler -i self_req.md --yes
 | `xcompiler run <phasePlan.json>` | 执行当前阶段计划 |
 | `xcompiler run --debug-wiki-path <dir>` | 复用并更新共享分层 Debug wiki 路径 |
 | `xcompiler run --change-request <file>` | 向进行中的 Phase 提交契约变更，然后继续执行 |
-| `xcompiler run --retry-cr-review <request-id>` | 重试当前 CR 交付中已有确证的模型调用失败 |
+| `xcompiler run --retry-cr-review <request-id>` | 重试当前 CR 下游传播判断中已有确证的模型调用失败 |
 | `xcompiler run --recheck-cr-diagnosis <review-id>` | 补取候选证据，由原验证者复核一次被驳回的 CR 诊断 |
 | `xcompiler run --retry-cr-diagnosis <request-id>` | 重试当前 CR 诊断轮次中已有确证的模型调用失败 |
 | `xcompiler load <name.xc>` | 读取工程配置/进度并继续 |
@@ -206,9 +206,9 @@ xcompiler run --change-request change.yaml
 
 文件在任何 Step 或模型运行之前校验，`--dry-run` 校验后即停止。变更随后成为普通的 Change Request：从 `target` 开始，经过之后每个 V 模型 Step 和阶段门禁，每个 Step 只修改列表中归自己所有的产物。只有进行中的 Phase 才能接收；`id` 已被不同内容使用时会报错，不会覆盖。
 
-### 恢复 CR 验收或诊断
+### 恢复 CR 传导或诊断
 
-对已经记录了终止性模型调用失败的当前 CR 交付，使用 `xcompiler run --retry-cr-review <request-id>`。对被驳回的首轮诊断，使用 `xcompiler run --recheck-cr-diagnosis <review-id>`，由原验证者根据保留的候选、原失败范围和重新执行的证据复核一次。
+对已关闭 CR 的待处理传导请求，若记录了终止性模型调用失败，使用 `xcompiler run --retry-cr-review <request-id>`。对被驳回的首轮诊断，使用 `xcompiler run --recheck-cr-diagnosis <review-id>`，由原验证者根据保留的候选、原失败范围和重新执行的证据复核一次。
 
 若诊断模型调用有确证的终止性服务失败且未产生响应候选，使用 `xcompiler run --retry-cr-diagnosis <request-id>`，参数是失败请求的逻辑 ID。运行时绑定原候选、原 reporter 和当前未裁决的轮次，每次确证失败允许显式重试一次。普通 `run` 按已保存的请求身份恢复。
 

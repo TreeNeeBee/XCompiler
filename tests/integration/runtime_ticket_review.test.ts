@@ -32,10 +32,15 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-async function fixture(reasoningOnlyCalls = 0, kind: 'ticket-acceptance' | 'problem-confirmation' = 'ticket-acceptance') {
+async function fixture(reasoningOnlyCalls = 0, kind: 'ticket-propagation' | 'ticket-acceptance' | 'problem-confirmation' = 'ticket-propagation') {
   const calls: Array<{ messages: ChatMessage[] }> = [];
   const subjectId: string = createObjectId();
-  const verdict = kind === 'problem-confirmation' ? { kind, decision: 'dismissed', reason: 'Reviewed current candidate', evidenceRefs: [subjectId], ticketType: null, targetStepId: null } : { kind: 'ticket-acceptance', decision: 'accept', reason: 'Candidate satisfies its accepted contract', evidenceRefs: [subjectId], propagation: null };
+  const evidence = { reason: 'Reviewed current candidate', evidenceRefs: [subjectId] };
+  const verdict = kind === 'problem-confirmation'
+    ? { kind, ...evidence, decision: 'dismissed', ticketType: null, targetStepId: null }
+    : kind === 'ticket-acceptance'
+      ? { kind, ...evidence, decision: 'accept', propagation: null }
+      : { kind, ...evidence, propagation: null };
   const server = createServer((request, response) => {
     let body = '';
     request.on('data', chunk => { body += String(chunk); });
@@ -68,8 +73,8 @@ async function fixture(reasoningOnlyCalls = 0, kind: 'ticket-acceptance' | 'prob
   } };
 }
 
-describe('Runtime reporter acceptance', () => {
-  it('sends the bound rubric with the reporter pool and recovers its adopted response without another model call', async () => {
+describe('Runtime Ticket review', () => {
+  it('sends the propagation rubric with the decision actor pool and recovers the adopted response', async () => {
     const current = await fixture();
     const route = vi.spyOn(current.router, 'forPool');
     expect(await judgeRuntimeTicketReview(current.input)).toEqual(current.verdict);
@@ -83,6 +88,13 @@ describe('Runtime reporter acceptance', () => {
     expect(resolve).not.toHaveBeenCalled();
     expect(current.calls).toHaveLength(1);
     await expect(judgeRuntimeTicketReview({ ...current.input, payload: { ...current.input.payload, candidateIdentity: 'b'.repeat(40) } })).rejects.toMatchObject({ reason: 'identity_conflict' });
+    expect(current.calls).toHaveLength(1);
+  });
+
+  it('still reads retained legacy acceptance without issuing another request', async () => {
+    const current = await fixture(0, 'ticket-acceptance');
+    expect(await judgeRuntimeTicketReview(current.input)).toEqual(current.verdict);
+    expect(await judgeRuntimeTicketReview(current.input)).toEqual(current.verdict);
     expect(current.calls).toHaveLength(1);
   });
 

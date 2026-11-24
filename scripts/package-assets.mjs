@@ -45,6 +45,15 @@ function verifyNpmPackage() {
     if (!files.has(file)) throw new Error(`Missing npm entry in package.json files: ${file}`);
   }
   for (const file of files) releaseSource(file);
+  for (const file of Object.values(manifest.bin)) {
+    const builtVersion = execFileSync(process.execPath, [path.join(root, file), '--version'], {
+      encoding: 'utf8',
+      timeout: 10_000,
+    }).trim();
+    if (builtVersion !== manifest.version) {
+      throw new Error(`Stale npm entry ${file}: expected version ${manifest.version}, found ${builtVersion}. Run npm run build.`);
+    }
+  }
 
   const npm = process.env.npm_execpath;
   if (!npm) throw new Error('Run this check with npm run package:verify.');

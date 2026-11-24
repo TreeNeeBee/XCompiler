@@ -518,7 +518,7 @@ describe('attempt retry feedback', () => {
     }
   });
 
-  it.each(['reject', 'needs-evidence'] as const)('loads the bound latest CR %s as required retry evidence and leaves older reports out', async decision => {
+  it.each(['reject', 'needs-evidence'] as const)('preserves legacy CR %s without making it a gate for the new target attempt', async decision => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-acceptance-context-'));
     try {
       const workspace = new Workspace(root);
@@ -557,22 +557,16 @@ describe('attempt retry feedback', () => {
       input.ticket = ticket;
       input.domainStep = { ...input.domainStep, id: stepId };
       const snippets = await snippetsFor(workspace, input, 'Execution failure under repair');
-      expect(snippets[0]).toMatchObject({ path: '.xcompiler/acceptance/CR-020-latest.json', source: 'runtime', priority: 'required' });
-      expect(JSON.parse(snippets[0]!.content)).toMatchObject({ deliveryRequestId: latest.requestId,
-        candidateRevision: '2222222', decision, reason, evidenceRefs: ['docs/report.md'] });
-      expect(snippets[1]).toMatchObject({ path: '.xcompiler/retry/CR-020.md', priority: 'required' });
-      expect(JSON.parse(snippets[2]!.content)).toMatchObject({ implementationPlan: ['Confirm both reports match the candidate.'],
+      expect(snippets[0]).toMatchObject({ path: '.xcompiler/retry/CR-020.md', priority: 'required' });
+      expect(JSON.parse(snippets[1]!.content)).toMatchObject({ implementationPlan: ['Confirm both reports match the candidate.'],
         verificationGate: ['Re-run pytest.'] });
       expect(JSON.stringify(snippets)).not.toContain('STALE_VERDICT');
       expect(ticket.acceptanceRecords[0]!.verdict.reason).toBe(historical);
       const prompt = renderExecutionUserPrompt({ step: input.executionStep, work: 'change.apply', ticket,
         changeRequest: ticket, runtimeEvidence: 'adaptive-v1', contextSnippets: snippets, ctx: { allowedWrites: [] } }, '');
-      expect(prompt).toContain('Update both reports to show the actual call chain.');
+      expect(prompt).toContain('Execution failure under repair');
+      expect(prompt).not.toContain('Update both reports to show the actual call chain.');
       expect(prompt).not.toContain('STALE_VERDICT');
-
-      // A newly submitted but unreviewed candidate cannot inherit a stale rejection.
-      input.ticket = { ...ticket, deliveries: [...ticket.deliveries, delivery('3333333')] };
-      expect((await snippetsFor(workspace, input)).every(item => !item.path.startsWith('.xcompiler/acceptance/'))).toBe(true);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

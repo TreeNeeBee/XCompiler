@@ -194,8 +194,8 @@ export const COMPILER_RULE_MANIFEST: readonly CompilerRuleManifestEntry[] = Obje
   Object.freeze({
     relativePath: 'ticket-review.yaml',
     listId: '33b0b299-1baf-41cd-b24e-2d8fc05ea364',
-    listVersion: '1.0.0',
+    listVersion: '1.1.0',
     slot: 0x00011302,
-    digest: 'sha256:b534ccad1de46b1136a0289b39a99d572714f2b1b76d0d791a22ab9597595557',
+    digest: 'sha256:ab2b60344d5082ab4dd4e6308b9841374c4de4c8ec808bcf411ca19a28cad5a8',
   }),
 ]);

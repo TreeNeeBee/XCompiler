@@ -109,28 +109,25 @@ only authority that changes Ticket state.
   full passing verification. A reproduced original failure reopens its existing Ticket. If case
   evidence is unavailable, the original verdict remains outstanding. Runtime exceptions retain
   their evidence on the interrupted Bug verification and return the execution slot and attempt.
-- A CR target passing its own gate submits an immutable delivery (`deliver`). The reporter invokes
-  its own model to accept or reject that candidate and to decide whether another downstream CR is
-  necessary. The next hop is persisted before the current hop closes, and restart reuses its identity.
-  Each CR closes independently of its source Bug, avoiding mutual waits. Rejection reopens the same
-  CR. Accepted responses are recovered by exact request identity; absent adoption is not proof that
-  a model request was never sent and cannot authorize silent resend.
-  An operator may explicitly retry a known terminal model failure on the current delivered CR in
-  the active Phase. Required evidence binds the original input and final provider attempt to a
-  terminal router failure without a response candidate. The retry uses a new, linked logical request
-  under the same reporter's model-pool policy and retains the original delivery, candidate, and
-  acceptance identity. Each failed request can have one explicitly authorized successor.
-  An interrupted submission resumes from its latest unsubmitted passing application and retains
-  the candidate and assessment. A rejected delivery remains in history and cannot be resubmitted
-  as the replacement application. A new attempt needs a content change in the current Step's
-  affected outputs or materially new verified test scope. Candidate commits and assessment IDs
-  alone do not prove progress. Tests used as replacement evidence retain their executed scope in
-  the assessment the reporter receives. Exhausted retry diagnostics retain the latest reporter's
-  original non-acceptance reason even when it has no comparable recurrence fingerprint.
+- The CR reporter is the Actor who performs the target Step's work. That Step's passing gate
+  closes the CR once the assessment, application, changelist, candidate, and reporter agree.
+  The Runtime records a stage-verification trace with those immutable references. A failing gate
+  remains ordinary work for its owner to correct.
+- PM tracks downstream propagation separately from CR closure. It retains a propagation request
+  tied to the same stage delivery and uses the original proposer to decide the next hop. PM
+  persists any child CR before completing the propagation request. An associated Bug stays in PM
+  custody while propagation is outstanding and proceeds to its original reporter after the chain
+  has closed. The next hop's own gate belongs to its target Step.
+- Restart resumes an interrupted stage submission or propagation by its persisted identity.
+  `run --retry-cr-review` explicitly retries a known terminal failure of the current propagation
+  request. The successor keeps the candidate, decision actor, and original review identity. It
+  requires terminal provider evidence without a response candidate.
 - Active legacy Tickets receive an explicit, audited reporter migration. An old development-created
   Bug retains its ID, creator, evidence and budget; its reporter becomes the original designated
-  verifier. Old passing CR applications require independent acceptance; old repaired Bugs require
-  fresh reporter verification. Historical closed/cancelled Tickets are not rewritten or auto-passed.
+  verifier. An unfinished legacy CR preserves old deliveries and verdicts. The target Step may
+  close it with retained passing evidence for the still-current candidate. Missing or superseded
+  evidence requires new Step verification. Any outstanding paired verification is routed to its
+  owner. Historical closed and cancelled Tickets remain immutable.
 - Scheduled work derives its execution mode from canonical Ticket type at the execution boundary.
   A persisted or independently supplied `work.mode` is forbidden because it duplicates lifecycle
   state and can disagree with the Ticket.
@@ -160,7 +157,7 @@ only authority that changes Ticket state.
   PM retains the current candidate and original failure selectors and asks the original verification
   reporter to confirm. A confirmed verification defect may open a Bug linked to the original CR.
   A verdict without authorized corrective work stops the current run with the CR open. The review
-  leaves the original CR scope and its independent acceptance records intact. If the verifier asks
+  preserves the original CR scope and historical review records. If the verifier asks
   for more evidence, the Runtime may replay the retained test scope in a detached candidate worktree.
   The replay supports the review and supplies no Ticket closure proof.
   New reviews include relevant contracts, implementation and tests read from that immutable Git

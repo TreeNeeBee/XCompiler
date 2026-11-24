@@ -192,7 +192,13 @@ jobs:
             exit 1
           fi
 
-          if npm publish "${PACKAGES[0]}" --provenance --access public --tag "$NPM_TAG"; then
+          PUBLISH_ARGS=("${PACKAGES[0]}" --access public)
+          # Keep npm's default protection against replacing latest with an older stable version.
+          if [[ "$NPM_TAG" == next ]]; then
+            PUBLISH_ARGS+=(--tag next)
+          fi
+
+          if npm publish "${PUBLISH_ARGS[@]}" --provenance; then
             exit 0
           fi
 
@@ -206,4 +212,4 @@ jobs:
             echo "Trusted publishing failed and NPM_TOKEN is not configured." >&2
             exit 1
           fi
-          npm publish "${PACKAGES[0]}" --access public --tag "$NPM_TAG"
+          npm publish "${PUBLISH_ARGS[@]}"

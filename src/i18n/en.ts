@@ -438,7 +438,7 @@ const messages: Messages = {
     optBaselinePlan: 'existing baseline phasePlan.json path (default <workspace>/phasePlan.json)',
     optProjectFile: 'XXX.xc project file path (default <workspace>/<name>.xc)',
     optChangeRequest: 'YAML file with a contract change for the Phase in progress; it is opened before work resumes',
-    optRetryCrReview: 'Explicitly retry a failed model request for the current delivery of a change request',
+    optRetryCrReview: 'Explicitly retry a proved model failure while deciding downstream propagation of a closed change request',
     optRecheckCrDiagnosis: 'Collect candidate evidence and recheck a dismissed CR diagnosis once with its original verifier',
     optRetryCrDiagnosis: 'Explicitly retry a proven failed model request of the current CR diagnosis round',
     optDebugWikiPath: 'debug wiki root directory path (default <XCompiler path>/.xcompiler/debug-wiki)',

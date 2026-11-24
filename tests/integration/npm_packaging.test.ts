@@ -9,7 +9,9 @@ const execute = promisify(execFile);
 const root = path.resolve(__dirname, '..', '..');
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const manifest = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8')) as {
+  bin: Record<string, string>;
   files: string[];
+  version: string;
 };
 
 describe('npm package lifecycle', () => {
@@ -34,6 +36,17 @@ describe('npm package lifecycle', () => {
         await mkdir(path.dirname(target), { recursive: true });
         await writeFile(target, 'synthetic build output');
       }
+      const binPaths = Object.values(manifest.bin);
+      for (const file of binPaths) {
+        await writeFile(path.join(checkout, file), `console.log(${JSON.stringify(manifest.version)});`);
+      }
+      const staleBin = binPaths.at(-1)!;
+      await writeFile(path.join(checkout, staleBin), 'console.log("0.0.0");');
+      await expect(execute(npm, pack, { cwd: checkout })).rejects.toMatchObject({
+        stderr: expect.stringContaining(`Stale npm entry ${staleBin}`),
+      });
+      await writeFile(path.join(checkout, staleBin), `console.log(${JSON.stringify(manifest.version)});`);
+
       for (const file of ['debug-wiki/log.md', 'debug-wiki/wiki/system/local-only.md',
         'skills/test-execution/.env', 'rules/local-only.yaml', 'dist/cli/local-only.js',
         'docs/audit-reports/local-only.md']) {

@@ -18,6 +18,7 @@ import type {
   WorkTicket,
 } from '../../domain/tickets/ticket.js';
 import type { AttemptFailure } from '../execution/failure_classification.js';
+import { isChangeRequestPropagationPending } from '../../domain/tickets/ticket.js';
 import type { TestOutcome } from '../execution/test_outcome.js';
 import { TicketAcceptanceService, type TicketAcceptanceOptions } from './ticket_acceptance_service.js';
 import { ProjectStateService } from './project_state_service.js';
@@ -419,7 +420,8 @@ export class CorrectiveWorkflowService {
     const verifiesHere = bug.verificationContract.verificationStepId === step.id && !isPhaseDeliveryGateBug(bug);
     if (verifiesHere && (!isVerificationStep(step) || !bugVerificationSatisfied(bug, step, input.testOutcomes))) return false;
     const openChain = (await this.tickets.list()).some((ticket) => ticket.type === 'change-request' &&
-      ticket.sourceTicketIds.includes(bug.id) && ticket.state !== 'closed' && ticket.state !== 'cancelled');
+      ticket.sourceTicketIds.includes(bug.id) &&
+      ((ticket.state !== 'closed' && ticket.state !== 'cancelled') || isChangeRequestPropagationPending(ticket)));
     if (openChain) return false;
     await this.state.requirePassingQualityAssessment(step, input.qualityAssessmentId);
     step = await this.state.attachQuality(step, input.qualityAssessmentId);
@@ -536,10 +538,17 @@ export class CorrectiveWorkflowService {
   }
 
   async resumeAcceptance(ticketId: ObjectId) {
-    const result = await new TicketAcceptanceService(this.repository, this.acceptance).review(ticketId);
+    const result = await new TicketAcceptanceService(this.repository, this.acceptance).closeStage(ticketId);
     const ticket = await this.state.requireTicket(ticketId);
     if (result.closed && ticket.type === 'change-request') await this.finishReviewedStep(ticket.targetStepId);
     return result;
+  }
+
+  async resumePropagation(ticketId: ObjectId): Promise<void> {
+    const ticket = await this.state.requireTicket(ticketId);
+    if (ticket.type !== 'change-request' || !isChangeRequestPropagationPending(ticket)) return;
+    await new TicketAcceptanceService(this.repository, this.acceptance).propagate(ticketId);
+    await this.finishReviewedStep(ticket.targetStepId);
   }
 
   async verifyDeliveredBug(input: { work: ScheduledWork; qualityAssessmentId: ObjectId; testOutcomes: readonly TestOutcome[] }): Promise<boolean> {

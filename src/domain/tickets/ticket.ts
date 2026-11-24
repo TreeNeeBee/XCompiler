@@ -364,6 +364,17 @@ export const ChangeRequestTicketSchema = TicketBaseSchema.extend({
   }).strict(),
   implementationPlan: z.array(z.string().min(1)).min(1),
   verificationGate: z.array(z.string().min(1)).min(1),
+  stageClosure: z.object({
+    deliveryRequestId: ObjectIdSchema,
+    reporterActorId: ObjectIdSchema,
+    checkedAt: z.string().datetime({ offset: true }),
+  }).strict().optional(),
+  propagationReview: z.object({
+    requestId: ObjectIdSchema,
+    actorId: ObjectIdSchema,
+    deliveryRequestId: ObjectIdSchema,
+    completedAt: z.string().datetime({ offset: true }).optional(),
+  }).strict().optional(),
   applications: z.array(ChangeRequestApplicationDecisionSchema.extend({
     stepId: ObjectIdSchema,
     changelistId: ObjectIdSchema,
@@ -385,6 +396,10 @@ export type BugTicket = z.infer<typeof BugTicketSchema>;
 export type EnhancementTicket = z.infer<typeof EnhancementTicketSchema>;
 export type ChangeRequestTicket = z.infer<typeof ChangeRequestTicketSchema>;
 export type ChangeRequestApplicationDecision = z.infer<typeof ChangeRequestApplicationDecisionSchema>;
+
+export function isChangeRequestPropagationPending(ticket: ChangeRequestTicket): boolean {
+  return ticket.propagationReview !== undefined && ticket.propagationReview.completedAt === undefined;
+}
 
 /** Assigns a Ticket's current worktree without erasing any previous location. */
 export function bindTicketWorkspace<T extends Ticket>(

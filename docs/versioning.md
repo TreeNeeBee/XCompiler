@@ -11,7 +11,7 @@
 
 `src/version.ts` 是自动生成的运行时常量，`package-lock.json` 由同一工具同步。不要手工修改这两个位置。
 
-`npm run build` 通过 `prebuild` 先执行 `version:check`。手工打包时先运行 `npm run build`，再运行 `npm pack`。`prepack` 会校验版本及包文件清单，缺少构建入口或发布资源时直接报错。`npm run package:verify` 可单独校验包文件清单。
+`npm run build` 通过 `prebuild` 先执行 `version:check`。手工打包时先运行 `npm run build`，再运行 `npm pack`。`prepack` 会校验包文件清单和各 CLI 的实际版本，缺少构建入口或发布资源、CLI 版本与包版本不一致时直接报错。`npm run package:verify` 可单独执行这些产物检查。
 
 ## 常用命令
 

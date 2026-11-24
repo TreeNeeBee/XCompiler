@@ -43,7 +43,10 @@ import {
 } from '../application/project_management/project_manager_intake.js';
 import { parseUserChangeRequest, UserChangeRequestError } from '../application/project_management/user_change_request.js';
 import { judgeRuntimeContractBasis } from './contract_basis_judgement.js';
-import { judgeRuntimeTicketReview, readTicketReviewArtifacts, resolveRuntimeCrReviewRetry, resolveRuntimeCrDiagnosisRetry } from './ticket_review.js';
+import {
+  isRuntimeRetainedCrCandidateCurrent, judgeRuntimeTicketReview, readTicketReviewArtifacts,
+  resolveRuntimeCrReviewRetry, resolveRuntimeCrDiagnosisRetry,
+} from './ticket_review.js';
 import {
   frozenRequirementsFor, isScenarioOutcomeJudgementError, scenarioArtifactText,
 } from '../application/execution/scenario_outcome_judge.js';
@@ -236,7 +239,7 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
   }
   if (opts.retryCrReviewRequestId !== undefined) {
     try {
-      if (domainProject.currentPhaseId !== domainPhase.id) throw new Error('CR review retry requires the active Phase');
+      if (domainProject.currentPhaseId !== domainPhase.id) throw new Error('CR propagation retry requires the active Phase');
       retryCrReviewTicketId = await resolveRuntimeCrReviewRetry({
         requestId: opts.retryCrReviewRequestId, container, repository: domainRepository,
         projectId: domainProject.id, phaseId: domainPhase.id,
@@ -660,9 +663,13 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
     recheckCrDiagnosisId: opts.recheckCrDiagnosisId,
     reviewTicket: (request) => judgeRuntimeTicketReview({
       ...request, config: cfg.rules, container, recordReplay, router, audit, signal: opts.abortSignal,
-      retryFailedRequestId: request.payload.subjectId === retryCrDiagnosisReviewId ? opts.retryCrDiagnosisRequestId
-        : request.payload.subjectId === retryCrReviewTicketId ? opts.retryCrReviewRequestId : undefined,
+      retryFailedRequestId: request.payload.kind === 'problem-confirmation' && request.payload.subjectId === retryCrDiagnosisReviewId
+        ? opts.retryCrDiagnosisRequestId
+        : request.payload.kind === 'ticket-propagation' && request.payload.subjectId === retryCrReviewTicketId
+          ? opts.retryCrReviewRequestId : undefined,
     }),
+    isRetainedCrCandidateCurrent: (ticket, delivery) =>
+      isRuntimeRetainedCrCandidateCurrent(container, repositoryGit, ticket, delivery),
     readProblemArtifacts: async (review, source, steps) => {
       const affected = steps.filter(step => step.id === source.sourceStepId || step.id === source.targetStepId);
       const artifacts = await readTicketReviewArtifacts({ revision: review.candidateIdentity,
@@ -726,7 +733,7 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
     },
     readReviewArtifacts: async (ticket, delivery) => {
       const change = await domainRepository.read(delivery.changelistId);
-      if (change.objectType !== 'changelist' || !delivery.candidateRevision) throw new Error('Ticket acceptance requires a retained candidate revision');
+      if (change.objectType !== 'changelist' || !delivery.candidateRevision) throw new Error('CR propagation requires a retained candidate revision');
       return readTicketReviewArtifacts({
         revision: delivery.candidateRevision,
         paths: [...ticket.contractDelta.affectedArtifacts, ...change.entries.map(entry => entry.path)],

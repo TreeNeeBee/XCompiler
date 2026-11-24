@@ -3,17 +3,19 @@ import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.j
 import { STEP_TYPE_ORDER, type Step } from '../../domain/steps/step.js';
 import type { BugTicket, ChangeRequestTicket } from '../../domain/tickets/ticket.js';
 import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
+import { developmentBaselineTestAssetPaths } from '../../domain/quality/test_assets.js';
 import type { TicketDelivery } from '../../domain/tickets/ticket_review.js';
 import type { ProblemReview } from '../../domain/tickets/ticket_review.js';
 import type { TicketReviewPort, TicketReviewPayload } from '../execution/ticket_review_request.js';
 import { TicketWorkflow } from './ticket_workflow.js';
-import { TicketLifecycleService } from './ticket_lifecycle_service.js';
 import { TicketRegistrationService } from './ticket_registration_service.js';
 import { ProjectStateService } from './project_state_service.js';
+import { RoleRegistry } from './role_registry.js';
 import type { RunStop } from './run_stop.js';
 
 export interface TicketAcceptanceOptions {
   reviewTicket?: TicketReviewPort;
+  isRetainedCrCandidateCurrent?: (ticket: ChangeRequestTicket, delivery: TicketDelivery) => Promise<boolean>;
   readReviewArtifacts?: (ticket: ChangeRequestTicket, delivery: TicketDelivery) => Promise<TicketReviewPayload['evidence']>;
   readProblemArtifacts?: (review: ProblemReview, source: ChangeRequestTicket, steps: readonly Step[]) => Promise<TicketReviewPayload['evidence']>;
   retestProblem?: (report: ProblemReview, phaseId: ObjectId) => Promise<TicketReviewPayload['evidence']>;
@@ -23,37 +25,82 @@ export interface TicketAcceptanceOptions {
 export class TicketAcceptanceService {
   constructor(private readonly repository: DomainObjectRepositoryPort, private readonly options: TicketAcceptanceOptions = {}) {}
 
-  async review(ticketId: ObjectId): Promise<{ status: 'applied' | 'rejected'; closed: boolean }> {
+  async closeStage(ticketId: ObjectId): Promise<{ status: 'applied' | 'rejected'; closed: boolean }> {
+    const state = new ProjectStateService(this.repository);
+    const ticket = await state.requireTicket(ticketId);
+    if (ticket.type !== 'change-request') throw new Error('Stage closure requires a CR');
+    if (ticket.state === 'closed') return { status: 'applied', closed: true };
+
+    const delivery = ticket.deliveries.at(-1);
+    const interrupted = ticket.state === 'pending' && ticket.pendingReason === 'interrupted';
+    if (!delivery || ticket.blockedByTicketIds.length > 0 || (!interrupted && ticket.state !== 'deliver')) {
+      return { status: 'rejected', closed: false };
+    }
+    if (interrupted && !ticket.stageClosure && !await this.canReuseInterruptedDelivery(ticket, delivery)) {
+      return { status: 'rejected', closed: false };
+    }
+
+    const step = await state.requireStep(ticket.targetStepId);
+    const { actor, reason } = await new RoleRegistry(this.repository).ineligibilityOf(
+      delivery.submittedByActorId, { ...ticket, state: 'in_progress' }, step, { ignoreCapacity: true },
+    );
+    if (actor.projectId !== ticket.projectId || reason) {
+      throw new Error('CR delivery must come from an eligible Actor for its target Step');
+    }
+    const closed = await new TicketWorkflow(this.repository).closeFromStageGate(ticket.id);
+    return { status: 'applied', closed: closed.state === 'closed' };
+  }
+
+  private async canReuseInterruptedDelivery(ticket: ChangeRequestTicket, delivery: TicketDelivery): Promise<boolean> {
+    if (!await this.options.isRetainedCrCandidateCurrent?.(ticket, delivery)) return false;
+    for (const id of ticket.logIds) {
+      const log = await this.repository.read(id);
+      if (log.objectType !== 'log' || log.createdAt < delivery.submittedAt) continue;
+      const failure = log.data.structuredFailure;
+      if (failure && (typeof failure !== 'object' || !('code' in failure) || failure.code !== 'cr_redelivery_no_progress')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async propagate(ticketId: ObjectId): Promise<void> {
     const workflow = new TicketWorkflow(this.repository);
-    const lifecycle = new TicketLifecycleService(this.repository);
     const registration = new TicketRegistrationService(this.repository);
     const state = new ProjectStateService(this.repository);
-    let ticket = await state.requireTicket(ticketId);
-    if (ticket.type !== 'change-request') throw new Error('Independent acceptance requires a CR');
-    if (ticket.state === 'closed') return { status: 'applied', closed: true };
-    const delivery = ticket.deliveries.at(-1);
-    if (ticket.state !== 'deliver' || !delivery || !ticket.reporterActorId) throw new Error('CR has no delivery ready for its reporter');
+    const ticket = await state.requireTicket(ticketId);
+    if (ticket.type !== 'change-request') throw new Error('Propagation requires a CR');
+    const pending = ticket.propagationReview;
+    if (ticket.state !== 'closed' || !pending || pending.completedAt) return;
+    const delivery = ticket.deliveries.find(entry => entry.requestId === pending.deliveryRequestId);
+    if (!delivery) throw new Error('CR propagation has no retained stage delivery');
+
     const assessment = await this.repository.read(delivery.assessmentId);
     const change = await this.repository.read(delivery.changelistId);
     if (assessment.objectType !== 'quality-assessment' || !assessment.passed || assessment.subject.id !== ticket.targetStepId ||
       change.objectType !== 'changelist' || change.ticketId !== ticket.id || change.stepId !== ticket.targetStepId || change.commit !== delivery.candidateRevision) {
-      throw new Error('CR delivery evidence does not match its target and candidate');
+      throw new Error('CR propagation evidence does not match its target and candidate');
     }
     const steps = (await this.repository.list({ objectType: 'step', projectId: ticket.projectId }))
       .filter((object): object is Step => object.objectType === 'step' && object.phaseId === ticket.phaseId)
       .sort((a, b) => STEP_TYPE_ORDER[a.type] - STEP_TYPE_ORDER[b.type]);
     const target = await state.requireStep(ticket.targetStepId);
     const downstream = steps.filter(step => STEP_TYPE_ORDER[step.type] > STEP_TYPE_ORDER[target.type]);
-    const routed = await registration.routeAndAssign(ticket.id, { administrative: true });
-    const actor = await registration.actorById(routed.assignment.assigneeActorId);
-    let verdict = ticket.acceptanceRecords.find(record => record.requestId === delivery.requestId)?.verdict;
-    if (!verdict) {
-      if (!this.options.reviewTicket) throw new Error('Independent Ticket review is not configured');
+    await this.restoreSkippedLegacyVerification(ticket, target, registration, state, workflow);
+    const previous = ticket.acceptanceRecords.find(record =>
+      record.requestId === delivery.requestId && record.verdict.decision === 'accept');
+    let proposed = previous?.verdict.propagation ?? null;
+    if (!previous && downstream.length > 0) {
+      if (!this.options.reviewTicket) throw new Error('Independent CR propagation is not configured');
+      const actor = await registration.actorById(pending.actorId);
       const payload: TicketReviewPayload = {
-        kind: 'ticket-acceptance', projectId: ticket.projectId, phaseId: ticket.phaseId, subjectId: ticket.id,
+        kind: 'ticket-propagation', projectId: ticket.projectId, phaseId: ticket.phaseId, subjectId: ticket.id,
         candidateIdentity: delivery.candidateRevision ?? delivery.changelistId,
         evidence: [
-          { ref: ticket.id, content: JSON.stringify({ name: ticket.name, acceptance: ticket.acceptance, contractDelta: ticket.contractDelta, implementationPlan: ticket.implementationPlan, originFailures: ticket.originFailures.map(failure => ({ identity: failure.identity, summary: failure.summary })) }) },
+          { ref: ticket.id, content: JSON.stringify({
+            name: ticket.name, contractDelta: ticket.contractDelta, implementationPlan: ticket.implementationPlan,
+            originFailures: ticket.originFailures.map(failure => ({ identity: failure.identity, summary: failure.summary })),
+          }) },
           { ref: assessment.id, content: JSON.stringify(assessment) },
           { ref: change.id, content: JSON.stringify(change) },
           { ref: 'eligible-downstream-steps', content: JSON.stringify(downstream.map(step => ({ id: step.id, type: step.type, outputs: step.outputs, acceptance: step.acceptance }))) },
@@ -61,46 +108,91 @@ export class TicketAcceptanceService {
         ],
       };
       const answer = await this.options.reviewTicket({
-        logicalRequestId: delivery.requestId,
+        logicalRequestId: pending.requestId,
         actor: { actorId: actor.id, role: actor.roleId, roleVersion: actor.roleVersion, modelPool: actor.modelPool },
         payload,
       });
-      if (answer.kind !== 'ticket-acceptance') throw new Error('Unexpected Ticket acceptance verdict kind');
-      if (answer.evidenceRefs.some(ref => !payload.evidence.some(item => item.ref === ref))) throw new Error('Reporter cited evidence outside this delivery');
-      if (answer.propagation && !downstream.some(step => step.id === answer.propagation?.targetStepId)) throw new Error('Reporter proposed a non-downstream CR target');
-      verdict = answer;
-      await workflow.recordAcceptance(ticket.id, actor.id, verdict);
+      if (answer.kind !== 'ticket-propagation') throw new Error('Unexpected CR propagation verdict kind');
+      if (answer.evidenceRefs.some(ref => !payload.evidence.some(item => item.ref === ref))) {
+        throw new Error('CR propagation cited evidence outside its delivery');
+      }
+      proposed = answer.propagation;
     }
-    if (verdict.decision !== 'accept') {
-      await lifecycle.transition(ticket.id, 'reopened', {
-        initiatorActorId: actor.id, reasonCode: `ticket.acceptance_${verdict.decision}`,
-        reason: verdict.reason, evidenceRefs: verdict.evidenceRefs,
-      });
-      return { status: 'rejected', closed: false };
-    }
-    if (verdict.propagation) {
-      const proposed = verdict.propagation;
-      if (!downstream.some(step => step.id === proposed.targetStepId)) throw new Error('Reporter proposed a non-downstream CR target');
+    if (proposed) {
+      const proposedTarget = proposed.targetStepId;
+      if (!downstream.some(step => step.id === proposedTarget)) throw new Error('CR propagation proposed a non-downstream target');
       const child = await workflow.openChangeRequest({
         changeKind: ticket.changeKind === 'dependency' ? 'work-correction' : ticket.changeKind,
-        creatorActorId: actor.id, sourceTicketIds: ticket.sourceTicketIds,
+        creatorActorId: pending.actorId, sourceTicketIds: ticket.sourceTicketIds,
         triggerStepId: ticket.triggerStepId, sourceStepId: ticket.targetStepId,
-        targetStepId: proposed.targetStepId, propagationStepIds: [proposed.targetStepId],
+        targetStepId: proposedTarget, propagationStepIds: [proposedTarget],
         parentChangeRequestId: ticket.id,
-        sourceExternalId: `reporter-propagation:${delivery.requestId}`,
-        contractDelta: { summary: proposed.summary, before: ticket.contractDelta.before, after: [...new Set([...ticket.contractDelta.after, proposed.summary])], affectedArtifacts: [...new Set([...ticket.contractDelta.affectedArtifacts, ...proposed.affectedArtifacts])] },
+        sourceExternalId: 'reporter-propagation:' + (previous ? delivery.requestId : pending.requestId),
+        contractDelta: {
+          summary: proposed.summary, before: ticket.contractDelta.before,
+          after: [...new Set([...ticket.contractDelta.after, proposed.summary])],
+          affectedArtifacts: [...new Set([...ticket.contractDelta.affectedArtifacts, ...proposed.affectedArtifacts])],
+        },
         implementationPlan: proposed.implementationPlan, verificationGate: proposed.verificationGate,
       });
       await registration.register(child.id);
       const next = await state.requireStep(child.targetStepId);
-      if (child.state !== 'closed' && child.state !== 'cancelled' && (next.state === 'closed' || next.state === 'delivered')) await state.transitionStep(next, 'reopened');
+      if (child.state !== 'closed' && child.state !== 'cancelled' && (next.state === 'closed' || next.state === 'delivered')) {
+        await state.transitionStep(next, 'reopened');
+      }
     }
-    ticket = await state.requireTicket(ticket.id) as ChangeRequestTicket;
-    await workflow.setSolution(ticket.id, {
-      ...ticket.solution!, status: 'verified', verification: [...ticket.solution!.verification, verdict.reason], updatedAt: new Date().toISOString(),
+    await workflow.completePropagationReview(ticket.id, pending.requestId);
+  }
+
+  /** A closed preceding hop may have changed a paired baseline after its verifier last ran. */
+  private async restoreSkippedLegacyVerification(
+    ticket: ChangeRequestTicket,
+    target: Step,
+    registration: TicketRegistrationService,
+    state: ProjectStateService,
+    workflow: TicketWorkflow,
+  ): Promise<void> {
+    if (!ticket.parentChangeRequestId || !ticket.acceptanceRecords.some(record =>
+      record.requestId === ticket.stageClosure?.deliveryRequestId && record.verdict.decision === 'needs-evidence')) return;
+    const parent = await state.requireTicket(ticket.parentChangeRequestId);
+    if (parent.type !== 'change-request' || parent.state !== 'closed' || parent.changeKind !== 'corrective') return;
+    const previous = await state.requireStep(parent.targetStepId);
+    if (!previous.pairedStepId) return;
+    const paired = await state.requireStep(previous.pairedStepId);
+    if (STEP_TYPE_ORDER[paired.type] <= STEP_TYPE_ORDER[previous.type] ||
+        STEP_TYPE_ORDER[paired.type] >= STEP_TYPE_ORDER[target.type]) return;
+    const parentDelivery = parent.deliveries.at(-1);
+    if (!parentDelivery) return;
+    const [project, change] = await Promise.all([
+      this.repository.read(ticket.projectId),
+      this.repository.read(parentDelivery.changelistId),
+    ]);
+    if (project.objectType !== 'project' || change.objectType !== 'changelist' ||
+        change.ticketId !== parent.id || change.commit !== parentDelivery.candidateRevision) return;
+    const baseline = developmentBaselineTestAssetPaths(previous, project.language);
+    const affected = baseline.filter(path => change.entries.some(entry => entry.path === path));
+    if (affected.length === 0) return;
+    const prior = paired.qualityAssessmentId ? await this.repository.read(paired.qualityAssessmentId) : undefined;
+    if (prior?.objectType === 'quality-assessment' && prior.passed && prior.createdAt >= change.createdAt &&
+        affected.every(path => prior.verificationRuns?.some(run => run.selectors.includes(path)))) return;
+
+    const existing = (await workflow.list()).find(candidate => candidate.type === 'change-request' &&
+      candidate.parentChangeRequestId === parent.id && candidate.targetStepId === paired.id && candidate.state !== 'cancelled');
+    const correction = existing ?? await workflow.openChangeRequest({
+      changeKind: 'corrective', creatorActorId: parentDelivery.submittedByActorId,
+      sourceTicketIds: parent.sourceTicketIds, triggerStepId: parent.triggerStepId,
+      sourceStepId: previous.id, targetStepId: paired.id, propagationStepIds: [paired.id],
+      parentChangeRequestId: parent.id, sourceExternalId: `paired-verification:${parentDelivery.requestId}:${paired.id}`,
+      contractDelta: {
+        summary: `Verify the updated baseline owned by ${previous.name} in ${paired.name}.`,
+        before: parent.contractDelta.before, after: parent.contractDelta.after, affectedArtifacts: affected,
+      },
+      implementationPlan: ['Run this Step’s declared tests on the updated candidate and record the result.'],
+      verificationGate: [`Pass the ${paired.name} gate on the updated baseline: ${affected.join(', ')}.`],
     });
-    const closed = await workflow.closeVerified(ticket.id);
-    if (closed.state !== 'closed') throw new Error('Reporter acceptance did not close its CR');
-    return { status: 'applied', closed: true };
+    await registration.register(correction.id);
+    if (correction.state !== 'closed' && (paired.state === 'closed' || paired.state === 'delivered')) {
+      await state.transitionStep(paired, 'reopened');
+    }
   }
 }

@@ -892,7 +892,15 @@ describe('ProjectOrchestrator', () => {
     expect(pm).toBeDefined();
     const intakeTickets = tickets.filter((ticket) => ticket.source.kind === 'pm-intake');
     expect(intakeTickets.length).toBeGreaterThanOrEqual(4);
-    expect(intakeTickets.every((ticket) => ticket.creatorActorId !== pm?.id && ticket.reporterActorId === ticket.creatorActorId)).toBe(true);
+    for (const ticket of intakeTickets) {
+      expect(ticket.creatorActorId).not.toBe(pm?.id);
+      if (ticket.type === 'change-request') {
+        expect(ticket.stageClosure?.reporterActorId).toBeDefined();
+        expect(ticket.reporterActorId).toBe(ticket.stageClosure?.reporterActorId);
+      } else {
+        expect(ticket.reporterActorId).toBe(ticket.creatorActorId);
+      }
+    }
     const phaseAssessments = objectsOf(await setup.repository.list({
       objectType: 'quality-assessment',
       projectId: setup.graph.project.id,
@@ -1011,9 +1019,11 @@ describe('ProjectOrchestrator', () => {
     expect(downstream.length).toBeGreaterThan(0);
     for (const hop of downstream) {
       expect(hop.implementationPlan).toEqual(['Apply the accepted delta']);
-      expect(hop.reporterActorId).toBe(hop.creatorActorId);
+      expect(hop.reporterActorId).toBe(hop.deliveries.at(-1)?.submittedByActorId);
+      expect(hop.stageClosure?.reporterActorId).toBe(hop.reporterActorId);
       const parent = hops.find(candidate => candidate.id === hop.parentChangeRequestId)!;
-      expect(parent.acceptanceRecords.at(-1)?.verdict).toMatchObject({ decision: 'accept', propagation: { targetStepId: hop.targetStepId } });
+      expect(parent.acceptanceRecords).toEqual([]);
+      expect(parent.propagationReview).toMatchObject({ actorId: hop.creatorActorId, completedAt: expect.any(String) });
       expect(hop.contractDelta.before).toEqual(parent.contractDelta.before);
     }
     expect(bug?.objectType === 'ticket' && bug.type === 'bug' && bug.changelistIds).toHaveLength(1);
@@ -1073,7 +1083,7 @@ describe('ProjectOrchestrator', () => {
     expect(integrated).toContain(bugs[0]!.id);
   });
 
-  it('merges an independently accepted CR once and leaves original Bug replay to its reporter', async () => {
+  it('merges a stage-verified CR once and leaves original Bug replay to its reporter', async () => {
     const setup = await fixture();
     const integratedTicketIds: string[] = [];
     let failedFunctional = false;
@@ -1614,7 +1624,7 @@ describe('ProjectOrchestrator', () => {
     // that CR's own quality debt rather than a defect against the Step's Story.
     expect(requests.some((ticket) => ticket.id === enhancements[0]?.parentTicketId)).toBe(true);
 
-    // Its independent correction is accepted before the parent CR resumes.
+    // Its own Step closes the correction before the parent CR resumes.
     expect(requests.some((ticket) =>
       ticket.type === 'change-request' && ticket.sourceTicketIds.includes(enhancements[0]!.id))).toBe(true);
     expect(calls.filter((call) => call === 'P1-S005:change-request')).toHaveLength(3);
@@ -1811,9 +1821,10 @@ function options(
         const targets: Record<string, string> = { code: 'CODE', 'requirement-analysis': 'REQUIREMENT_ANALYSIS', 'high-level-design': 'HIGH_LEVEL_DESIGN', 'detailed-design': 'DETAILED_DESIGN', 'unit-test': 'UNIT_TEST', 'integration-test': 'INTEGRATION_TEST', 'module-test': 'MODULE_TEST', 'functional-test': 'FUNCTIONAL_TEST' };
         return { kind: 'problem-confirmation', decision: 'confirmed', reason: 'Verifier confirmed the supplied evidence', evidenceRefs: ['original-finding'], ticketType: report.category === 'change-request' || report.category === 'dependency' ? 'change-request' : 'bug', targetStepId: steps.find(step => step.type === (targets[report.target] ?? 'FUNCTIONAL_TEST'))!.id as never };
       }
+      if (input.payload.kind !== 'ticket-propagation') throw new Error('Stage-verified CRs only request a propagation decision');
       const steps = JSON.parse(input.payload.evidence.find(item => item.ref === 'eligible-downstream-steps')!.content) as Array<{ id: string; outputs: string[] }>;
       const next = steps[0];
-      return { kind: 'ticket-acceptance', decision: 'accept', reason: 'Reporter independently accepted the hop', evidenceRefs: [input.payload.subjectId], propagation: next ? { targetStepId: next.id as never, summary: 'Apply the accepted delta', affectedArtifacts: next.outputs, implementationPlan: ['Apply the accepted delta'], verificationGate: ['Own gate passes'] } : null };
+      return { kind: 'ticket-propagation', reason: 'Decided the verified change needs a downstream hop', evidenceRefs: [input.payload.subjectId], propagation: next ? { targetStepId: next.id as never, summary: 'Apply the accepted delta', affectedArtifacts: next.outputs, implementationPlan: ['Apply the accepted delta'], verificationGate: ['Own gate passes'] } : null };
     },
     plugins: new PluginHost(),
     git: {

@@ -219,39 +219,46 @@ describe('compiler rule release attachments', () => {
     },
   );
 
-  it.each(['genesis.yaml', 'work-code-implement.yaml', 'scenario-outcome.yaml'])('rejects staging publication when %s disappears after source preflight', async (missing) => {
-    const temporaryRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-missing-staged-rule-'));
-    try {
-      const scripts = path.join(temporaryRoot, 'scripts');
-      const tools = path.join(temporaryRoot, 'fixture-tools');
-      const pkgDirectory = path.join(temporaryRoot, 'node_modules', '.bin');
-      await fs.mkdir(scripts);
-      await fs.mkdir(tools);
-      await fs.mkdir(pkgDirectory, { recursive: true });
-      await fs.cp(path.join(repositoryRoot, 'rules'), path.join(temporaryRoot, 'rules'), { recursive: true });
-      await fs.mkdir(path.join(temporaryRoot, 'docs'));
-      await fs.mkdir(path.join(temporaryRoot, 'skills'));
-      await fs.mkdir(path.join(temporaryRoot, 'debug-wiki'));
-      await fs.writeFile(path.join(temporaryRoot, 'docs', 'agent_skills.md'), 'Fixture skill documentation');
-      for (const name of ['README.md', 'LICENSE', 'NOTICE', 'config.example.yaml', '.env.example']) {
-        await fs.writeFile(path.join(temporaryRoot, name), 'Fixture attachment');
-      }
-      await fs.writeFile(path.join(temporaryRoot, 'package.json'), JSON.stringify({ version: '0.3.0' }));
-      for (const name of ['package.sh', 'script_i18n.mjs']) {
-        await fs.copyFile(path.join(repositoryRoot, 'scripts', name), path.join(scripts, name));
-      }
-      // Exercise the real shell and staging filesystem without invoking npm or native compilation.
-      const npmFixture = path.join(tools, 'npm');
-      await fs.writeFile(npmFixture, `#!/usr/bin/env bash
+  async function prepareStandaloneFixture(temporaryRoot: string) {
+    const scripts = path.join(temporaryRoot, 'scripts');
+    const tools = path.join(temporaryRoot, 'fixture-tools');
+    const pkgDirectory = path.join(temporaryRoot, 'node_modules', '.bin');
+    await fs.mkdir(scripts);
+    await fs.mkdir(tools);
+    await fs.mkdir(pkgDirectory, { recursive: true });
+    await fs.cp(path.join(repositoryRoot, 'rules'), path.join(temporaryRoot, 'rules'), { recursive: true });
+    await fs.mkdir(path.join(temporaryRoot, 'docs'));
+    await fs.writeFile(path.join(temporaryRoot, 'docs', 'agent_skills.md'), 'Fixture skill documentation');
+    for (const name of ['README.md', 'LICENSE', 'NOTICE', 'config.example.yaml', '.env.example']) {
+      await fs.writeFile(path.join(temporaryRoot, name), 'Fixture attachment');
+    }
+    await fs.writeFile(path.join(temporaryRoot, 'package.json'), JSON.stringify({
+      version: '0.3.0',
+      files: requiredRuleSources.map(source => `rules/${source}`),
+    }));
+    await fs.writeFile(path.join(temporaryRoot, 'package-lock.json'), '{}');
+    for (const name of ['package.sh', 'script_i18n.mjs', 'package-assets.mjs']) {
+      await fs.copyFile(path.join(repositoryRoot, 'scripts', name), path.join(scripts, name));
+    }
+    // Run the real shell, smoke test and archiver using a fixture CLI and a fixed host target.
+    await fs.writeFile(path.join(tools, 'uname'), `#!/usr/bin/env bash
+case "$1" in
+  -s) printf '%s\\n' Linux ;;
+  -m) printf '%s\\n' x86_64 ;;
+  *) exec /usr/bin/uname "$@" ;;
+esac
+`, { mode: 0o755 });
+    await fs.writeFile(path.join(tools, 'npm'), `#!/usr/bin/env bash
 set -eu
 if [[ "$*" == "run --silent build:pkg" ]]; then
   mkdir -p dist/pkg-build
   printf 'fixture entry\\n' > dist/pkg-build/xcompiler.cjs
+  if [[ -n "\${RULE_RESOURCE_TO_REMOVE:-}" ]]; then
+    rm -- "rules/$RULE_RESOURCE_TO_REMOVE"
+  fi
 fi
-`);
-      await fs.chmod(npmFixture, 0o755);
-      const pkgFixture = path.join(pkgDirectory, 'pkg');
-      await fs.writeFile(pkgFixture, `#!/usr/bin/env bash
+`, { mode: 0o755 });
+    await fs.writeFile(path.join(pkgDirectory, 'pkg'), `#!/usr/bin/env bash
 set -eu
 output=''
 while [[ $# -gt 0 ]]; do
@@ -259,24 +266,50 @@ while [[ $# -gt 0 ]]; do
 done
 cat > "$output" <<'PROGRAM'
 #!/usr/bin/env bash
-if [[ "\${1:-}" == '--version' ]]; then printf '%s\\n' '0.3.0'; fi
+case "$1" in
+  --version) printf '%s\\n' '0.3.0' ;;
+  --help) [[ "\${FIXTURE_HELP_FAILURE:-}" != 1 ]] ;;
+esac
 PROGRAM
-rm -- "rules/$RULE_RESOURCE_TO_REMOVE"
-`);
-      await fs.chmod(pkgFixture, 0o755);
-      await expect(execute('bash', [path.join(scripts, 'package.sh'), 'linux-x64'], {
-        cwd: temporaryRoot,
-        env: {
-          ...process.env, PATH: `${tools}${path.delimiter}${process.env.PATH ?? ''}`,
-          XC_LANG: 'en', RULE_RESOURCE_TO_REMOVE: missing,
-        },
-        timeout: 10_000,
-      })).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining(`rules/${missing}`) });
-      await expect(fs.stat(path.join(temporaryRoot, 'dist', 'pkg', 'xcompiler-linux-x64')))
-        .rejects.toMatchObject({ code: 'ENOENT' });
-      await expect(fs.stat(path.join(temporaryRoot, 'dist', 'pkg', 'xcompiler-linux-x64.staging')))
-        .rejects.toMatchObject({ code: 'ENOENT' });
-      expect(await fs.readdir(path.join(temporaryRoot, 'dist', 'pkg'))).toEqual([]);
+`, { mode: 0o755 });
+    return (env: NodeJS.ProcessEnv = {}) => execute('bash', [path.join(scripts, 'package.sh'), 'linux-x64'], {
+      cwd: temporaryRoot,
+      env: { ...process.env, PATH: `${tools}${path.delimiter}${process.env.PATH ?? ''}`, XC_LANG: 'en', ...env },
+      timeout: 10_000,
+    });
+  }
+
+  it.each(['genesis.yaml', 'work-code-implement.yaml', 'scenario-outcome.yaml'])('rejects staging publication when %s disappears after source preflight', async (missing) => {
+    const temporaryRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-missing-staged-rule-'));
+    try {
+      const runPackage = await prepareStandaloneFixture(temporaryRoot);
+      await expect(runPackage({ RULE_RESOURCE_TO_REMOVE: missing })).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining(`rules/${missing}`),
+      });
+      await expect(fs.stat(path.join(temporaryRoot, 'dist', 'pkg'))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await fs.rm(temporaryRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the published archive and checksums when a replacement fails its help smoke test', async () => {
+    const temporaryRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-failed-package-smoke-'));
+    try {
+      const runPackage = await prepareStandaloneFixture(temporaryRoot);
+      await runPackage();
+      const output = path.join(temporaryRoot, 'dist', 'pkg');
+      const archive = path.join(output, 'xcompiler-linux-x64.tar.gz');
+      const checksums = path.join(output, 'SHA256SUMS');
+      const originalArchive = await fs.readFile(archive);
+      const originalChecksums = await fs.readFile(checksums, 'utf8');
+
+      await expect(runPackage({ FIXTURE_HELP_FAILURE: '1' })).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining('--help'),
+      });
+      expect(await fs.readFile(archive)).toEqual(originalArchive);
+      expect(await fs.readFile(checksums, 'utf8')).toBe(originalChecksums);
     } finally {
       await fs.rm(temporaryRoot, { recursive: true, force: true });
     }

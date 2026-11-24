@@ -47,9 +47,11 @@ import { phaseDeliveryGate } from '../../src/domain/quality/delivery_gate.js';
 import { FileDebugWiki } from '../../src/infrastructure/knowledge/file_debug_wiki.js';
 import { FilePlanStore } from '../../src/infrastructure/planning/file_plan_store.js';
 import { DomainObjectRepository } from '../../src/infrastructure/repository/domain_object_repository.js';
+import { GitRepositoryService } from '../../src/infrastructure/git/git_repository_service.js';
 import { runRunCommand } from '../../src/runtime/commands.js';
 import { runExecute } from '../../src/runtime/run.js';
 import { silentRuntimeIO } from '../../src/runtime/io.js';
+import { isRuntimeRetainedCrCandidateCurrent } from '../../src/runtime/ticket_review.js';
 import { createSandbox } from '../../src/sandbox/factory.js';
 import type { Sandbox } from '../../src/sandbox/types.js';
 import { ProjectContainer } from '../../src/workspace/project_container.js';
@@ -64,9 +66,43 @@ vi.mock('../../src/llm/preflight.js', () => ({
 }));
 vi.mock('../../src/sandbox/factory.js', () => ({ createSandbox: vi.fn() }));
 
+it('proves reused CR evidence only in its clean registered Git worktree', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-current-cr-candidate-'));
+  try {
+    const container = new ProjectContainer(root);
+    const canonical = container.canonical().workspace;
+    await canonical.ensure('.');
+    const canonicalGit = new GitRepositoryService(canonical.root);
+    await canonicalGit.ensureRepository({ name: 'CR Candidate', email: 'fixture@example.invalid' }, { initialBranch: 'master' });
+    const delivery = { candidateRevision: await canonicalGit.head() };
+    const canonicalBinding = {
+      kind: 'canonical', relativePath: 'worktrees/master', branch: 'master', revision: delivery.candidateRevision,
+      reason: 'recovered', boundAt: new Date().toISOString(),
+    } as const;
+    const prove = (workspaceBinding: Parameters<typeof isRuntimeRetainedCrCandidateCurrent>[2]['workspaceBinding']) =>
+      isRuntimeRetainedCrCandidateCurrent(container, canonicalGit, { workspaceBinding }, delivery);
+    await expect(prove(canonicalBinding)).resolves.toBe(true);
+    await canonical.writeFile('uncommitted.txt', 'Change after the assessed candidate\n');
+    await expect(prove(canonicalBinding)).resolves.toBe(false);
+
+    const ticketId = randomUUID();
+    const branch = 'xcompiler/ticket/' + ticketId;
+    const linked = container.ticket(ticketId, branch).workspace.root;
+    await fs.mkdir(path.dirname(linked), { recursive: true });
+    await canonicalGit.addWorktree({ path: linked, branch, startPoint: delivery.candidateRevision });
+    const linkedBinding = { ...canonicalBinding, kind: 'ticket', branch, relativePath: 'worktrees/tickets/' + ticketId } as const;
+    await expect(prove(linkedBinding)).resolves.toBe(true);
+    await expect(prove({ ...linkedBinding, branch: 'unrelated' })).resolves.toBe(false);
+    await fs.symlink(linked, path.join(container.worktreesRoot, 'redirected'));
+    await expect(prove({ ...linkedBinding, relativePath: 'worktrees/redirected' })).resolves.toBe(false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 describe('Runtime initializes the configured knowledge store', () => {
-  it.each(['after-application', 'before-delivery', 'after-delivery', 'before-review', 'after-failed-review'] as const)(
-    'resumes a CR through its reporter model and immutable Git candidate at the Run boundary (%s)', async interruptionPoint => {
+  it.each(['after-application', 'before-delivery', 'after-delivery', 'before-propagation', 'after-failed-propagation'] as const)(
+    'closes a CR at its target gate and recovers its separate propagation request at the Run boundary (%s)', async interruptionPoint => {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-runtime-review-')));
     const envKeys = ['XC_PATH', 'XCOMPILER_PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'] as const;
     const previous = envKeys.map(key => process.env[key]);
@@ -80,13 +116,13 @@ describe('Runtime initializes the configured knowledge store', () => {
         calls.push(parsed);
         const payload = JSON.parse(parsed.messages.at(-1)!.content) as TicketReviewPayload;
         response.writeHead(200, { 'content-type': 'application/json' });
-        if (interruptionPoint === 'after-failed-review' && calls.length === 1) {
+        if (interruptionPoint === 'after-failed-propagation' && calls.length === 1) {
           response.end(JSON.stringify({ model: parsed.model, choices: [{ index: 0,
             message: { content: null, reasoning: 'Unfinished reasoning' }, finish_reason: 'length' }] }));
           return;
         }
         response.end(JSON.stringify({ model: parsed.model, choices: [{ index: 0, message: { content: JSON.stringify({
-          kind: 'ticket-acceptance', decision: 'accept', reason: 'The candidate implements the accepted delta',
+          kind: 'ticket-propagation', reason: 'The closed change has no further downstream impact',
           evidenceRefs: [payload.subjectId], propagation: null,
         }) }, finish_reason: 'stop' }] }));
       });
@@ -117,18 +153,18 @@ describe('Runtime initializes the configured knowledge store', () => {
       const reporting = graph.steps.find(step => step.type === 'DETAILED_DESIGN')!;
       const target = graph.steps.find(step => step.type === 'CODE')!;
       const registration = new TicketRegistrationService(repository);
-      const reporter = await registration.actorById(await registration.discovererActorIdForStep(reporting.id));
-      await repository.update(reviseActor(reporter, { modelPool: 'reporter' }), reporter.state);
+      const creator = await registration.actorById(await registration.discovererActorIdForStep(reporting.id));
+      await repository.update(reviseActor(creator, { modelPool: 'reporter' }), creator.state);
       const workflow = new TicketWorkflow(repository);
       const source = await workflow.storyForStep(reporting.id);
       const ticket = await workflow.openChangeRequest({
-        changeKind: 'work-correction', creatorActorId: reporter.id, sourceTicketIds: [source.id],
+        changeKind: 'work-correction', creatorActorId: creator.id, sourceTicketIds: [source.id],
         triggerStepId: reporting.id, sourceStepId: reporting.id, targetStepId: target.id, propagationStepIds: [target.id],
         contractDelta: { summary: 'Implement the accepted output', before: ['Missing output'], after: ['Accepted output'], affectedArtifacts: ['src/main.py'] },
         implementationPlan: ['Implement the declared output'], verificationGate: ['The output matches the contract'],
       });
       const assigned = await registration.routeAndAssign(ticket.id);
-      const interruption = new Error('Interrupt before reporter acceptance');
+      const interruption = new Error('Interrupt before downstream propagation');
       const controller = new ProjectController(repository, { reviewTicket: async () => { throw interruption; } });
       const work = await controller.start({ phase: graph.phases[0]!, step: target, ticket: assigned.ticket });
       const kpis = await Promise.all(work.step.kpiIds.map(id => repository.read(id)));
@@ -157,9 +193,16 @@ describe('Runtime initializes the configured knowledge store', () => {
           return commit(objects);
         })
         : undefined;
-      await expect(controller.completeChangeRequestStep({ work, qualityAssessmentId: assessment.id,
+      const completion = controller.completeChangeRequestStep({ work, qualityAssessmentId: assessment.id,
         summary: 'Implemented output', entries: [{ path: 'src/main.py', operation: 'create' }], commit: revision,
-      })).rejects.toBe(interruption);
+      });
+      const locallyClosed = interruptionPoint === 'before-propagation' || interruptionPoint === 'after-failed-propagation';
+      if (locallyClosed) {
+        await expect(completion).resolves.toMatchObject({ closed: true });
+        await expect(controller.resumePropagation(ticket.id)).rejects.toBe(interruption);
+      } else {
+        await expect(completion).rejects.toBe(interruption);
+      }
       interruptedDelivery?.mockRestore();
       interruptedCommit?.mockRestore();
       const interrupted = await repository.read(ticket.id);
@@ -168,6 +211,13 @@ describe('Runtime initializes the configured knowledge store', () => {
         { stepId: target.id, verificationAssessmentId: assessment.id },
       ] });
       expect(interrupted.deliveries).toHaveLength(interruptedCommit ? 0 : 1);
+      if (locallyClosed) {
+        expect(interrupted).toMatchObject({
+          state: 'closed', reporterActorId: assigned.assignment.assigneeActorId,
+          propagationReview: { actorId: creator.id, deliveryRequestId: interrupted.deliveries[0]!.requestId },
+        });
+        expect(interrupted.propagationReview?.completedAt).toBeUndefined();
+      }
       await workspace.writeFile('src/main.py', 'print("later working tree edit")\n');
       const planPath = container.control.abs('plan.P1.json');
       await new FilePlanStore().savePlan(planPath, draft);
@@ -177,14 +227,15 @@ describe('Runtime initializes the configured knowledge store', () => {
       config.llm.pools.reporter = ['reporter'];
       await fs.writeFile(configPath, YAML.stringify(config));
       await fs.writeFile(path.join(root, LLM_DYNAMIC_SCORES_FILE), 'local: 0.5\n');
-      const unexpectedExecution = vi.fn(async (): Promise<never> => { throw new Error('No project command is part of this reporter recovery fixture'); });
+      const unexpectedExecution = vi.fn(async (): Promise<never> => { throw new Error('Propagation recovery does not run project commands'); });
       vi.mocked(createSandbox).mockReturnValue({ kind: 'subprocess', build: vi.fn(async () => ({ rebuilt: false, reason: 'Preparation outside this fixture' })),
         exec: unexpectedExecution, runProgram: unexpectedExecution, runTests: unexpectedExecution, installDeps: unexpectedExecution });
       const stop = new Error('Stop before subsequent Step execution');
       vi.spyOn(DomainAttemptRunner.prototype, 'run').mockRejectedValue(stop);
       const command = { workspace: container.root, planArg: planPath, configPath,
         debugWikiPath: path.join(root, 'debug-wiki'), io: { ...silentRuntimeIO, permissionPolicy: 'auto' }, recordReplayMode: 'off' } as const;
-      const failedRequestId = interruptionPoint === 'after-failed-review' ? interrupted.deliveries[0]!.requestId : undefined;
+      const failedRequestId = interruptionPoint === 'after-failed-propagation' ? interrupted.propagationReview?.requestId : undefined;
+      if (interruptionPoint === 'after-failed-propagation') expect(failedRequestId).toBeDefined();
       if (failedRequestId) {
         expect(await runRunCommand(command)).toMatchObject({ status: 'error', message: expect.stringContaining('only reasoning') });
         expect(await runRunCommand(command)).toMatchObject({ status: 'error', message: expect.stringContaining(failedRequestId) });
@@ -194,8 +245,8 @@ describe('Runtime initializes the configured knowledge store', () => {
         });
         expect(calls).toHaveLength(1);
         await repository.load();
-        expect(await repository.read(ticket.id)).toMatchObject({ state: 'deliver', attempts: interrupted.attempts,
-          deliveries: interrupted.deliveries, acceptanceRecords: [] });
+        expect(await repository.read(ticket.id)).toMatchObject({ state: 'closed', attempts: interrupted.attempts,
+          deliveries: interrupted.deliveries, acceptanceRecords: [], propagationReview: interrupted.propagationReview });
       }
       const result = await runRunCommand({ ...command, retryCrReviewRequestId: failedRequestId });
       expect(result).toMatchObject({ status: 'error', message: stop.message });
@@ -203,7 +254,7 @@ describe('Runtime initializes the configured knowledge store', () => {
       expect(calls.every(call => call.model === 'reporter-model')).toBe(true);
       if (failedRequestId) expect(calls[1]!.messages).toEqual(calls[0]!.messages);
       const payload = JSON.parse(calls.at(-1)!.messages.at(-1)!.content) as TicketReviewPayload;
-      expect(payload).toMatchObject({ subjectId: ticket.id, candidateIdentity: revision });
+      expect(payload).toMatchObject({ kind: 'ticket-propagation', subjectId: ticket.id, candidateIdentity: revision });
       expect(payload.evidence).toContainEqual({ ref: `${revision}:src/main.py`, content: 'print("accepted candidate")\n' });
       await repository.load();
       const accepted = await repository.read(ticket.id);
@@ -213,9 +264,10 @@ describe('Runtime initializes the configured knowledge store', () => {
       expect(delivery).toMatchObject({ assessmentId: assessment.id, candidateRevision: revision,
         changelistId: interrupted.applications[0]!.changelistId });
       if (interrupted.deliveries[0]) expect(delivery).toEqual(interrupted.deliveries[0]);
-      expect(accepted).toMatchObject({ state: 'closed', reporterActorId: reporter.id, attempts: interrupted.attempts,
-        applications: interrupted.applications,
-        acceptanceRecords: [{ requestId: delivery.requestId, reporterActorId: reporter.id, verdict: { decision: 'accept' } }],
+      expect(accepted).toMatchObject({ state: 'closed', reporterActorId: assigned.assignment.assigneeActorId, attempts: interrupted.attempts,
+        applications: interrupted.applications, acceptanceRecords: [],
+        stageClosure: { deliveryRequestId: delivery.requestId },
+        propagationReview: { actorId: creator.id, deliveryRequestId: delivery.requestId, completedAt: expect.any(String) },
       });
       if (failedRequestId) {
         expect(await runRunCommand({ ...command, retryCrReviewRequestId: failedRequestId })).toMatchObject({

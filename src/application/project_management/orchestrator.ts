@@ -175,6 +175,7 @@ export class ProjectOrchestrator {
   constructor(private readonly options: ProjectOrchestratorOptions, private readonly draft: Plan) {
     this.scheduler = new ProjectController(options.repository, {
       reviewTicket: options.reviewTicket,
+      isRetainedCrCandidateCurrent: options.isRetainedCrCandidateCurrent,
       readReviewArtifacts: options.readReviewArtifacts,
       readProblemArtifacts: options.readProblemArtifacts,
       replayBugGate: async bug => {
@@ -677,15 +678,20 @@ export class ProjectOrchestrator {
       for (const ticket of objects) {
         if (ticket.objectType !== 'ticket' || ticket.phaseId !== phase.id || ticket.type !== 'change-request') continue;
         const delivery = ticket.deliveries.at(-1);
-        if (!delivery || integratedDeliveries.has(delivery.requestId) || (ticket.state !== 'deliver' && ticket.state !== 'closed')) continue;
-        const accepted = await this.scheduler.resumeAcceptance(ticket.id);
-        await this.outbox.dispatchPending(phase.projectId);
-        if (!accepted.closed) continue;
+        if (!delivery) continue;
         const step = steps.find(candidate => candidate.id === ticket.targetStepId);
         if (!step) throw new Error('Delivered CR has no target in its Phase');
-        const integration = await this.integrateDeliveredTicket(phase, { phase, step, ticket }, steps.length, executed);
-        if (integration.status === 'stopped') return integration.result;
-        integratedDeliveries.add(delivery.requestId);
+        if (!integratedDeliveries.has(delivery.requestId)) {
+          const accepted = await this.scheduler.resumeAcceptance(ticket.id);
+          await this.outbox.dispatchPending(phase.projectId);
+          if (!accepted.closed) continue;
+          const integration = await this.integrateDeliveredTicket(phase, { phase, step, ticket }, steps.length, executed);
+          if (integration.status === 'stopped') return integration.result;
+          if (integration.status === 'reschedule') continue;
+          integratedDeliveries.add(delivery.requestId);
+        }
+        await this.scheduler.resumePropagation(ticket.id);
+        await this.outbox.dispatchPending(phase.projectId);
       }
       const observation = await progress.observe(phase.projectId, phase.id);
       if (observation.stalled) {
@@ -922,7 +928,7 @@ export class ProjectOrchestrator {
         const delivered = await this.options.repository.read(work.ticket.id);
         if (delivered.objectType === 'ticket' && delivered.type === 'change-request') {
           const delivery = delivered.deliveries.at(-1);
-          if (delivery) integratedDeliveries.add(delivery.requestId);
+          if (delivery && integration.status === 'ready') integratedDeliveries.add(delivery.requestId);
         } else if (delivered.objectType === 'ticket' && delivered.type === 'bug' &&
           delivered.state === 'deliver' && integration.status === 'reschedule') {
           const stopped = await this.stopIfSameDeliveredBug({ ...work, ticket: delivered }, steps.length, executed, integration.reason);

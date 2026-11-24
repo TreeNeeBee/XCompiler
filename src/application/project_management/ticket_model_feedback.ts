@@ -67,7 +67,12 @@ export class TicketModelFeedbackService {
     if (ticket.type === 'change-request') {
       if (ticket.changeKind === 'dependency') return [];
       const delivery = ticket.deliveries.at(-1);
-      if (!delivery || !ticket.acceptanceRecords.some(record => record.requestId === delivery.requestId && record.verdict.decision === 'accept')) return [];
+      if (!delivery) return [];
+      const stageVerified = ticket.stageClosure?.deliveryRequestId === delivery.requestId &&
+        ticket.stageClosure.reporterActorId === ticket.reporterActorId &&
+        ticket.stageClosure.reporterActorId === delivery.submittedByActorId;
+      const accepted = ticket.acceptanceRecords.some(record => record.requestId === delivery.requestId && record.verdict.decision === 'accept');
+      if (!stageVerified && !accepted) return [];
       const change = await this.repository.read(delivery.changelistId);
       if (change.objectType !== 'changelist' || change.entries.length === 0) return [];
       const contribution = (ticket.modelContributions ?? []).filter(item => item.passed && item.mode === 'change-request' &&

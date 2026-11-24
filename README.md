@@ -65,8 +65,8 @@ V-model behavior:
 - A verification Step's gate runs two ownership domains — the paired baseline and the supplement the Step wrote itself. A defect confined to that supplement stays in the Step that wrote it; routing it to the paired source would hand that source a file it has no write access to. One failing baseline case is enough to send the whole finding back to the source.
 - Two Change Requests propagating the same hop — same source Step, same target Step, same origin failure — fold into the one already carrying it rather than opening parallel chains.
 - Repeated identical failures stop the Ticket instead of exhausting its budget, and the stop names the failure that recurred. Recurrence is judged by a structural signature built from what the failure *is* — the failing cases, the failure kind, the stable part of the reason — and never from how the attempt happened to run: tool argv, the temporary directory a rerun is given, addresses, and counters all change between otherwise identical failures.
-- A verification failure in downstream CR work can open a linked Bug and block the parent CR until its corrective work passes. Each CR target submits a candidate after its own gate. The original reporter independently reviews the candidate and decides whether another downstream CR is needed. Rejection reopens the same CR. A replacement needs a change to affected output content or new verified test evidence within scope. Restart restores the recorded delivery and decision by request identity.
-- After repair, a Bug waits for its associated CRs to close and the candidate to integrate. Its original reporter then verifies the recorded scope at the original Step. A full passing assessment is required, and a Bug from the Phase delivery gate also replays that gate. The run records observed test case results from pytest or Vitest. A repeated original failure reopens the Bug. An independent failure gets a linked Bug, while the original keeps any observed passing cases and awaits a full passing verification after that work is resolved.
+- A verification failure in downstream CR work can open a linked Bug and block that CR pending correction. The Actor performing the CR's target Step is its reporter. A passing gate for that Step closes the CR on its recorded candidate. PM separately tracks whether the change needs to propagate downstream.
+- A repaired Bug waits for associated propagation, CRs and integration. Its original reporter then replays the recorded scope at its original Step. A full passing assessment is required. A Bug from the Phase delivery gate also replays that gate. A repeated original failure reopens the Bug. An independent failure gets a linked Bug, while the original retains passing case evidence and awaits a full passing verification.
 - PM compares independently filed Bugs before assignment and parks a structural duplicate against the earliest active Bug with the same target Step and failure identity. PM records the routing decision and resolves the duplicate once the original reaches a terminal state.
 - A Change Request carries the propagation scope decided when its chain opened, so a repair confined to the paired baseline tests reaches its verification Step directly instead of walking every Step between.
 - The PM application service owns Project/Phase/V-model advancement. It registers every Ticket, routes it to a registered role by capability, monitors state, records decisions, and caches a rebuildable project-status projection. Domain transition policies remain the final authority.
@@ -180,7 +180,7 @@ xcompiler bootstrap -r path/to/XCompiler -i self_req.md --yes
 | `xcompiler run <phasePlan.json>` | Execute the active phase plan |
 | `xcompiler run --debug-wiki-path <dir>` | Reuse and update a shared layered debug wiki path |
 | `xcompiler run --change-request <file>` | Open a contract change in the Phase in progress, then continue it |
-| `xcompiler run --retry-cr-review <request-id>` | Retry a proved model failure for the current CR delivery, then continue the Phase |
+| `xcompiler run --retry-cr-review <request-id>` | Retry a proved model failure in the current CR propagation decision |
 | `xcompiler run --recheck-cr-diagnosis <review-id>` | Collect candidate evidence and recheck a dismissed CR diagnosis once with its original verifier |
 | `xcompiler run --retry-cr-diagnosis <request-id>` | Retry a proven failed model request within the current CR diagnosis round |
 | `xcompiler load <name.xc>` | Load project config/progress and continue |
@@ -228,14 +228,12 @@ and the Phase gate, and each Step changes only the listed artifacts it owns. Onl
 progress accepts one, and an `id` already used with different content is refused rather than
 replaced.
 
-### Retrying an independent CR review
+### Retrying a CR propagation decision
 
-Use the failed logical model request ID from the run diagnostics or audit log as the argument to
-`xcompiler run --retry-cr-review <request-id>`. The command checks the active Phase, the CR's
-current delivery, and evidence that the model request ended in failure. A retry retains the
-candidate and reporter and creates a linked logical request. Its reply goes through independent
-acceptance before the CR can close. If a retry itself ends in a proved failure, use that failed
-request's ID for a further explicit retry. A plain `run` restores an adopted reply by identity.
+Use the failed logical request ID from the run diagnostics or audit log with
+`xcompiler run --retry-cr-review <request-id>`. It retries a proven terminal model failure of
+the closed CR's pending propagation request. The successor retains the candidate and decision
+actor. A plain `run` restores an adopted propagation response by identity.
 
 ### Rechecking a dismissed CR diagnosis
 

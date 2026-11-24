@@ -27,6 +27,7 @@ import {
   type FailureIdentity,
   changeRequestHopKey,
   failureIdentityKey,
+  isChangeRequestPropagationPending,
   linkDuplicateBugs,
 } from '../../domain/tickets/ticket.js';
 import { ChangelistSchema, type Changelist } from '../../domain/evidence/evidence.js';
@@ -433,7 +434,6 @@ export class TicketWorkflow {
       phaseId: input.targetStep.phaseId,
       stepId: input.targetStep.id,
       creatorActorId: input.creatorActorId,
-      reporterActorId: input.creatorActorId,
       requiredCapabilities: capabilitiesForStep(input.targetStep.type, 'change-request'),
       priority: TICKET_PRIORITY.high,
       parentTicketId: requester.id,
@@ -580,7 +580,7 @@ export class TicketWorkflow {
         ticket.source.externalId === input.sourceExternalId && ticket.parentChangeRequestId === input.parentChangeRequestId);
       if (previous) {
         if (previous.targetStepId !== input.targetStepId || previous.changeKind !== changeKind ||
-          previous.reporterActorId !== input.creatorActorId || !sameIds(previous.sourceTicketIds, input.sourceTicketIds) ||
+          previous.creatorActorId !== input.creatorActorId || !sameIds(previous.sourceTicketIds, input.sourceTicketIds) ||
           canonicalJson(previous.contractDelta) !== canonicalJson(input.contractDelta)) {
           throw new Error('Change Request identity is already bound to a different contract');
         }
@@ -612,7 +612,7 @@ export class TicketWorkflow {
     }
     const sameHop = open.find((ticket) =>
       ticket.changeKind === changeKind && ticket.state !== 'deliver' &&
-      ticket.reporterActorId === input.creatorActorId &&
+      ticket.creatorActorId === input.creatorActorId &&
       changeRequestHopKey({
         sourceStepId: ticket.sourceStepId,
         targetStepId: ticket.targetStepId,
@@ -643,7 +643,6 @@ export class TicketWorkflow {
       // role that happened to open it. A chain crosses roles by design.
       stepId: input.targetStepId,
       creatorActorId: input.creatorActorId,
-      reporterActorId: input.creatorActorId,
       requiredCapabilities: capabilitiesForStep(target.type, 'change-request'),
       priority: source.priority,
       parentTicketId: parent.id,
@@ -1033,11 +1032,11 @@ export class TicketWorkflow {
     application?: ChangeRequestApplicationDecision;
   }): Promise<ChangeRequestTicket> {
     let ticket = await this.requireTicket(input.ticketId);
-    if (ticket.type !== 'change-request') throw new Error('Only a CR uses independent delivery review');
+    if (ticket.type !== 'change-request') throw new Error('Only a CR records a Step gate delivery here');
     if (ticket.state === 'deliver') {
       const delivery = ticket.deliveries.at(-1);
       if (!delivery || delivery.stepId !== input.stepId || delivery.assessmentId !== input.qualityAssessmentId || delivery.candidateRevision !== input.commit) {
-        throw new Error('A pending reporter review cannot be replaced by another candidate');
+        throw new Error('A retained CR delivery cannot be replaced by another candidate');
       }
       return ticket;
     }
@@ -1050,7 +1049,7 @@ export class TicketWorkflow {
     });
     ticket = await this.requireTicket(ticket.id);
     const prepared = await this.lifecycle.prepareTransition(ticket, 'deliver', {
-      reasonCode: 'ticket.delivery_submitted', reason: 'Own delivery gate passed; reporter acceptance is outstanding.',
+      reasonCode: 'ticket.delivery_submitted', reason: 'Own delivery gate passed; candidate and assessment retained.',
       evidenceRefs: [change.id, input.qualityAssessmentId],
     });
     const delivered = TicketSchema.parse({ ...prepared.ticket, deliveries: [...ticket.deliveries, {
@@ -1087,6 +1086,129 @@ export class TicketWorkflow {
     return updated;
   }
 
+  /** Close a CR on the target Step's own retained gate; propagation has its own request. */
+  async closeFromStageGate(ticketId: ObjectId): Promise<ChangeRequestTicket> {
+    const ticket = await this.requireTicket(ticketId);
+    if (ticket.type !== 'change-request') throw new Error('Stage closure requires a Change Request');
+    if (ticket.state === 'closed') return ticket;
+    const delivery = ticket.deliveries.at(-1);
+    const application = ticket.applications.at(-1);
+    const interrupted = ticket.state === 'pending' && ticket.pendingReason === 'interrupted';
+    if ((ticket.state !== 'deliver' && !interrupted) || ticket.blockedByTicketIds.length > 0 ||
+      !ticket.solution || !delivery || delivery.stepId !== ticket.targetStepId ||
+      application?.stepId !== delivery.stepId || application.changelistId !== delivery.changelistId ||
+      application.verificationAssessmentId !== delivery.assessmentId) {
+      throw new Error(`Change Request ${ticket.name} requires its current passing Step delivery for stage closure`);
+    }
+    if (ticket.stageClosure) {
+      if (ticket.stageClosure.deliveryRequestId !== delivery.requestId ||
+        ticket.stageClosure.reporterActorId !== delivery.submittedByActorId) {
+        throw new Error(`Change Request ${ticket.name} has a different stage closure delivery`);
+      }
+      return await this.closeVerified(ticket.id) as ChangeRequestTicket;
+    }
+
+    const [step, change, reporter] = await Promise.all([
+      this.repository.read(delivery.stepId),
+      this.repository.read(delivery.changelistId),
+      this.repository.read(delivery.submittedByActorId),
+    ]);
+    if (step.objectType !== 'step' || step.projectId !== ticket.projectId || step.phaseId !== ticket.phaseId ||
+      change.objectType !== 'changelist' || change.projectId !== ticket.projectId ||
+      change.ticketId !== ticket.id || change.stepId !== step.id || change.commit !== delivery.candidateRevision ||
+      reporter.objectType !== 'actor-registration' || reporter.projectId !== ticket.projectId) {
+      throw new Error(`Change Request ${ticket.name} stage evidence does not match its Step and candidate`);
+    }
+    await this.requirePassingStepAssessment(step.id, delivery.assessmentId, 'CR stage closure requires its own passing assessment');
+
+    const previousVerdict = ticket.acceptanceRecords.find(record =>
+      record.requestId === delivery.requestId && record.verdict.decision === 'accept')?.verdict;
+    const priorChildExists = previousVerdict?.propagation && (await this.list()).some(candidate =>
+      candidate.type === 'change-request' && candidate.parentChangeRequestId === ticket.id &&
+      candidate.source.externalId === `reporter-propagation:${delivery.requestId}`);
+    const tookPropagationDecision = previousVerdict?.propagation === null || priorChildExists;
+    const checkedAt = new Date().toISOString();
+    const stageClosure = { deliveryRequestId: delivery.requestId, reporterActorId: reporter.id, checkedAt };
+    const propagationReview = tookPropagationDecision ? undefined : {
+      deliveryRequestId: delivery.requestId, requestId: createObjectId(), actorId: ticket.creatorActorId,
+    };
+    const built = await this.traces.build(ticket, [{
+      eventType: 'verified',
+      initiatorActorId: reporter.id,
+      initiatorRole: reporter.roleId,
+      reasonCode: 'ticket.cr_stage_gate_passed',
+      reason: `${step.name} verified ${ticket.name} on its own delivery gate.`,
+      evidenceRefs: [delivery.assessmentId, delivery.changelistId],
+      correlationId: ticket.source.correlationId,
+      causationId: ticket.id,
+      occurredAt: checkedAt,
+    }]);
+    const verified = TicketSchema.parse({
+      ...built.ticket,
+      reporterActorId: reporter.id,
+      stageClosure,
+      propagationReview,
+      solution: {
+        ...ticket.solution,
+        status: 'verified',
+        verification: [...new Set([...ticket.solution.verification, delivery.assessmentId])],
+        updatedAt: checkedAt,
+      },
+    });
+    const stepDelivery = new ProjectStateService(this.repository).prepareStepDelivery(step, delivery.assessmentId);
+    await this.repository.commit([...built.events, verified, ...stepDelivery, createDomainEvent({
+      projectId: ticket.projectId,
+      phaseId: ticket.phaseId,
+      stepId: step.id,
+      ticketId: ticket.id,
+      aggregate: { id: ticket.id, objectType: 'ticket' },
+      eventType: 'ticket.cr_stage_gate_passed',
+      payload: {
+        deliveryRequestId: delivery.requestId,
+        assessmentId: delivery.assessmentId,
+        priorReporterActorId: ticket.reporterActorId,
+        reporterActorId: reporter.id,
+        propagationRequestId: propagationReview?.requestId,
+      },
+      correlationId: ticket.source.correlationId,
+      causationId: ticket.id,
+      objectRevision: verified.revision,
+    })]);
+    return await this.closeVerified(ticket.id) as ChangeRequestTicket;
+  }
+
+  async completePropagationReview(ticketId: ObjectId, requestId: ObjectId): Promise<ChangeRequestTicket> {
+    const ticket = await this.requireTicket(ticketId);
+    if (ticket.type !== 'change-request' || ticket.state !== 'closed' ||
+      ticket.propagationReview?.requestId !== requestId ||
+      ticket.propagationReview.deliveryRequestId !== ticket.stageClosure?.deliveryRequestId) {
+      throw new Error('Propagation completion requires the same closed Change Request and propagation request');
+    }
+    if (isChangeRequestPropagationPending(ticket)) {
+      const review = ticket.propagationReview;
+      const actor = await this.repository.read(review.actorId);
+      if (actor.objectType !== 'actor-registration' || actor.projectId !== ticket.projectId) {
+        throw new Error('Propagation reviewer is not a registered Actor of this Project');
+      }
+      const completedAt = new Date().toISOString();
+      const built = await this.traces.build(ticket, [{
+        eventType: 'correction',
+        initiatorActorId: actor.id,
+        initiatorRole: actor.roleId,
+        reasonCode: 'ticket.cr_propagation_review_completed',
+        reason: `Recorded the downstream propagation decision for ${ticket.name}.`,
+        evidenceRefs: [review.requestId, review.deliveryRequestId],
+        correlationId: ticket.source.correlationId,
+        causationId: ticket.id,
+        occurredAt: completedAt,
+      }]);
+      await this.repository.commit([...built.events,
+        TicketSchema.parse({ ...built.ticket, propagationReview: { ...review, completedAt } }),
+      ]);
+    }
+    return await this.closeVerified(ticket.id) as ChangeRequestTicket;
+  }
+
   async closeVerified(
     ticketId: ObjectId,
     options: {
@@ -1113,16 +1235,22 @@ export class TicketWorkflow {
         );
       }
       const delivery = request.deliveries.at(-1);
+      const stageVerified = delivery && request.stageClosure &&
+        delivery.stepId === request.targetStepId && request.stageClosure.deliveryRequestId === delivery.requestId &&
+        request.stageClosure.reporterActorId === request.reporterActorId &&
+        request.stageClosure.reporterActorId === delivery.submittedByActorId &&
+        request.applications.some(application => application.stepId === delivery.stepId &&
+          application.changelistId === delivery.changelistId && application.verificationAssessmentId === delivery.assessmentId);
       const accepted = delivery && request.acceptanceRecords.some(record =>
         record.requestId === delivery.requestId && record.reporterActorId === request.reporterActorId && record.verdict.decision === 'accept');
-      if (!accepted) return ticket;
+      if (!stageVerified && !accepted) return ticket;
     }
     if (ticket.type === 'bug' && ticket.state !== 'closed') {
       if (ticket.state !== 'deliver' || ticket.blockedByTicketIds.length > 0 ||
         (await this.processingActor(ticket)).id !== ticket.reporterActorId) return ticket;
       const chain = (await this.list()).filter((candidate): candidate is ChangeRequestTicket =>
         candidate.type === 'change-request' && candidate.sourceTicketIds.includes(ticket.id));
-      if (chain.some(candidate => candidate.state !== 'closed')) return ticket;
+      if (chain.some(candidate => candidate.state !== 'closed' || isChangeRequestPropagationPending(candidate))) return ticket;
       const identity = failureIdentityKey(ticket.failure.identity);
       const latestRepair = await this.lastChangelistOn(ticket, ticket.failure.targetStepId);
       const verificationStepId = ticket.verificationContract.verificationStepId;
@@ -1156,7 +1284,9 @@ export class TicketWorkflow {
       ticket = await this.lifecycle.transitionPath(ticket, path, {
         initiatorActorId: ticket.reporterActorId,
         reasonCode: 'ticket.verified_close',
-        reason: `Ticket ${ticket.name} passed all verification gates and closed.`,
+        reason: ticket.type === 'change-request' && ticket.stageClosure
+          ? `Ticket ${ticket.name} passed its target Step's verification gate and closed.`
+          : `Ticket ${ticket.name} passed all verification gates and closed.`,
         evidenceRefs: [
           ...ticket.changelistIds,
           ...(ticket.solution?.verification ?? []),
@@ -1165,7 +1295,10 @@ export class TicketWorkflow {
       }, stepDelivery);
     }
 
-    if (ticket.type === 'change-request') await this.reconcileClosedRequestSources(ticket);
+    if (ticket.type === 'change-request') {
+      if (isChangeRequestPropagationPending(ticket)) return ticket;
+      await this.reconcileClosedRequestSources(ticket);
+    }
     await this.blockers.release(ticket);
     return ticket;
   }
@@ -1315,9 +1448,12 @@ export class TicketWorkflow {
     }
     const requests = (await this.list()).filter((candidate): candidate is ChangeRequestTicket =>
       candidate.type === 'change-request' && candidate.sourceTicketIds.includes(ticket.id));
-    if (requests.some(request => request.state !== 'closed')) throw new Error('Bug acceptance must wait for every associated CR to close');
+    if (requests.some(request => request.state !== 'closed' || isChangeRequestPropagationPending(request))) {
+      throw new Error('Bug acceptance must wait for closure and propagation of every associated CR');
+    }
     const lastRepair = await this.lastChangelistOn(ticket, ticket.failure.targetStepId);
-    if (requests.some(request => Date.parse(assessment.createdAt) < Date.parse(request.closedAt ?? request.updatedAt)) ||
+    if (requests.some(request => Date.parse(assessment.createdAt) <
+      Date.parse(request.propagationReview?.completedAt ?? request.closedAt ?? request.updatedAt)) ||
       (lastRepair && step.id !== lastRepair.stepId && Date.parse(assessment.createdAt) < Date.parse(lastRepair.createdAt))) {
       throw new Error('Bug verification assessment predates the accepted repair');
     }
@@ -1397,8 +1533,8 @@ export class TicketWorkflow {
       const openChain = (await this.list()).some((candidate) =>
         candidate.type === 'change-request' &&
         candidate.sourceTicketIds.includes(bug.id) &&
-        candidate.state !== 'closed' &&
-        candidate.state !== 'cancelled');
+        candidate.state !== 'cancelled' &&
+        (candidate.state !== 'closed' || isChangeRequestPropagationPending(candidate)));
       const solution = bug.solution;
       if (openChain || !solution) continue;
       if ((await this.processingActor(bug)).id !== bug.reporterActorId) continue;
@@ -1556,8 +1692,9 @@ export class TicketWorkflow {
         await this.resumeChangeRequestDelivery(ticket);
       }
       if (ticket.type === 'bug' && ticket.state === 'resolved' && ticket.solution) {
-        const requests = (await this.list()).filter(candidate => candidate.type === 'change-request' && candidate.sourceTicketIds.includes(ticket.id));
-        if (requests.some(request => request.state !== 'closed')) continue;
+        const requests = (await this.list()).filter((candidate): candidate is ChangeRequestTicket =>
+          candidate.type === 'change-request' && candidate.sourceTicketIds.includes(ticket.id));
+        if (requests.some(request => request.state !== 'closed' || isChangeRequestPropagationPending(request))) continue;
         const source = await this.repository.read(ticket.failure.targetStepId);
         if (source.objectType !== 'step' || !source.qualityAssessmentId) throw new Error('Legacy Bug handoff requires its source delivery assessment');
         await this.awaitVerification(ticket.id, { stepId: source.id, qualityAssessmentId: source.qualityAssessmentId });
@@ -1587,9 +1724,6 @@ export class TicketWorkflow {
       (ticket.type === 'change-request' || ticket.type === 'bug' || ticket.type === 'enhancement'));
     for (const ticket of closed) {
       await this.closeVerified(ticket.id);
-      if (ticket.type === 'change-request') {
-        await this.reconcileClosedRequestSources(ticket);
-      }
     }
     for (const original of tickets) {
       if (
@@ -1621,7 +1755,7 @@ export class TicketWorkflow {
     if (change.objectType !== 'changelist' || change.ticketId !== ticket.id || change.stepId !== step.id) {
       throw new Error('CR application has no matching changelist');
     }
-    // Resume submission only. The reporter still decides whether to accept the candidate.
+    // Recreate the retained passing delivery before applying the current closure policy.
     await this.deliverForReview({ ticketId: ticket.id, stepId: step.id,
       qualityAssessmentId: application.verificationAssessmentId, summary: change.summary,
       entries: change.entries, commit: change.commit, verification: change.verification });
@@ -1637,7 +1771,7 @@ export class TicketWorkflow {
         candidate.type === 'change-request' && candidate.sourceTicketIds.includes(source.id));
       if (!chain.some(candidate => candidate.changeKind === 'corrective')) continue;
       // Cancellation is not acceptance. Preserve an unresolved chain instead of fabricating closure.
-      if (chain.some(candidate => candidate.state !== 'closed')) continue;
+      if (chain.some(candidate => candidate.state !== 'closed' || isChangeRequestPropagationPending(candidate))) continue;
       const delivered = await this.lifecycle.transition(source, 'deliver', {
         reasonCode: 'ticket.downstream_changes_accepted',
         reason: `${source.name} downstream changes are accepted; original reporter verification is outstanding.`,

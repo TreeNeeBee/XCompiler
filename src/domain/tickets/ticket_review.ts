@@ -11,7 +11,7 @@ export const TicketPropagationSchema = z.object({
   verificationGate: z.array(z.string().min(1)).min(1),
 }).strict();
 
-/** The reviewer decides semantic acceptance; the domain still owns transitions and routing. */
+/** Historical acceptance remains readable after CRs move to target-stage closure. */
 export const TicketAcceptanceVerdictSchema = z.object({
   kind: z.literal('ticket-acceptance'),
   decision: z.enum(['accept', 'reject', 'needs-evidence']),
@@ -23,6 +23,13 @@ export const TicketAcceptanceVerdictSchema = z.object({
     ctx.addIssue({ code: 'custom', path: ['propagation'], message: 'Only accepted work may propagate' });
   }
 });
+
+export const TicketPropagationVerdictSchema = z.object({
+  kind: z.literal('ticket-propagation'),
+  reason: z.string().min(1),
+  evidenceRefs: z.array(z.string().min(1)).min(1),
+  propagation: TicketPropagationSchema.nullable(),
+}).strict();
 
 export const ProblemConfirmationVerdictSchema = z.object({
   kind: z.literal('problem-confirmation'),
@@ -38,9 +45,10 @@ export const ProblemConfirmationVerdictSchema = z.object({
 });
 
 export const TicketReviewVerdictSchema = z.discriminatedUnion('kind', [
-  TicketAcceptanceVerdictSchema, ProblemConfirmationVerdictSchema,
+  TicketAcceptanceVerdictSchema, TicketPropagationVerdictSchema, ProblemConfirmationVerdictSchema,
 ]);
 export type TicketAcceptanceVerdict = z.infer<typeof TicketAcceptanceVerdictSchema>;
+export type TicketPropagationVerdict = z.infer<typeof TicketPropagationVerdictSchema>;
 export type TicketReviewVerdict = z.infer<typeof TicketReviewVerdictSchema>;
 
 export const ProblemReviewSchema = z.object({
