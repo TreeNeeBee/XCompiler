@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { ImplementationPhaseSchema } from '../src/domain/planning/execution_plan.js';
-import { Planner } from '../src/agents/planner.js';
+import { buildPlan, Planner } from '../src/agents/planner.js';
 import { LLMRequestError } from '../src/llm/errors.js';
 import type { PhaseDecompositionRequestPort } from '../src/application/planning/phase_decomposition_request.js';
 import type { PhasePlanRequestPort } from '../src/application/planning/phase_plan_request.js';
@@ -1060,6 +1060,10 @@ describe('Planner.decompose — V 模型骨架完整性校验', () => {
     expect(plan.architectureModules?.[1]?.dependencies).toEqual([]);
     expect(plan.dependencies).toContain('zod');
     expect(plan.steps.every((step) => step.iterationId === 'P1')).toBe(true);
+    const normalized = buildPlan(plan, { language: 'typescript' });
+    const moduleVerification = normalized.steps.find(step => step.phase === 'MODULE_TEST')!;
+    expect(moduleVerification.inputs).toEqual(expect.arrayContaining(testPaths));
+    expect(moduleVerification.subTasks?.flatMap(task => task.outputs ?? [])).toEqual([]);
   });
 
   it('复杂需求缺少 HIGH_LEVEL_DESIGN 模块契约时拒绝 plan，让 fallback 重新生成', async () => {

@@ -586,6 +586,51 @@ describe('OpenAI-compatible streaming', () => {
     }
   });
 
+  it.each([
+    { name: 'allows a complete 16-column Markdown separator', columns: 16, separatorCells: 16, accepts: true },
+    { name: 'aborts a Markdown separator that keeps growing after its last column', columns: 16, separatorCells: 17, accepts: false },
+  ])('streams Markdown separators through an OpenAI-compatible write action ($name)', async ({ columns, separatorCells, accepts }) => {
+    const header = Array.from({ length: columns }, (_, index) => `Sensor ${index + 1}`).join(' | ');
+    const readings = Array.from({ length: columns }, (_, index) => String(index + 20)).join(' | ');
+    const notes = Array.from({ length: 40 }, (_, index) => `Record ${index + 1} was checked against the calibration ledger.`);
+    const separator = `|${' --- |'.repeat(separatorCells)}`;
+    const document = [...notes, '', `| ${header} |`, separator, `| ${readings} |`, '', 'Calibration observations complete.'].join('\n');
+    const payload = JSON.stringify({ actions: [{ tool: 'write_file', args: { path: 'calibration.md', content: document } }], done: false });
+    const separatorStart = payload.indexOf(`\\n${separator}`) + 2;
+    const chunks = [
+      payload.slice(0, separatorStart - 1),
+      payload.slice(separatorStart - 1, separatorStart + 1),
+      ...Array<string>(separatorCells).fill(' --- |'),
+      payload.slice(separatorStart + separator.length),
+    ];
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const content of chunks) {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+      }
+      res.end('data: [DONE]\n\n');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const client = new OpenAIClient({
+        apiKey: '', baseUrl: `http://127.0.0.1:${port}/v1`, model: 'table-model', requestTimeoutMs: 5000,
+      });
+      const received: string[] = [];
+      const response = client.chat([{ role: 'user', content: 'Write the calibration report.' }], {
+        responseFormat: 'json', onToken: (piece) => received.push(piece),
+      });
+      if (accepts) {
+        await expect(response).resolves.toBe(payload);
+      } else {
+        await expect(response).rejects.toThrow(/token loop/u);
+        expect(received.join('')).not.toContain('Calibration observations complete.');
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('aborts repeated OpenAI-compatible long text phrase loops', async () => {
     let stop = false;
     const repeated =

@@ -5,6 +5,7 @@ import {
   TicketSchema,
   transitionTicketPath,
   type Ticket,
+  type TicketRejectionAction,
   type TicketState,
 } from '../../domain/tickets/ticket.js';
 import type { PendingReason } from '../../domain/workflow/pending_reason.js';
@@ -29,6 +30,7 @@ export interface TicketTransitionInput {
   reason?: string;
   evidenceRefs?: string[];
   beforeTrace?: TicketTraceAppendInput[];
+  rejection?: TicketRejectionAction;
 }
 
 export interface PreparedTicketTransition {
@@ -101,9 +103,17 @@ export class TicketLifecycleService {
     }
     const initiatorId = input.initiatorActorId ?? assignment?.assigneeActorId ?? ticket.creatorActorId;
     const initiator = await this.roles.require(initiatorId);
+    if (input.rejection) {
+      const project = await this.repository.read(ticket.projectId);
+      if (project.objectType !== 'project' || input.initiatorActorId !== project.pmActorId ||
+          initiator.roleId !== 'project-manager' || initiator.state !== 'active' || initiator.projectId !== ticket.projectId) {
+        throw new Error(`Only the registered Project Manager can adjudicate Ticket ${ticket.name}'s diagnosis review`);
+      }
+    }
     const now = new Date().toISOString();
     const transitioned = transitionTicketPath(ticket, path, {
       pendingReason: input.pendingReason,
+      rejection: input.rejection,
       now,
     });
     const finalState = path.at(-1)!;
@@ -165,6 +175,7 @@ export class TicketLifecycleService {
         transitionPath: path,
         ownerActorId: assignment?.assigneeActorId,
         reasonCode: input.reasonCode,
+        ...(input.rejection ? { diagnosisReviewId: input.rejection.reviewId, diagnosisAction: input.rejection.action } : {}),
       },
       phaseId: ticket.phaseId,
       stepId: ticket.stepId,
@@ -200,6 +211,7 @@ function traceEventForTransition(from: TicketState, to: TicketState): TicketTrac
   if (to === 'resolved') return 'resolved';
   if (to === 'closed') return 'closed';
   if (to === 'reopened') return 'reopened';
+  if (to === 'rejected') return 'rejected';
   if (to === 'cancelled') return 'cancelled';
   return 'correction';
 }
@@ -262,8 +274,9 @@ function reconcileActorCapacity(
 function assignmentStateForTicket(
   next: TicketState,
   assignment: TicketAssignment | undefined,
-): 'completed' | 'cancelled' | undefined {
+): 'completed' | 'released' | 'cancelled' | undefined {
   if (!assignment || assignment.state !== 'accepted') return undefined;
+  if (next === 'rejected') return 'released';
   if (next === 'closed') return 'completed';
   if (next === 'cancelled') return 'cancelled';
   return undefined;

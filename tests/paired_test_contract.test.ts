@@ -10,6 +10,7 @@ import {
 import { PLAN_VERSION, type Language, type Plan, type Step } from '../src/domain/planning/execution_plan.js';
 import { Workspace } from '../src/workspace/workspace.js';
 import { TestPhaseValidator } from '../src/application/execution/test_phase_validator.js';
+import { phaseDeliveryGate } from '../src/domain/quality/delivery_gate.js';
 
 // Same loader shape as the live failure, with a different product path and API.
 const pathLoadedPythonTest = `import importlib.util
@@ -357,6 +358,31 @@ describe('paired source test product-reference contract', () => {
     expect(result.ok).toBe(false);
     // The real defect in this shape: `run` can throw and the test still passes.
     expect(result.invalid.join('\n')).toContain('without asserting or rethrowing');
+  });
+
+  it('loads an existing plan with a standalone inspector and still checks explicit Python test modules', async () => {
+    const inspector = 'tests/tools/read_report.py';
+    const testFile = 'tests/report_cases.py';
+    const plan = contractPlan('python', testFile);
+    const gate = phaseDeliveryGate('P1');
+    gate.scenarios = [{ name: 'Report', description: 'Inspect report rows', operation: 'read',
+      environment: 'controlled', expected: 'Rows match', inspect: [{ command: 'python3', args: [inspector, testFile] }] }];
+    plan.implementationPhases[0]!.deliveryGate = gate;
+    const source = plan.steps[0]!;
+    source.outputs.push(inspector);
+    const verifier: Step = { ...source, id: 'S007', phase: 'MODULE_TEST', inputs: [...source.outputs], outputs: [] };
+    await workspace.writeFile(inspector, 'print("rows")\n');
+    await workspace.writeFile(testFile, 'from renderer.render import render\ndef test_report():\n    assert render("record")\n');
+    const validate = () => new TestPhaseValidator(workspace).inspect(plan, verifier);
+    const inspection = await validate();
+    expect(inspection.testArgs).toEqual([testFile]);
+    expect(inspection.invalid).toEqual([]);
+    // The same script may also be an explicitly selected pytest module; it must then contain a test.
+    gate.scenarios[0]!.execution = { command: 'python', args: ['-m', 'pytest', inspector + '::test_rows'] };
+    expect((await validate()).invalid).toContain(inspector + ': no executable test case declaration found');
+    delete gate.scenarios[0]!.execution;
+    plan.architectureModules![0]!.testPaths.push(inspector);
+    expect((await validate()).invalid).toContain(inspector + ': no executable test case declaration found');
   });
 
   it('accepts a Python import and rejects a local-only stand-in', async () => {

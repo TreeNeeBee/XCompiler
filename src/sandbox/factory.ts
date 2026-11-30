@@ -55,6 +55,7 @@ export function createSandbox(
    * a cache per environment until that exists.
    */
   downloadCacheRoot?: string,
+  options: { privateStorage?: boolean } = {},
 ): Sandbox {
   const languageSandbox = cfg.agent.sandboxes[language];
   const kind = languageSandbox.mode;
@@ -87,6 +88,7 @@ export function createSandbox(
     language,
     environmentRoot,
     downloadCacheRoot,
+    privateStorage: options.privateStorage,
     pythonBin: languageSandbox.local.python_bin,
     registry: languageSandbox.local.registry,
     inheritEnv: languageSandbox.local.inherit_env,

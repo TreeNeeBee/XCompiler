@@ -63,6 +63,20 @@ describe('--change-request (real CLI process)', () => {
   }, 60_000);
 });
 
+describe('--phase-gate-correction (real CLI process)', () => {
+  it.each([
+    ['src/cli/xcompiler.ts', ['run']],
+    ['src/cli/xcompiler_run.ts', []],
+  ] as const)('validates the operator correction file through %s', async (entry, command) => {
+    const { container, planPath, configPath } = await project();
+    const missing = path.join(root, 'absent-gate-correction.json');
+    const result = await cli(entry, ...command, planPath, '-w', container.root, '-c', configPath,
+      '--dry-run', '--phase-gate-correction', missing);
+    expect(result.output).toContain(missing);
+    expect(result.code).toBe(7);
+  }, 60_000);
+});
+
 describe('--retry-cr-review (real CLI process)', () => {
   it.each([
     ['xcompiler run', 'src/cli/xcompiler.ts', ['run']],

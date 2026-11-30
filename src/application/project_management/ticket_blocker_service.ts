@@ -101,7 +101,7 @@ export class TicketBlockerService {
   async release(blocker: Ticket): Promise<void> {
     const blocked = (await this.catalog.list()).filter((ticket) =>
       ticket.blockedByTicketIds.includes(blocker.id));
-    for (const ticket of blocked) await this.unblock(ticket, blocker.id);
+    for (const ticket of blocked) await this.releaseFrom(ticket, blocker.id);
   }
 
   /** Drops one blocker from one Ticket, for a blocker that is still open but must not hold it. */
@@ -110,28 +110,32 @@ export class TicketBlockerService {
     blockerId: ObjectId,
     options: { resume?: boolean } = {},
   ): Promise<void> {
-    if (!blocked.blockedByTicketIds.includes(blockerId)) return;
-    await this.unblock(blocked, blockerId, options.resume ?? true);
+    const objects = await this.prepareReleaseFrom(blocked, blockerId, options);
+    if (objects.length > 0) await this.repository.commit(objects);
   }
 
-  private async unblock(blocked: Ticket, blockerId: ObjectId, resume = true): Promise<void> {
+  async prepareReleaseFrom(
+    blocked: Ticket,
+    blockerId: ObjectId,
+    options: { resume?: boolean } = {},
+  ): Promise<PersistedDomainObject[]> {
+    if (!blocked.blockedByTicketIds.includes(blockerId)) return [];
     const blockers = blocked.blockedByTicketIds.filter((id) => id !== blockerId);
-    if (resume && blockers.length === 0 && blocked.state === 'pending') {
+    if (options.resume !== false && blockers.length === 0 && blocked.state === 'pending') {
       const prepared = await this.lifecycle.prepareTransition(blocked, 'in_progress', {
         reasonCode: 'ticket.blocker_cleared',
         reason: `Corrective Ticket ${blockerId} closed; ${blocked.name} can resume.`,
         evidenceRefs: [blockerId],
       });
       const resumed = TicketSchema.parse({ ...prepared.ticket, blockedByTicketIds: blockers });
-      await this.repository.commit(replaceTicket(prepared.objects, resumed));
-      return;
+      return replaceTicket(prepared.objects, resumed);
     }
     const updated = TicketSchema.parse({
       ...blocked,
       ...reviseObjectEnvelope(blocked),
       blockedByTicketIds: blockers,
     });
-    await this.repository.commit([updated, createDomainEvent({
+    return [updated, createDomainEvent({
       projectId: blocked.projectId,
       aggregate: { id: blocked.id, objectType: 'ticket' },
       eventType: 'ticket.blocker_removed',
@@ -142,7 +146,7 @@ export class TicketBlockerService {
       correlationId: blocked.source.correlationId,
       causationId: blockerId,
       objectRevision: updated.revision,
-    })]);
+    })];
   }
 
   private async processingActor(ticket: Ticket): Promise<ActorRegistration> {

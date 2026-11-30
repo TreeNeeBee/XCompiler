@@ -7,6 +7,9 @@ import { SubprocessSandbox } from '../../src/sandbox/subprocess.js';
 import { collectTestOutcomes } from '../../src/application/execution/test_outcome.js';
 import { runProgramTool, runTestsTool } from '../../src/tools/sandbox.js';
 import { Workspace } from '../../src/workspace/workspace.js';
+import { bugVerificationSatisfied } from '../../src/application/project_management/bug_verification.js';
+import type { BugTicket } from '../../src/domain/tickets/ticket.js';
+import type { Step } from '../../src/domain/steps/step.js';
 
 const pytestPython = ['python3', 'python'].map(executable => spawnSync(executable,
   ['-c', 'import sys; import pytest; print(sys.executable)'], { encoding: 'utf8', timeout: 2000 }))
@@ -88,6 +91,46 @@ def test_passed_body_only(broken_teardown):
     expect(outcomes[0]).toMatchObject({ status: 'failed', caseEvidenceRequested: true,
       passedCaseSelectors: [`${file}::test_old_failure_fixed`], failedCaseSelectors: [`${file}::test_independent_regression`],
     });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(!pytestPython)('runs a delivered Bug’s recorded scope alongside the regular reporter gate', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-pytest-original-bug-'));
+  try {
+    const ws = new Workspace(path.join(root, 'project'));
+    const sandbox = new SubprocessSandbox({ ws, language: 'python', environmentRoot: path.join(root, 'environment'),
+      limits: { cpu: 1, memory_mb: 256, wall_seconds: 10, network: 'off' } });
+    await fs.mkdir(path.dirname(sandbox.pythonInVenv), { recursive: true });
+    await fs.symlink(pytestPython!, sandbox.pythonInVenv);
+    const baseline = 'tests/test_acceptance.py';
+    const original = 'tests/tools/report_reader.py';
+    await ws.writeFile(baseline, 'def test_baseline():\n    assert True\n');
+    await ws.writeFile(original, 'def test_original():\n    assert True\n');
+    await ws.writeFile('tests/test_outside.py', 'def test_outside():\n    assert False\n');
+    const step = { id: 'S008', type: 'FUNCTIONAL_TEST' } as Step;
+    const bug = { verificationContract: { kind: 'test-gate', verificationStepId: step.id,
+      verificationStepType: step.type, testSelectors: ['pytest', original] } } as BugTicket;
+    const context = { ws, sandbox, language: 'python' as const, allowedWrites: [], stepId: step.id,
+      testGateArgs: [baseline], originalBugTestSelectors: [original], captureBugVerificationCases: true };
+    const run = async () => {
+      const result = await runTestsTool.run({}, context);
+      return collectTestOutcomes([{ tool: 'run_tests', ...result }], step.type);
+    };
+    const outcomes = await run();
+    expect(outcomes[0]).toMatchObject({ status: 'passed', caseEvidenceRequested: true,
+      passedCaseSelectors: [`${baseline}::test_baseline`, `${original}::test_original`] });
+    expect(bugVerificationSatisfied(bug, step, outcomes)).toBe(true);
+
+    await ws.writeFile(original, 'import pytest\n\n@pytest.mark.skip\ndef test_original():\n    assert True\n');
+    expect(bugVerificationSatisfied(bug, step, await run())).toBe(false);
+
+    await fs.symlink(ws.abs(original), ws.abs('tests/tools/alias.py'));
+    const denied = await runTestsTool.run({}, { ...context, originalBugTestSelectors: ['tests/tools/alias.py'] });
+    expect(denied).toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
+    expect(await runTestsTool.run({ args: ['tests/test_outside.py'] }, context))
+      .toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

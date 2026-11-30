@@ -5,7 +5,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { PLAN_VERSION, type Plan } from '../src/domain/planning/execution_plan.js';
 import type { ObjectId } from '../src/domain/identity/object_id.js';
-import { objectsOf, type TicketOf } from './support/domain_objects.js';
+import { asObject, asTicket, objectsOf, type TicketOf } from './support/domain_objects.js';
 import { ChangelistSchema } from '../src/domain/evidence/evidence.js';
 import { ProjectOrchestrator, type ProjectOrchestratorOptions } from '../src/application/project_management/orchestrator.js';
 import type { AttemptInput, AttemptResult } from '../src/application/execution/attempt_runner.js';
@@ -19,12 +19,16 @@ import { FileProjectProjectionWriter } from '../src/infrastructure/projections/f
 import { PluginHost } from '../src/plugins/host.js';
 import { Workspace } from '../src/workspace/workspace.js';
 import { reviseActor } from '../src/domain/project_management/index.js';
-import { TicketSchema, VALIDATION_CONTRACT_DEFECT_CODE, type BugTicket, type ChangeRequestTicket } from '../src/domain/tickets/ticket.js';
+import { TicketSchema, VALIDATION_CONTRACT_DEFECT_CODE, bindTicketWorkspace, type BugTicket, type ChangeRequestTicket } from '../src/domain/tickets/ticket.js';
 import { failedTestOutcome, passedTestOutcome } from './helpers/ticket_fixtures.js';
 import { AuditPersistenceError } from '../src/audit/errors.js';
 import { classifyFailure } from '../src/application/execution/failure_classification.js';
 import { reviseObjectEnvelope } from '../src/domain/objects/object_envelope.js';
 import { setLocale } from '../src/i18n/index.js';
+import { TicketWorkflow } from '../src/application/project_management/ticket_workflow.js';
+import { ProjectStateService } from '../src/application/project_management/project_state_service.js';
+import { DomainAuditTrail } from '../src/application/observability/domain_audit_trail.js';
+import { stepContextFingerprint, xcompilerBuildId } from '../src/application/identity/build_identity.js';
 
 const build = vi.hoisted(() => ({ id: undefined as string | undefined }));
 vi.mock('../src/application/identity/build_identity.js', async (importOriginal) => {
@@ -33,6 +37,33 @@ vi.mock('../src/application/identity/build_identity.js', async (importOriginal) 
 });
 
 describe('ProjectOrchestrator', () => {
+  it('runs the upstream Enhancement before retrying a functional gate that still needs its repair', async () => {
+    const { workspace, repository, plan, graph } = await fixture();
+    const attempts: string[] = [];
+    const engine = new ProjectOrchestrator(options(workspace, repository, {
+      initialize: async () => undefined,
+      run: async (input) => {
+        const current = `${input.domainStep.type}:${input.mode}`;
+        attempts.push(current);
+        if (current === 'FUNCTIONAL_TEST:normal' && !attempts.includes('REQUIREMENT_ANALYSIS:enhancement')) {
+          return {
+            ok: false, reason: 'The paired baseline is incomplete.',
+            gateFindings: [{ category: 'test-incomplete', code: 'baseline_asset_invalid',
+              target: 'paired-source', summary: 'The baseline lacks a test case.', evidence: ['The baseline file has no test declaration.'],
+              affectedArtifacts: [], dependencyPackages: [] }],
+            changedFiles: [], wikiEntryIds: [], testOutcomes: [],
+          };
+        }
+        return passingAttempt(repository, input.domainStep);
+      },
+    }), plan);
+    const result = await engine.run(graph.phases[0]!.id);
+    const firstFailure = attempts.indexOf('FUNCTIONAL_TEST:normal');
+    expect(firstFailure).toBeGreaterThanOrEqual(0);
+    expect(attempts[firstFailure + 1]).toBe('REQUIREMENT_ANALYSIS:enhancement');
+    expect(result.projectDelivered, JSON.stringify(result)).toBe(true);
+  });
+
   it('parks a storage interruption without a Bug, merge or provider retry', async () => {
     const setup = await fixture();
     const projectionWriter = new FileProjectProjectionWriter(setup.workspace);
@@ -1256,111 +1287,250 @@ describe('ProjectOrchestrator', () => {
     expect(calls.filter((call) => call === 'P1-S003:normal')).toHaveLength(1);
   });
 
-  it.each(['dismissed', 'confirmed'] as const)(
-    'routes a development CR diagnosis to the original verifier before rescheduling work (%s)',
-    async decision => {
-      const { workspace, repository, graph, plan } = await fixture();
+  it.each(['CODE', 'UNIT_TEST', 'INTEGRATION_TEST', 'MODULE_TEST', 'FUNCTIONAL_TEST'] as const)(
+    'holds a disputed %s CR for PM across restart without manufacturing corrective Tickets',
+    async targetType => {
+      const { workspace, repository, graph, plan, target, candidate, runner, disputedTicket } =
+        await diagnosisReviewFixture(targetType);
       const phaseId = graph.phases[0]!.id;
-      const verifier = graph.steps.find(step => step.type === 'INTEGRATION_TEST')!;
-      const selector = 'tests/integration/contract.test.ts > reports an invalid record';
-      const originalFailure = 'Integration gate observed a missing observable response.';
-      const candidate = 'f'.repeat(40);
-      const childStarted = new Error('Stop the fixture before executing the confirmed repair');
-      let failedIntegration = false;
-      let originalBug: BugTicket | undefined;
-      let disputed: ChangeRequestTicket | undefined;
-      const runner = {
-        initialize: async () => undefined,
-        run: async (input: AttemptInput): Promise<AttemptResult> => {
-          const { ticket, domainStep: step, mode } = input;
-          if (!failedIntegration && step.id === verifier.id && mode === 'normal') {
-            failedIntegration = true;
-            return {
-              ok: false, reason: originalFailure, failureLog: originalFailure,
-              changedFiles: [], wikiEntryIds: [], testOutcomes: [failedTestOutcome(verifier, [selector])],
-            };
-          }
-          if (mode === 'debug' && ticket.type === 'bug') {
-            if (originalBug && ticket.id !== originalBug.id) throw childStarted;
-            originalBug = ticket;
-          }
-          if (ticket.type === 'change-request' && step.type === 'CODE') {
-            if (disputed) throw new Error('CODE received the unchanged CR again before independent resolution');
-            disputed = ticket;
-            return {
-              ok: false, reason: 'Ownership evidence requires a separate decision.', commit: candidate,
-              changedFiles: [], wikiEntryIds: [], testOutcomes: [],
-              changeRequestDisposition: {
-                outcome: 'not-applicable', reasonCategory: 'diagnosis-contradicted',
-                rationale: 'The recorded integration check never exercised the claimed product path.',
-                inspectedArtifacts: [...ticket.contractDelta.affectedArtifacts],
-                evidence: ['The check itself produces the observable response.'],
-              },
-              executor: {
-                success: false, rounds: 1, toolCalls: [],
-                validationDefect: 'The check itself produces the observable response.',
-                validationDefectSource: 'role-asserted',
-                metrics: { rounds: 1, parseFailures: 0, repeatedTurns: 0, toolFailRatio: 0, progressRatio: 1, healthScore: 1, providers: ['test'] },
-              },
-            };
-          }
-          return passingAttempt(repository, step);
-        },
-      };
-      const defaultOptions = options(workspace, repository, runner);
-      const reviewTicket = vi.fn<NonNullable<ProjectOrchestratorOptions['reviewTicket']>>(async request => {
-        if (request.payload.kind !== 'problem-confirmation') return defaultOptions.reviewTicket!(request);
-        return {
-          kind: 'problem-confirmation', decision, reason: 'Independently reviewed the supplied verification evidence.',
-          evidenceRefs: [request.payload.evidence[0]!.ref],
-          ticketType: decision === 'confirmed' ? 'bug' : null,
-          targetStepId: decision === 'confirmed' ? verifier.id : null,
-        };
+      const finalGate = vi.fn(async () => ({ ok: true }));
+      const canonicalRevisionState = async () => ({ head: candidate, pending: [] });
+      const engine = new ProjectOrchestrator({
+        ...options(workspace, repository, runner), canonicalRevisionState, finalGate,
+      }, plan);
+
+      const first = await engine.run(phaseId);
+      expect(first.stop).toMatchObject({ code: 'cr_diagnosis_review_unresolved' });
+      const disputed = disputedTicket();
+      const requestId = disputed.id;
+      const retry = asTicket(await repository.read(requestId), 'change-request');
+      expect(retry).toMatchObject({
+        state: 'rejected', targetStepId: target.id, reporterActorId: disputed.reporterActorId,
+        contractDelta: disputed.contractDelta, attempts: 1,
+        rejection: { status: 'pending' },
       });
-      const readProblemArtifacts = vi.fn(async () => [{ ref: `${candidate}:tests/integration/contract.test.ts`,
-        content: 'Immutable candidate test: expected response is produced by the test itself.' }]);
-      const engine = new ProjectOrchestrator({ ...defaultOptions, reviewTicket, readProblemArtifacts }, plan);
-      if (decision === 'confirmed') await expect(engine.run(phaseId)).rejects.toBe(childStarted);
-      else expect(await engine.run(phaseId)).toMatchObject({ stop: { code: 'cr_diagnosis_review_unresolved' } });
+      expect(retry.activeAssignmentId).toBeUndefined();
+      const assignment = await repository.read(disputed.activeAssignmentId!);
+      expect(assignment).toMatchObject({ objectType: 'ticket-assignment', state: 'released' });
 
-      expect(originalBug).toBeDefined();
-      expect(disputed).toBeDefined();
-      const confirmations = reviewTicket.mock.calls.map(([request]) => request).filter(request =>
-        request.payload.kind === 'problem-confirmation');
-      expect(confirmations).toHaveLength(1);
-      const [confirmation] = confirmations;
-      expect(confirmation!.actor.actorId).toBe(originalBug!.reporterActorId);
-      expect(confirmation!.payload.candidateIdentity).toBe(candidate);
-      const evidence = JSON.stringify(confirmation!.payload.evidence);
-      expect(readProblemArtifacts).toHaveBeenCalledTimes(1);
-      expect(evidence).toContain('Immutable candidate test: expected response is produced by the test itself.');
-      expect(evidence).toContain(originalFailure);
-      expect(evidence).toContain(selector);
-      expect(evidence).toContain('The check itself produces the observable response.');
+      const restarted = new DomainObjectRepository(workspace);
+      await restarted.load();
+      const resumedRunner = {
+        initialize: async () => undefined,
+        run: vi.fn(async (input: AttemptInput) => passingAttempt(restarted, input.domainStep)),
+      };
+      const resumed = new ProjectOrchestrator({
+        ...options(workspace, restarted, resumedRunner), canonicalRevisionState, finalGate,
+      }, plan);
+      const second = await resumed.run(phaseId);
 
-      const phase = await repository.read(phaseId);
-      expect(phase).toMatchObject({ problemReviews: [{
-        origin: 'change-request-contradiction', sourceTicketId: disputed!.id, verificationStepId: verifier.id,
-        rounds: [{ requestId: confirmation!.logicalRequestId, verdict: { decision } }],
-      }] });
-      const current = await repository.read(disputed!.id);
-      expect(current).toMatchObject({ contractDelta: disputed!.contractDelta, attempts: 1 });
-      const bugs = (await repository.list({ objectType: 'ticket', projectId: graph.project.id }))
-        .filter((ticket): ticket is BugTicket => ticket.objectType === 'ticket' && ticket.type === 'bug');
-      if (decision === 'confirmed') {
-        const child = bugs.find(ticket => ticket.parentTicketId === disputed!.id);
-        expect(bugs).toHaveLength(2);
-        expect(child).toMatchObject({
-          creatorActorId: originalBug!.reporterActorId, reporterActorId: originalBug!.reporterActorId,
-          verificationContract: { verificationStepId: verifier.id, testSelectors: [selector] },
-        });
-        expect(current).toMatchObject({ state: 'pending', blockedByTicketIds: expect.arrayContaining([child!.id]) });
-      } else {
-        expect(bugs).toHaveLength(1);
-        expect(current).not.toMatchObject({ state: 'closed' });
-      }
+      expect(second.stop).toMatchObject({ code: 'cr_diagnosis_review_unresolved' });
+      expect(resumedRunner.run.mock.calls.map(([input]) => input.ticket.id)).not.toContain(requestId);
+      expect(finalGate).not.toHaveBeenCalled();
+      expect(await restarted.read(requestId)).toMatchObject({
+        state: 'rejected', attempts: 1, rejection: retry.rejection,
+      });
+      expect(asObject(await restarted.read(phaseId), 'phase').problemReviews).toEqual([
+        expect.objectContaining({
+          id: retry.rejection!.reviewId, sourceTicketId: requestId, candidateIdentity: candidate,
+          rejection: expect.objectContaining({ status: 'needs-evidence', submittingStepId: target.id }),
+        }),
+      ]);
+      const events = objectsOf(await restarted.list({ objectType: 'domain-event', projectId: graph.project.id }), 'domain-event')
+        .filter(event => event.ticketId === requestId);
+      expect(events.filter(event => event.eventType === 'ticket.rejected')).toHaveLength(1);
+      expect(events.filter(event => event.eventType === 'ticket.model_feedback')).toHaveLength(0);
+      const tickets = objectsOf(await restarted.list({ objectType: 'ticket', projectId: graph.project.id }), 'ticket');
+      expect(tickets.filter(ticket => ticket.type === 'bug')).toHaveLength(1);
+      expect(tickets.find(ticket => ticket.type === 'bug')?.state).toBe('pending');
+      expect(tickets.filter(ticket => ticket.type === 'enhancement')).toHaveLength(0);
     },
   );
+
+  it('stops a role assertion without a tool receipt before it can create a review or a child ticket', async () => {
+    const { workspace, repository, graph, plan, candidate, runner, disputedTicket } =
+      await diagnosisReviewFixture('UNIT_TEST', { withReceipt: false });
+    const engine = new ProjectOrchestrator({
+      ...options(workspace, repository, runner),
+      canonicalRevisionState: async () => ({ head: candidate, pending: [] }),
+    }, plan);
+
+    const result = await engine.run(graph.phases[0]!.id);
+    expect(result.stop).toMatchObject({ code: 'cr_diagnosis_review_unresolved' });
+    const disputed = asTicket(await repository.read(disputedTicket().id), 'change-request');
+    expect(disputed.rejection).toBeUndefined();
+    const tickets = objectsOf(await repository.list({ objectType: 'ticket', projectId: graph.project.id }), 'ticket');
+    expect(tickets.filter(ticket => ticket.type === 'bug')).toHaveLength(1);
+    expect(tickets.filter(ticket => ticket.type === 'enhancement')).toHaveLength(0);
+  });
+
+  it.each([true, false])('binds an inspected script to its original failed Phase assessment (attestation %s)', async attested => {
+    const { repository, workspace, plan, graph, runner, candidate, disputedTicket } =
+      await diagnosisReviewFixture('UNIT_TEST', { inspectPhaseScript: true });
+    const scenario = { name: 'export', operation: 'export', description: 'Run the export.',
+      environment: 'controlled' as const, expected: 'Four message records.',
+      execution: { command: 'node', args: ['export.js'] },
+      inspect: [{ command: 'node', args: ['inspect.js', '--count', '4'] }] };
+    const scene = { scenario, capturedAt: new Date().toISOString(), command: 'node export.js', exitCode: 0, timedOut: false,
+      inspections: [{ command: 'node inspect.js --count 4', exitCode: 1, timedOut: false }] };
+    const finding = { category: 'product-defect' as const, code: 'export-count', target: 'code' as const,
+      summary: 'Expected four entries.', evidence: ['Five entries including the header.'],
+      scene, affectedArtifacts: [], dependencyPackages: [] };
+    const engine = new ProjectOrchestrator({ ...options(workspace, repository, runner),
+      finalGate: async () => ({ ok: false, findings: [finding], execution: attested ? {
+        gateDigest: `sha256:${'a'.repeat(64)}`, candidateRevision: candidate,
+        scenes: [scene], scenarioFindings: [{ scenarioName: scenario.name, code: finding.code }],
+      } : undefined }),
+    }, plan);
+    const result = await engine.run(graph.phases[0]!.id);
+    expect(result.stop?.code, result.failureReason).toBe('cr_diagnosis_review_unresolved');
+    const cr = asTicket(await repository.read(disputedTicket().id), 'change-request');
+    if (!attested) {
+      expect(cr.rejection).toBeUndefined();
+      return;
+    }
+    expect(cr.state).toBe('rejected');
+    const phase = asObject(await repository.read(cr.phaseId), 'phase');
+    const review = phase.problemReviews.find(item => item.id === cr.rejection!.reviewId)!;
+    const refs = review.rounds[0]!.evidence.map(item => item.ref);
+    expect(refs).toContain('original-phase-inspection');
+    expect(refs).toContain('inspection-source:read-inspector');
+    expect(refs).not.toContain('tool:local-unit');
+  });
+
+  it('returns supplemental investigation to the submitting actor before the original verifier adjudicates', async () => {
+    const { workspace, repository, graph, plan, runner, disputedTicket } =
+      await diagnosisReviewFixture('UNIT_TEST');
+    const phaseId = graph.phases[0]!.id;
+    const baseline = options(workspace, repository, runner);
+    await new ProjectOrchestrator(baseline, plan).run(phaseId);
+    const held = asTicket(await repository.read(disputedTicket().id), 'change-request');
+    const first = asObject(await repository.read(phaseId), 'phase').problemReviews[0]!;
+    const received: Array<[string, string]> = [];
+    const result = await new ProjectOrchestrator({ ...baseline, recheckCrDiagnosisId: held.rejection!.reviewId,
+      replayRejection: async () => ({ status: 'observed', evidence: [{ ref: 'original', content: 'A fresh execution receipt' }] }),
+      reviewTicket: async request => {
+        const mode = request.payload.confirmationMode;
+        if (!mode) return baseline.reviewTicket!(request);
+        received.push([mode, request.actor.actorId!]);
+        return { kind: 'problem-confirmation', decision: 'needs-evidence', evidenceRefs: ['replay:original'],
+          reason: 'The observations do not decide the cause.', targetStepId: null, ticketType: null };
+      },
+    }, plan).run(phaseId);
+    expect(result.stop?.code).toBe('cr_diagnosis_review_unresolved');
+    expect(received).toEqual([['rejected-diagnosis-investigation', first.rejection!.submittedByActorId],
+      ['rejected-diagnosis-review', first.reporterActorId]]);
+    const review = asObject(await repository.read(phaseId), 'phase').problemReviews[0]!;
+    expect(review.rounds).toHaveLength(2);
+    expect(review.rounds[1]?.investigation?.verdict?.decision).toBe('needs-evidence');
+  });
+
+  it.each(['HIGH_LEVEL_DESIGN', 'UNIT_TEST'] as const)('withdraws the disproved %s hop and its exclusive Bug without scoring a verified repair', async target => {
+    const { workspace, repository, graph, plan, verifier, runner, disputedTicket } =
+      await diagnosisReviewFixture(target, { emptySourceChange: true, emptyHopChanges: true });
+    const defaults = options(workspace, repository, runner);
+    const engine = new ProjectOrchestrator({ ...defaults,
+      replayRejection: async () => ({ status: 'observed', evidence: [{ ref: 'original-test', content: 'Frozen test evidence contradicts the diagnosis.' }] }),
+      reviewTicket: async request => request.payload.confirmationMode === 'rejected-diagnosis-review'
+        ? { kind: 'problem-confirmation', decision: 'confirmed', reason: 'The original verification counted the wrong quantity.',
+            evidenceRefs: ['replay:original-test'], targetStepId: verifier.id, ticketType: 'bug' }
+        : defaults.reviewTicket!(request),
+    }, plan);
+    const outcome = await engine.run(graph.phases[0]!.id);
+    const cr = asTicket(await repository.read(disputedTicket().id), 'change-request');
+    expect(cr, outcome.failureReason).toMatchObject({ state: 'cancelled', rejection: { status: 'withdrawn' } });
+    expect(outcome.projectDelivered, outcome.failureReason).toBe(true);
+    expect(await repository.read(cr.sourceTicketIds[0]!)).toMatchObject({
+      state: 'cancelled', rejection: { status: 'withdrawn', reviewId: cr.rejection!.reviewId },
+    });
+    const events = objectsOf(await repository.list({ objectType: 'domain-event' }), 'domain-event');
+    expect(events.some(event => event.eventType === 'ticket.model_feedback' && event.ticketId === cr.id)).toBe(false);
+  });
+
+  it('keeps an earlier accepted hop with changed artifacts under PM review', async () => {
+    const { workspace, repository, graph, plan, verifier, runner, disputedTicket } =
+      await diagnosisReviewFixture('UNIT_TEST', { emptySourceChange: true });
+    const base = options(workspace, repository, runner);
+    const engine = new ProjectOrchestrator({ ...base,
+      replayRejection: async () => ({ status: 'observed', evidence: [{ ref: 'test', content: 'Frozen replay.' }] }),
+      reviewTicket: request => request.payload.confirmationMode === 'rejected-diagnosis-review'
+        ? Promise.resolve({ kind: 'problem-confirmation', decision: 'confirmed', reason: 'Original diagnosis was incorrect.',
+          evidenceRefs: ['replay:test'], targetStepId: verifier.id, ticketType: 'bug' })
+        : base.reviewTicket!(request),
+    }, plan);
+    const result = await engine.run(graph.phases[0]!.id);
+    expect(result.stop?.code).toBe('cr_diagnosis_review_unresolved');
+    expect(await repository.read(disputedTicket().id)).toMatchObject({ state: 'rejected' });
+    expect(await repository.read(disputedTicket().sourceTicketIds[0]!)).toMatchObject({ state: 'pending' });
+  });
+
+  it('reuses a frozen replay after interruption and only reopens after the original verifier rules', async () => {
+    const { workspace, repository, graph, plan, target, verifier, candidate, runner, disputedTicket } =
+      await diagnosisReviewFixture('UNIT_TEST');
+    const phaseId = graph.phases[0]!.id;
+    const interruptedReview = new Error('Interrupted after committing the replay receipt');
+    const processingResumed = new Error('The fixture reached re-assignment of the reviewed CR');
+    const replayRejection = vi.fn<NonNullable<ProjectOrchestratorOptions['replayRejection']>>(async () => ({
+      status: 'observed',
+      evidence: [{ ref: 'original-test', content: 'Frozen candidate: the original gate still records a product failure.' }],
+    }));
+    const defaultOptions = options(workspace, repository, runner);
+    const reviewRequests: Parameters<NonNullable<ProjectOrchestratorOptions['reviewTicket']>>[0][] = [];
+    const reviewTicket: NonNullable<ProjectOrchestratorOptions['reviewTicket']> = async request => {
+      if (request.payload.confirmationMode !== 'rejected-diagnosis-review') return defaultOptions.reviewTicket!(request);
+      reviewRequests.push(request);
+      expect(request.payload.evidence).toEqual(expect.arrayContaining([expect.objectContaining({ ref: 'replay:original-test' })]));
+      if (reviewRequests.length === 1) throw interruptedReview;
+      return {
+        kind: 'problem-confirmation', decision: 'dismissed',
+        reason: 'The replay shows that the original diagnosis still holds.',
+        evidenceRefs: ['replay:original-test'], targetStepId: null, ticketType: null,
+      };
+    };
+    const canonicalRevisionState = async () => ({ head: candidate, pending: [] });
+    const engine = new ProjectOrchestrator({
+      ...defaultOptions, canonicalRevisionState, replayRejection, reviewTicket,
+    }, plan);
+
+    await expect(engine.run(phaseId)).rejects.toBe(interruptedReview);
+    const ticketId = disputedTicket().id;
+    const held = asTicket(await repository.read(ticketId), 'change-request');
+    expect(held).toMatchObject({ state: 'rejected', attempts: 1 });
+    expect(replayRejection).toHaveBeenCalledTimes(1);
+    expect(replayRejection.mock.calls[0]![0]).toMatchObject({
+      id: held.rejection!.reviewId, candidateIdentity: candidate, sourceTicketId: ticketId, verificationStepId: verifier.id,
+    });
+    const original = objectsOf(await repository.list({ objectType: 'ticket', projectId: graph.project.id }), 'ticket')
+      .find(ticket => ticket.type === 'bug')!;
+    expect(reviewRequests[0]!.actor.actorId).toBe(original.reporterActorId);
+
+    const restarted = new DomainObjectRepository(workspace);
+    await restarted.load();
+    const resumedRunner = {
+      initialize: async () => undefined,
+      run: vi.fn(async (input: AttemptInput): Promise<AttemptResult> => {
+        expect(input).toMatchObject({
+          ticket: { id: ticketId, rejection: { ...held.rejection, status: 'resumed' } },
+          domainStep: { id: target.id }, mode: 'change-request',
+        });
+        throw processingResumed;
+      }),
+    };
+    const resumed = new ProjectOrchestrator({
+      ...options(workspace, restarted, resumedRunner), canonicalRevisionState, replayRejection, reviewTicket,
+    }, plan);
+
+    await expect(resumed.run(phaseId)).rejects.toBe(processingResumed);
+    expect(resumedRunner.run).toHaveBeenCalledTimes(1);
+    expect(replayRejection).toHaveBeenCalledTimes(1);
+    expect(reviewRequests.map(request => request.logicalRequestId)).toEqual([
+      reviewRequests[0]!.logicalRequestId, reviewRequests[0]!.logicalRequestId,
+    ]);
+    const phase = asObject(await restarted.read(phaseId), 'phase');
+    expect(phase.problemReviews).toEqual(expect.arrayContaining([expect.objectContaining({
+      id: held.rejection!.reviewId, rejection: expect.objectContaining({ status: 'reopened' }),
+    })]));
+  });
 
   it('routes a CR diagnosis contradiction from its discoverer back through the original failed gate', async () => {
     const setup = await fixture();
@@ -1515,6 +1685,81 @@ describe('ProjectOrchestrator', () => {
     // handed the repair to a Step that could not perform it.
     expect(discovered?.type === 'bug' && discovered.failure.failedStepId).toBe(code.id);
     expect(discovered?.type === 'bug' && discovered.failure.failedStepId).not.toBe(functional.id);
+  });
+
+  it('dispatches a retained upstream Enhancement before retrying an exhausted functional Story', async () => {
+    const setup = await fixture();
+    const { workspace, repository, plan, graph } = setup;
+    const phase = graph.phases[0]!;
+    const stop = new Error('Stopped on the first functional attempt before constructing the legacy state');
+    const initial = new ProjectOrchestrator(options(workspace, repository, {
+      initialize: async () => undefined,
+      run: async (input) => {
+        if (input.domainStep.type === 'FUNCTIONAL_TEST') throw stop;
+        return passingAttempt(repository, input.domainStep);
+      },
+    }), plan);
+    await expect(initial.run(phase.id)).rejects.toBe(stop);
+
+    const state = new ProjectStateService(repository);
+    const workflow = new TicketWorkflow(repository);
+    const source = await state.requireStep(graph.steps[7]!.id);
+    const target = await state.transitionStep(await state.requireStep(graph.steps[0]!.id), 'reopened');
+    const story = await workflow.storyForStep(source.id);
+    const assignment = asObject(await repository.read(story.activeAssignmentId!), 'ticket-assignment');
+    const oldStory = TicketSchema.parse({ ...story, ...reviseObjectEnvelope(story), maxAttempts: 10, attempts: 10 });
+    await repository.update(oldStory);
+    const enhancement = await workflow.openEnhancement({
+      creatorActorId: assignment.assigneeActorId,
+      sourceStep: source, targetStep: target, verificationStep: source,
+      kind: 'test-incomplete', finding: 'The paired test assets are incomplete.',
+      correlationId: story.source.correlationId,
+    });
+    await repository.update(TicketSchema.parse({
+      ...enhancement, ...reviseObjectEnvelope(enhancement),
+      source: { ...enhancement.source, causationId: story.id },
+    }));
+    const trail = new DomainAuditTrail(repository);
+    for (let attempt = 8; attempt <= 10; attempt += 1) {
+      await trail.recordLog({
+        projectId: graph.project.id, subject: { id: story.id, objectType: 'ticket' },
+        level: 'error', message: 'Functional test assets are incomplete.',
+        data: { attempt, failureSignature: 'same-asset-failure', toolchainBuildId: xcompilerBuildId(),
+          stepContextFingerprint: stepContextFingerprint(source) },
+        correlationId: story.source.correlationId,
+      });
+    }
+    const exhausted = await workflow.storyForStep(source.id);
+    expect(exhausted).toMatchObject({ attempts: 10, maxAttempts: 10, state: 'in_progress', blockedByTicketIds: [] });
+    expect(asObject(await repository.read(assignment.assigneeActorId), 'actor-registration').activeAssignmentIds)
+      .toContain(assignment.id);
+
+    const reloaded = new DomainObjectRepository(workspace);
+    await reloaded.load();
+    const resumed: Array<{ mode: string; stepId: ObjectId }> = [];
+    const engine = new ProjectOrchestrator(options(workspace, reloaded, {
+      initialize: async () => undefined,
+      run: async (input) => {
+        resumed.push({ mode: input.mode, stepId: input.domainStep.id });
+        if (resumed.length === 1) {
+          expect(input.ticket.id).toBe(enhancement.id);
+          expect(await reloaded.read(source.id)).toMatchObject({ state: 'pending', pendingReason: 'quality-gap' });
+          expect(await reloaded.read(story.id)).toMatchObject({
+            state: 'pending', attempts: 10, maxAttempts: 10, activeAssignmentId: assignment.id,
+            blockedByTicketIds: [enhancement.id], logIds: exhausted.logIds,
+          });
+          expect(asObject(await reloaded.read(assignment.assigneeActorId), 'actor-registration').activeAssignmentIds)
+            .not.toContain(assignment.id);
+        }
+        return passingAttempt(reloaded, input.domainStep);
+      },
+    }), plan);
+    const result = await engine.run(phase.id);
+
+    expect(resumed[0], JSON.stringify(result)).toEqual({ mode: 'enhancement', stepId: target.id });
+    expect(result.projectDelivered, JSON.stringify({ result, resumed })).toBe(true);
+    expect(await reloaded.read(enhancement.id)).toMatchObject({ state: 'closed' });
+    expect(await reloaded.read(story.id)).toMatchObject({ state: 'closed', attempts: 10, maxAttempts: 10 });
   });
 
   // Historical P1 nested-chain shape, now reported by S005: a verifier quality shortfall creates a chain to S008. A Bug raised
@@ -1895,6 +2140,70 @@ async function fixture() {
   const graph = materializeProjectGraph({ draft: plan, topic: 'Build a TS service.', projectName: 'service' });
   await new ProjectGraphPersistenceService(repository).persistGraph(graph);
   return { workspace, repository, plan, graph };
+}
+
+async function diagnosisReviewFixture(targetType: Step['type'], { withReceipt = true, emptySourceChange = false, inspectPhaseScript = false, emptyHopChanges = false } = {}) {
+  const setup = await fixture();
+  const { graph, repository } = setup;
+  const verifier = graph.steps.find(step => step.type === 'FUNCTIONAL_TEST')!;
+  const target = graph.steps.find(step => step.type === targetType)!;
+  const selector = 'tests/functional/contract.test.ts';
+  const candidate = 'f'.repeat(40);
+  const premise = 'The gate counts message envelopes but the requirement counts records.';
+  let failedVerification = false;
+  let disputed: ChangeRequestTicket | undefined;
+  const runner = {
+    initialize: async () => undefined,
+    run: async ({ ticket, domainStep: step, mode }: AttemptInput): Promise<AttemptResult> => {
+      if (!inspectPhaseScript && !failedVerification && step.id === verifier.id && mode === 'normal') {
+        failedVerification = true;
+        return {
+          ok: false, reason: 'The functional gate rejected the service record.',
+          changedFiles: [], wikiEntryIds: [], testOutcomes: [failedTestOutcome(verifier, [selector])],
+        };
+      }
+      if (ticket.type === 'change-request' && step.id === target.id) {
+        if (disputed) throw new Error('The scheduler sent the unchanged CR back for ordinary processing');
+        const workspaceBinding = {
+          kind: 'canonical', relativePath: '.', branch: 'main', revision: candidate,
+          reason: 'initial', boundAt: new Date().toISOString(),
+        } as const;
+        disputed = bindTicketWorkspace(ticket, workspaceBinding);
+        await repository.update(disputed, disputed.state);
+        const toolCalls = inspectPhaseScript ? [
+          { callId: 'local-unit', tool: 'run_tests', ok: true, args: {},
+            data: { effectiveArgs: ['tests/unit'], exitCode: 0, timedOut: false } },
+          { callId: 'read-inspector', tool: 'read_file', ok: true, args: { path: 'inspect.js' },
+            data: { path: 'inspect.js', content: 'return entries.length', bytes: 21 } },
+        ] : withReceipt ? [{
+          callId: 'count-records', tool: 'run_tests', args: { args: [selector] }, ok: true,
+          data: { exitCode: 0, timedOut: false, stdout: '4 records in 5 envelopes' },
+        }] : [];
+        return {
+          ok: false, reason: premise, diagnosisRevision: candidate, workspaceBinding,
+          changedFiles: [], wikiEntryIds: [], testOutcomes: [],
+          changeRequestDisposition: {
+            outcome: 'not-applicable', reasonCategory: 'diagnosis-contradicted', rationale: premise,
+            inspectedArtifacts: [...ticket.contractDelta.affectedArtifacts],
+            evidence: ['The number of envelopes differs from the number of records.'],
+          },
+          executor: {
+            success: false, rounds: 1, toolCalls,
+            validationDefect: premise, validationDefectSource: 'role-asserted',
+            metrics: { rounds: 1, parseFailures: 0, repeatedTurns: 0, toolFailRatio: 0, progressRatio: 1, healthScore: 1, providers: ['test'] },
+          },
+        };
+      }
+      const result = await passingAttempt(repository, step);
+      return ((emptySourceChange && ticket.type === 'bug') || (emptyHopChanges && ticket.type === 'change-request'))
+        ? { ...result, changedFiles: [], changes: [] } : result;
+    },
+  };
+  const disputedTicket = () => {
+    if (!disputed) throw new Error('Expected the fixture to submit a refutation from its corrective CR');
+    return disputed;
+  };
+  return { ...setup, target, verifier, selector, candidate, runner, disputedTicket };
 }
 
 function samplePlan(): Plan {

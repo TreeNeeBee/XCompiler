@@ -41,7 +41,7 @@ import type { RuleBusinessChatOptions } from '../llm/rule_business_request.js';
 import {
   EXECUTION_TURN_TEMPLATE_VERSION, ExecutionTurnContractViolation, ExecutionTurnEnvelopeError,
   ExecutionTurnRequestConfigurationError, ExecutionTurnRequestFailure, ExecutionTurnRoundRefusal, validateExecutionTurnPayload,
-  type ExecutionPromptContext, type ExecutionTurnPayload, type ExecutionTurnRequestPort,
+  type ExecutionResponseIdentity, type ExecutionPromptContext, type ExecutionTurnPayload, type ExecutionTurnRequestPort,
 } from '../application/execution/execution_turn_request.js';
 import { AuditPersistenceError } from '../audit/errors.js';
 import {
@@ -250,6 +250,7 @@ export interface ExecutorRunResult {
    * diagnosis and was filed against that chain's origin Step instead of the Step that failed.
    */
   validationDefectSource?: 'role-asserted' | 'gate-rendered';
+  diagnosisResponse?: ExecutionResponseIdentity;
   /** Structured completion/alignment/coverage evidence evaluated by the Runtime quality gate. */
   qualityAssessment?: StageQualityAssessment;
   error?: string;
@@ -362,6 +363,7 @@ export class StepExecutor {
     let bugResolutionPlan: string | undefined;
     let bugResolutionDisposition: BugResolutionDisposition | undefined;
     let changeRequestDisposition: ChangeRequestDisposition | undefined;
+    let diagnosisResponse: ExecutionResponseIdentity | undefined;
     let qualityAssessment: StageQualityAssessment | undefined;
     let qualityAssessmentRound = 0;
     let qualityAssessmentShapeProblems: string[] = [];
@@ -465,6 +467,8 @@ export class StepExecutor {
       const qualityAssessmentBeforeRound = qualityAssessment;
       const qualityAssessmentRoundBeforeRound = qualityAssessmentRound;
       const changeRequestDispositionBeforeRound = changeRequestDisposition;
+      const priorDiagnosisResponse = diagnosisResponse;
+      let responseIdentity: ExecutionResponseIdentity | undefined;
       const rep = makeStreamReporter(
         `${stepLabel} ${role} round ${round}`,
         request.name,
@@ -570,6 +574,7 @@ export class StepExecutor {
         });
         this.opts.signal?.throwIfAborted();
         text = response.text;
+        responseIdentity = response.responseIdentity;
         provider = response.provider;
         providers.add(provider);
 
@@ -725,7 +730,11 @@ export class StepExecutor {
       bugResolutionPlan = extractBugResolutionPlan(turn) ?? bugResolutionPlan;
       bugResolutionDisposition =
         extractBugResolutionDisposition(turn) ?? bugResolutionDisposition;
-      changeRequestDisposition = extractChangeRequestDisposition(turn) ?? changeRequestDisposition;
+      const disposition = extractChangeRequestDisposition(turn);
+      if (disposition) {
+        changeRequestDisposition = disposition;
+        diagnosisResponse = responseIdentity;
+      }
       const rawTurnQualityAssessment = turn.qualityAssessment ?? turn.quality_assessment;
       const turnQualityAssessment = normalizeQualityAssessment(rawTurnQualityAssessment);
       if (rawTurnQualityAssessment !== undefined) {
@@ -910,6 +919,7 @@ export class StepExecutor {
         qualityAssessment = qualityAssessmentBeforeRound;
         qualityAssessmentRound = qualityAssessmentRoundBeforeRound;
         changeRequestDisposition = changeRequestDispositionBeforeRound;
+        diagnosisResponse = priorDiagnosisResponse;
         turn.qualityAssessment = undefined;
         turn.quality_assessment = undefined;
         turn.changeRequestDisposition = undefined;
@@ -1386,6 +1396,8 @@ export class StepExecutor {
           finalThought,
           bugResolutionPlan,
           validationDefect,
+          changeRequestDisposition: validationDefectFromChangeRequestDisposition(inp, changeRequestDisposition)?.disposition,
+          diagnosisResponse,
           validationDefectSource: assertedValidationDefect ? 'role-asserted' : 'gate-rendered',
           error: `validation defect reported: ${validationDefect}`,
           metrics,
@@ -1484,6 +1496,7 @@ export class StepExecutor {
           finalThought,
           bugResolutionPlan,
           changeRequestDisposition: contradictedChangeRequest?.disposition,
+          diagnosisResponse,
           validationDefect,
           validationDefectSource: 'role-asserted',
           error: `validation defect reported: ${validationDefect}`,

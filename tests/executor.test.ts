@@ -485,7 +485,7 @@ describe('StepExecutor system prompt assembly', () => {
     expect(llm.lastUser).toContain(
       'original failed gates:\n- FUNCTIONAL_TEST [test_command_failed]: functional test failed',
     );
-    expect(llm.lastUser).toContain('An S1–S4 report goes to the original verification Actor');
+    expect(llm.lastUser).toContain('PM holds the CR and sends a frozen replay to the original verification Actor');
   });
 
   it('converts a CR read-only warning into the structured diagnosis-contradicted path', async () => {

@@ -62,6 +62,14 @@ export const DeliveryGateScenarioSchema = z.object({
 
 export type DeliveryGateScenario = z.infer<typeof DeliveryGateScenarioSchema>;
 
+/** A directly invoked project script. Its arguments may be data files or options. */
+export function inspectorSourcePath(command: { command: string; args: readonly string[] }): string | undefined {
+  const file = (['python', 'python3', 'node'].includes(command.command) ? command.args[0] :
+    command.command.includes('/') ? command.command : undefined)?.replace(/^\.\//u, '');
+  return file && !file.startsWith('-') && !file.includes('\\') && !file.includes(':') && !file.includes('\0') &&
+    file.split('/').every(part => part && part !== '.' && part !== '..' && part !== '.git') ? file : undefined;
+}
+
 export const DeliveryGateSceneSchema = z.object({
   scenario: DeliveryGateScenarioSchema,
   capturedAt: z.string().datetime({ offset: true }),
@@ -77,6 +85,8 @@ export const DeliveryGateSceneSchema = z.object({
     timedOut: z.boolean(),
     stdoutTail: z.string().optional(),
     stderrTail: z.string().optional(),
+    /** Stable project files named in the inspector arguments or declared scenario inputs. */
+    observedFiles: z.array(z.object({ path: z.string().min(1), digest: z.string().regex(/^sha256:[a-f0-9]{64}$/u) }).strict()).optional(),
   }).strict()).optional(),
 }).strict();
 

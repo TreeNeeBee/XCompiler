@@ -42,6 +42,10 @@ import { FileDebugWiki } from '../src/infrastructure/knowledge/file_debug_wiki.j
 import { unresolvedTestFailures } from '../src/application/execution/test_outcome.js';
 import type { ExecutionPromptContext } from '../src/application/execution/execution_turn_request.js';
 import { renderExecutionUserPrompt } from '../src/agents/execution/prompt_renderer.js';
+import type { ExecutionScope } from '../src/application/execution/attempt_runner.js';
+import type { ToolContext } from '../src/tools/types.js';
+import { runTestsTool } from '../src/tools/sandbox.js';
+import type { BugTicket } from '../src/domain/tickets/ticket.js';
 
 describe('attempt verification evidence', () => {
   it('replaces only the same run_program test invocation and ignores ordinary programs', () => {
@@ -184,6 +188,54 @@ describe('corrective write scope', () => {
 });
 
 describe('attempt verification scope', () => {
+  it('passes the recorded file scope to the fixed gate only for the delivered Bug’s assigned reporter', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-reporter-scope-'));
+    try {
+      const workspace = new Workspace(root);
+      const input = contractAttempt('FUNCTIONAL_TEST');
+      const baseline = 'tests/test_functional.py';
+      const retained = 'tests/tools/inspect_report.py';
+      input.plan.language = 'python';
+      input.executionStep.inputs = [baseline];
+      const bug = {
+        ...input.ticket, type: 'bug', state: 'deliver', reporterActorId: 'reporter',
+        failure: { failedStepId: input.domainStep.id, failedStepType: 'FUNCTIONAL_TEST',
+          targetStepId: 'source-step', verificationStepId: input.domainStep.id },
+        verificationContract: { kind: 'test-gate', verificationStepId: input.domainStep.id,
+          verificationStepType: 'FUNCTIONAL_TEST', testSelectors: ['pytest', retained] },
+      } as BugTicket;
+      input.ticket = bug;
+      input.mode = 'verification';
+      input.assignee = { actor: { id: bug.reporterActorId, roleId: 'test-engineer' } } as AttemptInput['assignee'];
+      const seen: string[][] = [];
+      const sandbox = { runTests: async (args: string[]) => {
+        seen.push(args);
+        return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 };
+      } } as unknown as ExecutionScope['sandbox'];
+      const scope = { kind: 'ticket', workspace, sandbox } as ExecutionScope;
+      const runner = new DomainAttemptRunner(withFixtureExecutionRequests({
+        workspace, sandbox, repository: singlePhaseRepository(), plugins: { size: 0 },
+        router: { resolvePool: () => ({}), forPool: () => ({ name: 'fixture' }) },
+        audit: { artifactPath: (file: string) => workspace.abs(file) },
+      } as never), 'python');
+      const internals = runner as unknown as {
+        buildEnvironment(scope: ExecutionScope, input: AttemptInput, baseline: string): Promise<{ context: ToolContext }>;
+        contextSnippets(): Promise<[]>;
+      };
+      internals.contextSnippets = async () => [];
+      await workspace.writeFile(baseline, 'def test_baseline():\n    assert True\n');
+      await workspace.writeFile(retained, 'def test_original():\n    assert True\n');
+      const contextFor = async () => (await internals.buildEnvironment(scope, input, 'a'.repeat(40))).context;
+      expect(await runTestsTool.run({}, await contextFor())).toMatchObject({ ok: true });
+      expect(seen[0]).toEqual([baseline, retained]);
+      input.assignee = { actor: { id: 'different', roleId: 'test-engineer' } } as AttemptInput['assignee'];
+      expect(await runTestsTool.run({}, await contextFor())).toMatchObject({ ok: true });
+      expect(seen[1]).toEqual([baseline]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('reruns the source baseline gate when a verification Bug returns upstream', () => {
     const plan = fixturePlan();
     const code = plan.steps[0]!;

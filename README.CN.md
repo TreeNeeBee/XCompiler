@@ -55,6 +55,7 @@ V 模型行为：
 - Ticket 类型固定为 `epic`、`story`、`task`、`bug`、`enhancement`、`change-request`。展示名如 `P1-S004` 只用于阅读，所有关系都使用全局 ID。
 - S1～S4 负责本步交付物和配对基线。S1～S3 默认验证本步交付物和基线资产，包含上游返修后的交付，配对验证 Step 执行基线。显式要求执行的门禁照常执行。S4 还运行单元测试，S5～S8 执行冻结的配对基线及本步补充测试。
 - S5～S8 的验证 Actor 为已确认的测试或产品缺陷建 Bug。S1～S4 把本步失败留在当前 Ticket，涉及其他 Step 时通过 CR 交接。交付物不完整或对齐不足可以建 Enhancement。单元测试的行与分支覆盖率由 Runtime 测量，TypeScript 使用 Vitest V8，Python 使用 pytest-cov。pytest 用法错误、未收集到用例或声明的测试文件尚未写出等情况由本步处理。
+- 验证 Story 发起上游 Enhancement 后会等待修复并释放执行名额。从工程文件恢复时，系统会为尚未执行的修复票补齐可核对的等待关系，保留原尝试次数。
 - 失败归属发现它的 Step，目标由 V 模型配对关系决定，不继承当时恰好活跃的 CR 链起点。
 - 验证 Step 的门禁同时跑配对基线和该 Step 自己撰写的补充测试。补充目录里不是测试的文件由该 Step 在执行中修正，不会在它运行之前就拦截尝试。缺陷只落在补充里就留在写它的 Step——交给配对源等于给它一个无权写入的文件；只要有一个失败用例属于基线，整条 finding 仍回到配对源。
 - 两条 CR 传导同一跳（相同源 Step、相同目标 Step、相同起因失败）时并入已承载该跳的那条，不各自开链。
@@ -63,7 +64,7 @@ V 模型行为：
 - CR 的目标 Step 验证发现缺陷时，可以创建关联 Bug 并等待纠正。处理目标 Step 的 Actor 同时是 CR 的 reporter。目标 Step 自身门禁通过后，按本次候选和评估关闭 CR。下游是否需要继续传导，由 PM 单独跟踪。
 - 修复后的 Bug 等关联 CR 关闭、传导完成及修复候选集成后，由原 reporter 在原 Step 按记录的范围复验。由 Phase 交付门禁发现的 Bug 还要复跑原门禁。原失败再次出现就重开原票，独立失败另建关联 Bug。原票保留通过用例的证据，等待完整复验通过。
 - PM 在分派前比对独立提交的 Bug，把目标 Step 和失败身份都相同的重复票挂到最早仍有效的原票上，并记录路由决策。原票进入终态后，PM 处置重复票。
-- CR 携带开链时确定的传导范围，因此仅修改配对基线测试的修复可直达其验证 Step，不必逐跳走完中间各阶段。
+- V 模型回退后，各 Step 基于更新后的候选版本按顺序推进。CR 交给需要处理变更的 Step，PM 为中间已交付的 Step 安排门禁复验。配对验证 Step 通过后关闭对应的开发 Step。
 - PM 从持久化票据生成串行队列，一个 Step 可处理多张票。已就绪的 Bug 复验优先于同一步的常规工作。执行者名额不足时，票据留队，PM 继续检查其他就绪工作。重试预算从开始执行时计入。原 reporter 复验时遇到框架异常，证据保留在原 Bug，尝试次数和执行名额归还。
 - 指派记录当前处理者，reporter 负责验收和关闭。每次交接保留执行者、角色、原因和关联关系的不可变记录。
 - 已完成阶段的 Debug 必须提供真实 patch/rewrite 或成功验证证据。
@@ -167,6 +168,7 @@ xcompiler bootstrap -r path/to/XCompiler -i self_req.md --yes
 | `xcompiler run --debug-wiki-path <dir>` | 复用并更新共享分层 Debug wiki 路径 |
 | `xcompiler run --change-request <file>` | 向进行中的 Phase 提交契约变更，然后继续执行 |
 | `xcompiler run --retry-cr-review <request-id>` | 重试当前 CR 下游传播判断中已有确证的模型调用失败 |
+| `xcompiler run --phase-gate-correction <json>` | 用冻结候选的对照证据修订当前 Phase 的一个检查参数，再执行完整门禁 |
 | `xcompiler run --recheck-cr-diagnosis <review-id>` | 补取候选证据，由原验证者复核一次被驳回的 CR 诊断 |
 | `xcompiler run --retry-cr-diagnosis <request-id>` | 重试当前 CR 诊断轮次中已有确证的模型调用失败 |
 | `xcompiler load <name.xc>` | 读取工程配置/进度并继续 |
@@ -208,9 +210,26 @@ xcompiler run --change-request change.yaml
 
 ### 恢复 CR 传导或诊断
 
+S1～S8 均可以提交原 CR 的诊断反证。PM 托管 `rejected` 票，原验证者审查冻结候选回放。原诊断成立时重新派发；证实误诊时可撤回仅由该诊断产生的未交付工作。复核记录显示待补证时，可用 `--recheck-cr-diagnosis <review-id>` 授权一次补证。
+
 对已关闭 CR 的待处理传导请求，若记录了终止性模型调用失败，使用 `xcompiler run --retry-cr-review <request-id>`。对被驳回的首轮诊断，使用 `xcompiler run --recheck-cr-diagnosis <review-id>`，由原验证者根据保留的候选、原失败范围和重新执行的证据复核一次。
 
 若诊断模型调用有确证的终止性服务失败且未产生响应候选，使用 `xcompiler run --retry-cr-diagnosis <request-id>`，参数是失败请求的逻辑 ID。运行时绑定原候选、原 reporter 和当前未裁决的轮次，每次确证失败允许显式重试一次。普通 `run` 按已保存的请求身份恢复。
+
+### 修订 Phase 检查参数
+
+当原验证者确认误诊来自 Phase 的检查参数时，使用 `xcompiler run --phase-gate-correction correction.json --dry-run` 校验请求。去掉 `--dry-run` 后，框架在冻结提交上生成一次产物，对同一产物运行原检查和修订检查，再由场景裁决者核对原业务期望。两组检查从相同的工作区和私有沙盒缓存状态开始。回放还须匹配原失败记录中指定产物、其他文件参数及场景声明的输入文件摘要。如果旧评估缺少指定产物的摘要，需要重新运行原门禁，并在请求里引用新生成的失败评估。修订生效后，交付仍需通过完整 Phase 门禁。
+
+JSON 文件需要以下字段。ID、版本和摘要取自当前 Phase 及其原失败评估。
+
+| 字段 | 取值 |
+| --- | --- |
+| `phaseId`、`expectedPhaseRevision`、`expectedGateDigest` | 当前 Phase ID、整数版本和 `sha256:` 门禁摘要 |
+| `failedAssessmentId`、`candidateRevision`、`findingCode`、`scenarioName` | 原失败评估 ID、该次评估的完整 Git 提交、失败代码及场景名 |
+| `inspectionIndex`、`argumentIndex`、`artifactPath` | 从零开始的检查序号、命名参数**值**在 `args` 中的位置、被检查产物的工程相对路径 |
+| `previousValue`、`replacementValue`、`reason` | 原值、新值及修订依据，均为字符串 |
+
+误诊撤回使用 `cancelled`，复核记录保留 `withdrawn` 及证据。可归属的模型响应身份留作后续审计，本次撤回不计作成功修复。
 
 ## 默认运行时
 

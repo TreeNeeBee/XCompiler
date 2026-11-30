@@ -7,7 +7,8 @@ import {
   objectRevisionRef,
   type DomainObjectRepositoryPort,
 } from '../../domain/ports/repository.js';
-import { PhaseSchema, transitionPhase, type Phase } from '../../domain/phases/phase.js';
+import { PhaseSchema, resolvePhaseDeliveryGate, transitionPhase, type Phase } from '../../domain/phases/phase.js';
+import { phaseGateDigest } from '../../domain/quality/phase_gate_execution.js';
 import { ProjectPlanSchema } from '../../domain/planning/plan.js';
 import {
   ProjectManagementPlanSchema,
@@ -96,7 +97,24 @@ export class ProjectStateService {
     return [assessed, delivered, stepTransitionEvent(assessed, delivered)];
   }
 
-  async attachPhaseQuality(phase: Phase, qualityAssessmentId: ObjectId): Promise<Phase> {
+  /** Undo a temporary corrective hold on a Step whose ordinary work already passed. */
+  async prepareRestoreAcceptedStep(step: Step, accepted: 'delivered' | 'closed'): Promise<PersistedDomainObject[]> {
+    if (step.state === accepted || step.state === 'closed') return [];
+    if (!step.qualityAssessmentId) throw new Error(`Step ${step.name} has no retained passing assessment`);
+    await this.requirePassingQualityAssessment(step, step.qualityAssessmentId);
+    const objects: PersistedDomainObject[] = [];
+    const advance = (next: 'in_progress' | 'delivered' | 'closed') => {
+      const updated = transitionStep(step, next);
+      objects.push(updated, stepTransitionEvent(step, updated));
+      step = updated;
+    };
+    if (step.state === 'pending' || step.state === 'reopened') advance('in_progress');
+    if (step.state === 'in_progress') advance('delivered');
+    if (accepted === 'closed') advance('closed');
+    return objects;
+  }
+
+  async requirePassingPhaseQualityAssessment(phase: Phase, qualityAssessmentId: ObjectId): Promise<void> {
     const object = await this.repository.read(qualityAssessmentId);
     if (
       object.objectType !== 'quality-assessment' ||
@@ -108,6 +126,28 @@ export class ProjectStateService {
     if (!object.passed) {
       throw new Error(`Phase Quality Assessment ${object.name} did not pass: ${object.gaps.join('; ')}`);
     }
+    const revised = !!phase.deliveryGateCorrections?.length;
+    const gate = resolvePhaseDeliveryGate(phase);
+    const proof = object.phaseGateExecution;
+    if (proof ? proof.gateDigest !== phaseGateDigest(gate) : revised) {
+      throw new Error(`Phase Quality Assessment ${object.name} does not verify the current delivery gate of ${phase.name}`);
+    }
+    if (revised && (!proof || proof.scenarioFindings.length || proof.scenes.length !== gate.scenarios.length ||
+      gate.scenarios.some(scenario => !proof.scenes.some(scene =>
+        JSON.stringify(scene.scenario) === JSON.stringify(scenario) && !scene.timedOut &&
+        scene.exitCode === (scenario.execution?.expectExitCode ?? 0) &&
+        (scene.inspections?.length ?? 0) === (scenario.inspect?.length ?? 0) &&
+        !scene.inspections?.some((inspection, index) => {
+          const declared = scenario.inspect?.[index];
+          return !declared || inspection.command !== [declared.command, ...declared.args].join(' ') ||
+            inspection.timedOut || inspection.exitCode !== 0;
+        }))))) {
+      throw new Error('Revised Phase delivery requires an assessment of every declared scenario');
+    }
+  }
+
+  async attachPhaseQuality(phase: Phase, qualityAssessmentId: ObjectId): Promise<Phase> {
+    await this.requirePassingPhaseQualityAssessment(phase, qualityAssessmentId);
     const updated = PhaseSchema.parse({
       ...phase,
       ...reviseObjectEnvelope(phase),
@@ -185,10 +225,10 @@ export class ProjectStateService {
     return { source: preparedSource, target: preparedTarget, objects };
   }
 
-  /** Prepares an additional discovering Step to wait on the corrective Ticket atomically. */
+  /** Prepares a Step to wait on corrective work or a PM review atomically. */
   prepareStepPending(
     source: Step,
-    reason: 'defect' | 'quality-gap' | 'dependency',
+    reason: 'defect' | 'quality-gap' | 'dependency' | 'manual-review',
   ): { step: Step; objects: PersistedDomainObject[] } {
     const objects: PersistedDomainObject[] = [];
     let step = source;

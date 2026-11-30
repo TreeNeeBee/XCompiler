@@ -444,7 +444,7 @@ export class OpenAIClient implements LLMClient {
           if (expectsJsonObject && hasDegenerateJsonPrefix(aggregate)) {
             throw new Error('detected degenerate non-JSON prefix in OpenAI stream; aborting');
           }
-          if (repeatDetector.feed(piece)) {
+          if (repeatDetector.feed(piece, aggregate)) {
             throw new Error('detected token loop in OpenAI stream (repeated identical token); aborting');
           }
           if (detectCyclicTokenLoop(aggregate)) {

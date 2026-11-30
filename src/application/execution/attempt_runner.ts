@@ -67,6 +67,7 @@ import {
   type TicketWorkspaceBinding,
 } from '../../domain/tickets/ticket.js';
 import { testSelectorPath } from '../../domain/tickets/failure_identity.js';
+import { originalBugTestSelectors } from '../project_management/bug_verification.js';
 import { reviseObjectEnvelope } from '../../domain/objects/object_envelope.js';
 import { QualityAssessmentService } from './quality_assessment_service.js';
 import type { QualityAssessment } from '../../domain/quality/quality.js';
@@ -900,11 +901,16 @@ export class DomainAttemptRunner {
     const activeSkillNames = expanded.activatedSkills.map((skill) => skill.name);
     if (debugSuggestions) expanded.hints.push(`[debug-wiki] ${debugSuggestions}`);
     const resolvedToolNames = [...expanded.resolvedToolNames];
-    if (
-      (verificationScope.inheritedFromTicket || baselineGateExecution.mode === 'execute') &&
-      verificationScope.testArgs.length > 0 &&
-      this.registry.get('run_tests')
-    ) {
+    const reporterTestSelectors = input.mode === 'verification' && input.ticket.type === 'bug' &&
+      input.ticket.state === 'deliver' && input.ticket.verificationContract.kind === 'test-gate' &&
+      input.ticket.verificationContract.verificationStepId === input.domainStep.id &&
+      input.ticket.verificationContract.verificationStepType === input.domainStep.type &&
+      input.assignee?.actor.id === input.ticket.reporterActorId && input.ticket.reporterActorId !== undefined
+      ? originalBugTestSelectors(input.ticket)
+      : [];
+    const needsGateTool = (verificationScope.inheritedFromTicket || baselineGateExecution.mode === 'execute') &&
+      verificationScope.testArgs.length > 0;
+    if ((needsGateTool || reporterTestSelectors.length > 0) && this.registry.get('run_tests')) {
       resolvedToolNames.push('run_tests');
     }
     const toolNames = [...new Set(resolvedToolNames)].filter((name) =>
@@ -964,6 +970,7 @@ export class DomainAttemptRunner {
       writeChunkBytes: resolveWriteChunkBytes(window.writeChunkBytes, budgetContext),
       baselineExecutionDeferred: baselineGateExecution.mode === 'defer' && input.mode === 'debug' && input.ticket.type === 'bug',
       testGateArgs: resolveAttemptTestArgs(verificationScope, input.plan.language),
+      originalBugTestSelectors: reporterTestSelectors,
       captureVerificationEvidence: input.mode === 'change-request',
       captureBugVerificationCases: input.ticket.type === 'bug' &&
         input.ticket.verificationContract.verificationStepId === input.domainStep.id,

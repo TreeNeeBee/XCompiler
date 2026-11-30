@@ -1,9 +1,10 @@
 import type { ObjectId } from '../../domain/identity/object_id.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
-import { STEP_TYPE_ORDER, type Step } from '../../domain/steps/step.js';
-import type { BugTicket, ChangeRequestTicket } from '../../domain/tickets/ticket.js';
+import { STEP_TYPE_ORDER, VERIFICATION_STEP_TYPES, type Step } from '../../domain/steps/step.js';
+import { isActiveTicket, isCorrectiveTicket, type BugTicket, type ChangeRequestTicket } from '../../domain/tickets/ticket.js';
 import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
 import { developmentBaselineTestAssetPaths } from '../../domain/quality/test_assets.js';
+import { materializedInspectorPaths } from '../execution/earlier_phase_test_owners.js';
 import type { TicketDelivery } from '../../domain/tickets/ticket_review.js';
 import type { ProblemReview } from '../../domain/tickets/ticket_review.js';
 import type { TicketReviewPort, TicketReviewPayload } from '../execution/ticket_review_request.js';
@@ -19,6 +20,9 @@ export interface TicketAcceptanceOptions {
   readReviewArtifacts?: (ticket: ChangeRequestTicket, delivery: TicketDelivery) => Promise<TicketReviewPayload['evidence']>;
   readProblemArtifacts?: (review: ProblemReview, source: ChangeRequestTicket, steps: readonly Step[]) => Promise<TicketReviewPayload['evidence']>;
   retestProblem?: (report: ProblemReview, phaseId: ObjectId) => Promise<TicketReviewPayload['evidence']>;
+  replayRejection?: (review: ProblemReview, source: ChangeRequestTicket) => Promise<{
+    status: 'observed' | 'unavailable'; evidence: TicketReviewPayload['evidence'];
+  }>;
   replayBugGate?: (bug: BugTicket) => Promise<{ passed: boolean; assessmentId: ObjectId; findings: readonly DeliveryGateFinding[]; reason?: string; stop?: RunStop; blockingTicketIds?: readonly ObjectId[] }>;
 }
 
@@ -81,12 +85,22 @@ export class TicketAcceptanceService {
       change.objectType !== 'changelist' || change.ticketId !== ticket.id || change.stepId !== ticket.targetStepId || change.commit !== delivery.candidateRevision) {
       throw new Error('CR propagation evidence does not match its target and candidate');
     }
+    if (ticket.changeKind === 'step-recheck') {
+      // The orchestrator reaches this after integrating the gate's candidate. The rest of the
+      // forward path is already queued as its own work, so no propagation judgment is needed.
+      const step = await state.requireStep(ticket.targetStepId);
+      if (VERIFICATION_STEP_TYPES.some(type => type === step.type) && assessment.scope !== 'full-step') {
+        throw new Error(`Required Step recheck ${step.name} must have a full passing verification assessment`);
+      }
+      await workflow.completePropagationReview(ticket.id, pending.requestId);
+      return;
+    }
     const steps = (await this.repository.list({ objectType: 'step', projectId: ticket.projectId }))
       .filter((object): object is Step => object.objectType === 'step' && object.phaseId === ticket.phaseId)
       .sort((a, b) => STEP_TYPE_ORDER[a.type] - STEP_TYPE_ORDER[b.type]);
     const target = await state.requireStep(ticket.targetStepId);
     const downstream = steps.filter(step => STEP_TYPE_ORDER[step.type] > STEP_TYPE_ORDER[target.type]);
-    await this.restoreSkippedLegacyVerification(ticket, target, registration, state, workflow);
+    await this.restoreSkippedLegacyVerification(ticket, target, steps, registration, state, workflow);
     const previous = ticket.acceptanceRecords.find(record =>
       record.requestId === delivery.requestId && record.verdict.decision === 'accept');
     let proposed = previous?.verdict.propagation ?? null;
@@ -118,15 +132,23 @@ export class TicketAcceptanceService {
       }
       proposed = answer.propagation;
     }
+    const proposedIndex = proposed ? downstream.findIndex(step => step.id === proposed.targetStepId) : downstream.length;
+    if (proposedIndex < 0) throw new Error('CR propagation proposed a non-downstream target');
+    const reporterBugs = proposed ? [] : (await workflow.list()).filter((candidate): candidate is BugTicket =>
+      candidate.type === 'bug' && ticket.sourceTicketIds.includes(candidate.id) &&
+      (candidate.state === 'deliver' || (candidate.state === 'pending' && candidate.pendingReason === 'change-request')));
+    const predecessor = await this.queueStageRechecks(
+      workflow, registration, ticket, target, delivery, downstream.slice(0, proposedIndex), reporterBugs,
+    );
     if (proposed) {
       const proposedTarget = proposed.targetStepId;
-      if (!downstream.some(step => step.id === proposedTarget)) throw new Error('CR propagation proposed a non-downstream target');
       const child = await workflow.openChangeRequest({
         changeKind: ticket.changeKind === 'dependency' ? 'work-correction' : ticket.changeKind,
         creatorActorId: pending.actorId, sourceTicketIds: ticket.sourceTicketIds,
         triggerStepId: ticket.triggerStepId, sourceStepId: ticket.targetStepId,
         targetStepId: proposedTarget, propagationStepIds: [proposedTarget],
         parentChangeRequestId: ticket.id,
+        dependencyTicketIds: predecessor ? [predecessor] : [],
         sourceExternalId: 'reporter-propagation:' + (previous ? delivery.requestId : pending.requestId),
         contractDelta: {
           summary: proposed.summary, before: ticket.contractDelta.before,
@@ -140,14 +162,111 @@ export class TicketAcceptanceService {
       if (child.state !== 'closed' && child.state !== 'cancelled' && (next.state === 'closed' || next.state === 'delivered')) {
         await state.transitionStep(next, 'reopened');
       }
+      await workflow.releaseCyclicCorrectiveBlockers(ticket.projectId);
     }
     await workflow.completePropagationReview(ticket.id, pending.requestId);
+  }
+
+  /** Fill the missed gates of a legacy delivery, including a partially written recovery queue. */
+  async restoreMissingStageRechecks(phaseId: ObjectId, resumeOnly = false): Promise<boolean> {
+    const phase = await this.repository.read(phaseId);
+    if (phase.objectType !== 'phase' || phase.state !== 'in_progress') return false;
+    const steps = (await Promise.all(phase.stepIds.map(id => this.repository.read(id))))
+      .filter((object): object is Step => object.objectType === 'step')
+      .sort((left, right) => STEP_TYPE_ORDER[left.type] - STEP_TYPE_ORDER[right.type]);
+    const workflow = new TicketWorkflow(this.repository);
+    const tickets = await workflow.list();
+    const resumedParents = new Set(tickets.flatMap(ticket => ticket.type === 'change-request' &&
+      ticket.phaseId === phaseId && ticket.restoredStageRecheck ? [ticket.parentChangeRequestId] : []));
+    const liveCorrection = tickets.some(ticket => ticket.phaseId === phaseId &&
+      isCorrectiveTicket(ticket.type) && isActiveTicket(ticket));
+    if (resumeOnly && resumedParents.size === 0) return false;
+    for (const [index, source] of steps.entries()) {
+      if (!source.qualityAssessmentId || (source.state !== 'delivered' && source.state !== 'closed')) continue;
+      const downstream = steps.slice(index + 1);
+      const paired = downstream.find(step => step.id === source.pairedStepId);
+      const parent = tickets.find((ticket): ticket is ChangeRequestTicket =>
+        ticket.type === 'change-request' && ticket.targetStepId === source.id && ticket.state === 'closed' &&
+        ticket.propagationReview?.completedAt !== undefined &&
+        ticket.deliveries.some(delivery =>
+          delivery.requestId === ticket.stageClosure?.deliveryRequestId && delivery.assessmentId === source.qualityAssessmentId));
+      if (!parent) continue;
+      if (!resumedParents.has(parent.id)) {
+        if (resumeOnly || liveCorrection || source.state !== 'delivered' ||
+          paired?.state !== 'closed' || !paired.qualityAssessmentId) continue;
+        const [sourceGate, pairedGate] = await Promise.all([
+          this.repository.read(source.qualityAssessmentId), this.repository.read(paired.qualityAssessmentId),
+        ]);
+        if (sourceGate.objectType !== 'quality-assessment' || !sourceGate.passed ||
+          pairedGate.objectType !== 'quality-assessment' || Date.parse(pairedGate.createdAt) >= Date.parse(sourceGate.createdAt)) continue;
+      }
+      const plannedSteps = new Set(tickets.flatMap(ticket =>
+        ticket.type === 'change-request' && ticket.changeKind === 'step-recheck' &&
+          ticket.parentChangeRequestId === parent.id ? [ticket.targetStepId] : []));
+      if (!downstream.some(step => step.qualityAssessmentId && !plannedSteps.has(step.id))) continue;
+      const delivery = parent.deliveries.find(candidate => candidate.requestId === parent.stageClosure?.deliveryRequestId)!;
+      return (await this.queueStageRechecks(
+        workflow, new TicketRegistrationService(this.repository), parent, source, delivery, downstream, [], true,
+      )) !== undefined;
+    }
+    return false;
+  }
+
+  private async queueStageRechecks(
+    workflow: TicketWorkflow,
+    registration: TicketRegistrationService,
+    parent: ChangeRequestTicket,
+    source: Step,
+    delivery: TicketDelivery,
+    steps: readonly Step[],
+    reporterBugs: readonly BugTicket[],
+    restoredStageRecheck?: true,
+  ): Promise<ObjectId | undefined> {
+    let predecessor: ObjectId | undefined;
+    const reporterDependencies: ObjectId[] = [];
+    for (const step of steps) {
+      const bugsHere = reporterBugs.filter(bug => bug.verificationContract.verificationStepId === step.id);
+      if (bugsHere.length > 0) {
+        // At the end of propagation the original Bug requires this Step's full gate anyway.
+        reporterDependencies.push(...bugsHere.map(bug => bug.id));
+        continue;
+      }
+      // A Step with no prior delivery already has its own first-pass Story. Only completed
+      // local gates need new work to evaluate the next candidate in sequence.
+      if (!step.qualityAssessmentId) continue;
+      const recheck = await workflow.openChangeRequest({
+        changeKind: 'step-recheck',
+        creatorActorId: parent.creatorActorId,
+        sourceTicketIds: [parent.id],
+        triggerStepId: parent.triggerStepId,
+        sourceStepId: source.id,
+        targetStepId: step.id,
+        propagationStepIds: [step.id],
+        parentChangeRequestId: parent.id,
+        restoredStageRecheck,
+        dependencyTicketIds: predecessor ? [predecessor, ...reporterDependencies] : reporterDependencies,
+        sourceExternalId: `step-recheck:${delivery.requestId}:${step.id}`,
+        contractDelta: {
+          summary: `Recheck ${step.name} after the accepted delivery of ${source.name}.`,
+          before: [], after: parent.contractDelta.after, affectedArtifacts: step.outputs,
+        },
+        implementationPlan: [
+          `Inspect the integrated upstream delivery ${delivery.candidateRevision ?? delivery.changelistId}.`,
+          'Execute this Step’s own gate. Apply only corrections required in this Step’s existing scope.',
+        ],
+        verificationGate: step.acceptance,
+      });
+      await registration.register(recheck.id);
+      predecessor = recheck.id;
+    }
+    return predecessor;
   }
 
   /** A closed preceding hop may have changed a paired baseline after its verifier last ran. */
   private async restoreSkippedLegacyVerification(
     ticket: ChangeRequestTicket,
     target: Step,
+    phaseSteps: readonly Step[],
     registration: TicketRegistrationService,
     state: ProjectStateService,
     workflow: TicketWorkflow,
@@ -169,7 +288,8 @@ export class TicketAcceptanceService {
     ]);
     if (project.objectType !== 'project' || change.objectType !== 'changelist' ||
         change.ticketId !== parent.id || change.commit !== parentDelivery.candidateRevision) return;
-    const baseline = developmentBaselineTestAssetPaths(previous, project.language);
+    const phase = await state.requirePhase(previous.phaseId);
+    const baseline = developmentBaselineTestAssetPaths(previous, project.language, materializedInspectorPaths(phase, phaseSteps));
     const affected = baseline.filter(path => change.entries.some(entry => entry.path === path));
     if (affected.length === 0) return;
     const prior = paired.qualityAssessmentId ? await this.repository.read(paired.qualityAssessmentId) : undefined;

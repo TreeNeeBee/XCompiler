@@ -337,6 +337,9 @@ export const runTestsTool: Tool<
       ...await appendVerificationSupplements(ctx, ctx.testGateArgs ?? []),
       ...await ctx.inheritedGateTests?.() ?? [],
     ])];
+    const originalScope = await resolveOriginalBugTestScope(ctx, cwd.rel, testSelectors(gateArgs));
+    if (!originalScope.ok) return originalScope;
+    gateArgs.push(...originalScope.selectors);
     const gateSelectors = testSelectors(gateArgs);
     const outside = gateSelectors.length > 0
       ? testSelectors(requestedEffectiveArgs).filter(selector => !gateSelectors.includes(selector)) : [];
@@ -440,6 +443,31 @@ export const runTestsTool: Tool<
     };
   },
 };
+
+async function resolveOriginalBugTestScope(
+  ctx: ToolContext, cwd: string, gateSelectors: readonly string[],
+): Promise<{ ok: true; selectors: string[] } | { ok: false; code: 'test_scope_not_allowed'; error: string }> {
+  const selectors = new Set<string>();
+  const typescript = ctx.language === 'typescript';
+  for (const selector of ctx.originalBugTestSelectors ?? []) {
+    const file = testSelectorPath(selector);
+    const executable = typescript ? file : selector;
+    if (gateSelectors.includes(file) || gateSelectors.includes(executable)) continue;
+    const refusal = { ok: false, code: 'test_scope_not_allowed', error:
+      `The original Bug test must resolve to a project file from the workspace root: ${JSON.stringify(selector)}` } as const;
+    if (cwd !== '.' || !file || file.startsWith('-') || file.includes(':') || selector.includes('\\') ||
+        [...selector].some(character => character < ' ' || character === '\u007f') ||
+        file.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git') ||
+        isPathPattern(file) || !(typescript ? /\.[cm]?[jt]sx?$/iu : /\.py$/u).test(file) ||
+        (!typescript && selector !== file && (!selector.startsWith(`${file}::`) || selector.split('::').includes('')))) {
+      return refusal;
+    }
+    const resolved = await resolveWorkspacePath(ctx.ws, ctx.ws.abs(file), 'run_tests.original_bug', { mustExist: true });
+    if (!resolved.ok || resolved.rel !== file || !(await fs.stat(resolved.abs)).isFile()) return refusal;
+    selectors.add(executable);
+  }
+  return { ok: true, selectors: [...selectors] };
+}
 
 async function runTestCommand(
   ctx: ToolContext, args: string[], extra: TestRunExtra, capture?: ExplicitTestScope['runner'],

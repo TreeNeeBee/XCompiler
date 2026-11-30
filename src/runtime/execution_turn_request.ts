@@ -160,7 +160,10 @@ export function createRuntimeExecutionTurnRequestPort(input: {
         ...(correction ? { protocolCorrection: protocolCorrectionReference(correction) } : {}),
       }, { persistence: 'required', location: { containerRoot: container.root, auditRoot: container.state.abs('audit') } });
       signal?.throwIfAborted();
-      return Object.freeze({ text, provider: sent.source.response.provider });
+      return Object.freeze({ text, provider: sent.source.response.provider, responseIdentity: {
+        logicalRequestId, providerAttemptId: sent.source.response.providerAttemptId, responseRecordId: processed.record.responseRecordId,
+        provider: sent.source.response.provider, model: sent.source.response.model, responseEvidenceDigest: processed.record.responseEvidenceDigest,
+      } });
     },
   });
 }

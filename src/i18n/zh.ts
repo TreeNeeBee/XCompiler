@@ -165,9 +165,10 @@ REQUIREMENT_ANALYSIS -> HIGH_LEVEL_DESIGN -> DETAILED_DESIGN -> CODE -> UNIT_TES
 
 严格产物归属：
 - Step 的 inputs/outputs 是可审计产物图，必须逐项填写精确文件路径；禁止使用 src/**/*.ts、tests/** 等 glob 或目录选择器。tsconfig 内容可以使用 glob，但 Planner JSON 不可以。
+- 当前阶段要新增或更新的 Phase 场景检查脚本，须在负责的 Step 中声明精确输出路径，并把冻结的检查命令和参数交给该 Step。子任务创建或修改文件时，在结构化 outputs 中列出路径，并在拥有该文件的 Step 下安排工作。
 - REQUIREMENT_ANALYSIS 拥有功能基线测试；HIGH_LEVEL_DESIGN 拥有模块基线测试和 architectureModules.testPaths；DETAILED_DESIGN 拥有集成基线测试；CODE 拥有单元基线测试及产品源码/运行时资产。
 - greenfield 项目由某个 CODE Step 产出项目类型所需的入口：application/mixed 需要可直接运行、复用 CODE 模块并对 \`--help\` 输出用法说明的 ${profile.id === 'typescript' ? '`src/main.ts`' : '`src/main.py` 或包 `__main__.py`'}；library/mixed 需要${profile.id === 'typescript' ? ' `src/index.ts` 或等价的公共 API 模块' : '稳定的公共 API 模块'}，并写入 API 指南。增量开发保留已有入口。
-- UNIT_TEST / INTEGRATION_TEST / MODULE_TEST / FUNCTIONAL_TEST 把配对基线作为 inputs，并只拥有验证报告/交付文档。风险补充测试的精确 root 由 Runtime 在执行时分配，Planner JSON 的任何 Step inputs/outputs 都不得预先声明 supplement、supplemental 或 tests/verification 路径。
+- UNIT_TEST / INTEGRATION_TEST / MODULE_TEST / FUNCTIONAL_TEST 把配对基线作为 inputs，${profile.id === 'python' ? '并负责验证报告和交付文档。FUNCTIONAL_TEST 也可以负责 Phase 场景检查脚本。' : '并只拥有验证报告/交付文档。'}风险补充测试的精确 root 由 Runtime 在执行时分配，Planner JSON 的任何 Step inputs/outputs 都不得预先声明 supplement、supplemental 或 tests/verification 路径。
 
 输出必须只包含当前 phase 的 dependencies、architectureModules 和 steps。复杂/多关注点任务必须用 architectureModules 表达当前 phase 的模块边界，并在 HIGH_LEVEL_DESIGN/CODE/MODULE_TEST 的 subTasks 中映射模块级工作。每个 Step 的 subTasks 最多嵌套 2 层。
 
@@ -175,7 +176,7 @@ architectureModules 只能描述当前 phase 的产品/业务源码模块：
 - sourcePaths 必须是 src/ 下的目标语言源码文件，不能是目录，不能是 tests/、docs/、README、fixtures、utils 或报告文件。
 - assetPaths 可选，只能包含 src/ 下随产品交付并在运行时使用的非代码文件（例如模板、schema、静态资源）；不得放测试 fixture、样例输入、临时输出或文档。
 - testPaths 必须是 tests/ 下的目标语言测试文件，不能是目录。
-- 测试 fixtures、测试工具、领域样例输入、临时输出文件应放在配对左侧阶段的 outputs 或 subTasks 中，不得登记为 architectureModules。
+- 配对基线使用的 fixtures、辅助工具、样例输入和临时输出应归配对左侧 Step 的 outputs 或 subTasks 管理。这些路径不得登记为 architectureModules。
 
 只返回严格 JSON：
 {
@@ -433,6 +434,7 @@ const messages: Messages = {
     optProjectFile: 'XXX.xc 工程文件路径（默认 <workspace>/<name>.xc）',
     optChangeRequest: '描述契约变更的 YAML 文件，作用于进行中的 Phase，在恢复工作前开单',
     optRetryCrReview: '显式重试已关闭变更请求中有确证的下游传导模型调用失败',
+    optPhaseGateCorrection: '用冻结候选的对照证据修订当前 Phase 的检查参数',
     optRecheckCrDiagnosis: '补充候选版本证据，由原验证方对已驳回的 CR 诊断进行一次复核',
     optRetryCrDiagnosis: '显式重试当前 CR 诊断轮次中已确认失败的模型请求',
     optDebugWikiPath: 'debug wiki 根目录路径（默认 <XCompiler path>/.xcompiler/debug-wiki）',
@@ -1137,7 +1139,7 @@ ${opts.phasePlan}
       crConvergence:
         '变更请求收敛：如果检查到的证据否定了原始失败诊断，停止探查，也不要修改无关文件。返回 actions=[]、done=true 和 ' +
         'changeRequestDisposition={outcome:"not-applicable",reasonCategory:"diagnosis-contradicted",' +
-        'rationale,inspectedArtifacts,evidence}。PM 路由留存证据，S1～S4 的报告交原验证 Actor 复核。' +
+        'rationale,inspectedArtifacts,evidence}。提交原测试或场景的工具回执，也可提交与原 Phase 失败评估绑定的检查脚本读取回执。PM 暂存 CR，把冻结版本的回放证据交给原验证 Actor。' +
         '否则，应用实际的契约增量，或报告另一种有证据支持的 not-applicable 类别。',
       outputProgressStalled: (rounds, missing) =>
         `产出进度警告：必需产出已连续 ${rounds} 个写入/进展轮次没有减少。` +

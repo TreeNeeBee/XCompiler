@@ -25,6 +25,7 @@ program
   .option('--project-file <file>', t().cli.optProjectFile)
   .option('--change-request <file>', t().cli.optChangeRequest)
   .option('--retry-cr-review <request-id>', t().cli.optRetryCrReview)
+  .option('--phase-gate-correction <file>', t().cli.optPhaseGateCorrection)
   .option('--recheck-cr-diagnosis <review-id>', t().cli.optRecheckCrDiagnosis)
   .option('--retry-cr-diagnosis <request-id>', t().cli.optRetryCrDiagnosis)
   .option('--debug-wiki-path <dir>', t().cli.optDebugWikiPath)
@@ -42,6 +43,7 @@ program
       force: !!opts.force,
       projectFilePath: opts.projectFile,
       changeRequestPath: opts.changeRequest,
+      phaseGateCorrectionPath: opts.phaseGateCorrection,
       retryCrReviewRequestId: opts.retryCrReview,
       recheckCrDiagnosisId: opts.recheckCrDiagnosis,
       retryCrDiagnosisRequestId: opts.retryCrDiagnosis,

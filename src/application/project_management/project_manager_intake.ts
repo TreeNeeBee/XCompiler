@@ -18,6 +18,7 @@ import { ownedAffectedArtifacts } from '../execution/execution_context.js';
 import { normalizeGitPath } from '../execution/v_model_policy.js';
 import { CorrectiveWorkflowService } from './corrective_workflow_service.js';
 import { TicketRegistrationService } from './ticket_registration_service.js';
+import { RejectedDiagnosisService } from './rejected_diagnosis_service.js';
 import {
   UserChangeRequestError, userChangeRequestExternalId, userChangeRequestExternalPrefix, type ParsedUserChangeRequest,
 } from './user_change_request.js';
@@ -44,6 +45,7 @@ export interface ProjectManagerProblemIntake {
   correlationId: ObjectId;
   candidateIdentity?: string;
   sourceTicketId?: ObjectId;
+  phaseGateAssessmentId?: ObjectId;
   workspaceBinding?: TicketWorkspaceBinding;
 }
 
@@ -56,25 +58,29 @@ export interface UserChangeRequestInput {
 }
 
 export class ProjectManagerIntakeService {
+  readonly rejected: RejectedDiagnosisService;
   private readonly corrective: CorrectiveWorkflowService;
   private readonly registration: TicketRegistrationService;
 
   constructor(private readonly repository: DomainObjectRepositoryPort, private readonly review: TicketAcceptanceOptions = {}) {
     this.corrective = new CorrectiveWorkflowService(repository);
     this.registration = new TicketRegistrationService(repository);
+    this.rejected = new RejectedDiagnosisService(repository, review);
   }
 
   async resume(phaseId: ObjectId): Promise<void> {
     const phase = await this.repository.read(phaseId);
     if (phase.objectType !== 'phase') throw new Error('Problem confirmation recovery requires a Phase');
     for (const record of phase.problemReviews) {
+      if (record.rejection) continue;
       if (record.recheck && record.rounds.length === 1) {
         await this.recheckDiagnosis(phaseId, record.id);
         continue;
       }
       if (record.ticketIds !== undefined) continue;
       await this.accept({ projectId: phase.projectId, phaseId, origin: record.origin, reports: [record.report],
-        correlationId: record.correlationId, candidateIdentity: record.candidateIdentity, sourceTicketId: record.sourceTicketId, workspaceBinding: record.workspaceBinding });
+        correlationId: record.correlationId, candidateIdentity: record.candidateIdentity, sourceTicketId: record.sourceTicketId,
+        phaseGateAssessmentId: record.phaseGateAssessmentId, workspaceBinding: record.workspaceBinding });
     }
   }
 
@@ -85,6 +91,7 @@ export class ProjectManagerIntakeService {
     const project = await this.repository.read(phase.projectId);
     if (project.objectType !== 'project' || project.currentPhaseId !== phaseId) throw new Error('Diagnosis recheck requires the current Phase');
     const record = phase.problemReviews.find(review => review.id === reviewId);
+    if (record?.rejection) return this.rejected.checkSupplement(phaseId, reviewId);
     if (!record || record.origin !== 'change-request-contradiction' || !record.sourceTicketId ||
       record.rounds[0]?.verdict?.decision !== 'dismissed') throw new Error('Diagnosis recheck requires a retained dismissed CR review');
     if (!record.recheck && (record.rounds.length !== 1 || (record.ticketIds?.length ?? 0) > 0)) {
@@ -106,6 +113,7 @@ export class ProjectManagerIntakeService {
 
   async recheckDiagnosis(phaseId: ObjectId, reviewId: string): Promise<void> {
     let record = await this.checkDiagnosisRecheck(phaseId, reviewId);
+    if (record.rejection) return this.rejected.supplement(phaseId, reviewId);
     if (!this.review.retestProblem || !this.review.readProblemArtifacts) throw new Error('Diagnosis recheck requires candidate artifacts and executable replay');
     if (!record.recheck) {
       record = { ...record, recheck: { afterRequestId: record.rounds[0]!.requestId, requestedAt: new Date().toISOString() } };
@@ -317,6 +325,7 @@ export class ProjectManagerIntakeService {
               affectedArtifacts: report.affectedArtifacts ?? [],
               evidence: report.evidence,
               scene: report.scene,
+              ...(saved.phaseGateAssessmentId ? { phaseGateAssessmentId: saved.phaseGateAssessmentId } : {}),
             },
           },
           correlationId: input.correlationId,
@@ -374,6 +383,7 @@ export class ProjectManagerIntakeService {
     const record: ProblemReview = {
       id: createObjectId(), origin: input.origin, candidateIdentity, report,
       reporterActorId, verificationStepId: verification.id, correlationId: input.correlationId, sourceTicketId: input.sourceTicketId, workspaceBinding: input.workspaceBinding,
+      phaseGateAssessmentId: input.phaseGateAssessmentId,
       rounds: [{ requestId: createObjectId(), evidence: [{ ref: 'original-finding', content: JSON.stringify(report) }] }],
     };
     if (input.origin === 'change-request-contradiction' && this.review.readProblemArtifacts) {

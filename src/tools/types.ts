@@ -124,6 +124,8 @@ export interface ToolContext {
   readChunkBytes?: number;
   /** Runtime-owned executable gate. Model-provided selectors cannot replace or widen this scope. */
   testGateArgs?: string[];
+  /** Original file-qualified test scopes bound to the delivered Bug under reporter verification. */
+  originalBugTestSelectors?: readonly string[];
   /** Retain verified execution evidence for independent review of a Change Request. */
   captureVerificationEvidence?: boolean;
   /** Retain individual test verdicts from the delivered Bug's reporter verification run. */

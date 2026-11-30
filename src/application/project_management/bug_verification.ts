@@ -186,6 +186,11 @@ function replayableTestSelectors(selectors: readonly string[]): string[] {
   return replayable.length > 0 ? replayable : [...selectors];
 }
 
+/** File-qualified scopes are executable. Older contracts may also carry a runner token. */
+export function originalBugTestSelectors(bug: BugTicket): string[] {
+  return bug.verificationContract.testSelectors.filter(hasExecutableTestPath);
+}
+
 function canonicalStrings(
   values: readonly string[],
   normalize: (value: string) => string,

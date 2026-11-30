@@ -2,18 +2,47 @@ import {
   V_MODEL_TEST_PHASES,
   V_MODEL_TEST_TO_SOURCE_PHASE,
   type Language,
+  type Plan,
   type Phase,
   type Step,
   type VModelTestPhase,
 } from '../planning/execution_plan.js';
 import { phaseDocForIteration } from '../planning/document_contract.js';
 import { getLanguageContract } from '../planning/language_contract.js';
+import { inspectorSourcePath, type DeliveryGate } from './delivery_gate.js';
 
-export function isExecutableTestPath(path: string, language: Language): boolean {
+/** Python scripts named by the Phase as inspectors are programs. Preserve files also declared as tests. */
+export function pythonInspectorPaths(gate?: DeliveryGate, declaredTests: readonly string[] = []): Set<string> {
+  const inspectors = new Set<string>();
+  const tests = new Set(declaredTests.map(normalizePath));
+  for (const scenario of gate?.scenarios ?? []) {
+    for (const command of scenario.inspect ?? []) {
+      const file = inspectorSourcePath(command);
+      if (file?.startsWith('tests/') && file.endsWith('.py') && !/(?:\/test_[^/]*|[^/]*_test)\.py$/u.test(file)) {
+        inspectors.add(file);
+      }
+    }
+    const commands = [...(scenario.inspect ?? []), ...(scenario.execution ? [scenario.execution] : [])];
+    for (const { command, args } of commands) {
+      if (command !== 'pytest' && !(['python', 'python3'].includes(command) && args[0] === '-m' && args[1] === 'pytest')) continue;
+      for (const arg of args) tests.add(normalizePath(arg.split('::')[0]!));
+    }
+  }
+  for (const test of tests) inspectors.delete(test);
+  return inspectors;
+}
+
+export function planInspectorPaths(plan: Pick<Plan, 'implementationPhases' | 'phaseId' | 'architectureModules'>): Set<string> {
+  const phase = plan.implementationPhases?.find(item => item.id === plan.phaseId);
+  return pythonInspectorPaths(phase?.deliveryGate, plan.architectureModules?.flatMap(module => module.testPaths));
+}
+
+export function isExecutableTestPath(path: string, language: Language, inspectors?: ReadonlySet<string>): boolean {
   const normalized = normalizePath(path);
   const profile = getLanguageContract(language);
   return (
     normalized.startsWith('tests/') &&
+    !inspectors?.has(normalized) &&
     !normalized.endsWith('/') &&
     profile.codeExtensions.some((extension) => normalized.endsWith(extension))
   );
@@ -53,11 +82,12 @@ export function pairedSourceSteps(steps: Step[], testStep: Step): Step[] {
 export function developmentBaselineTestAssetPaths(
   sourceStep: { readonly outputs: readonly string[] },
   language: Language,
+  inspectors?: ReadonlySet<string>,
 ): string[] {
   return [...new Set(
     sourceStep.outputs
       .map(normalizePath)
-      .filter((path) => isExecutableTestPath(path, language)),
+      .filter((path) => isExecutableTestPath(path, language, inspectors)),
   )];
 }
 
@@ -71,6 +101,7 @@ export function pairedTestAssetPaths(
   steps: Step[],
   testStep: Step,
   language: Language,
+  inspectors?: ReadonlySet<string>,
 ): string[] {
   const paths = [
     ...pairedSourceSteps(steps, testStep).flatMap((step) => step.outputs),
@@ -79,7 +110,7 @@ export function pairedTestAssetPaths(
   return [...new Set(
     paths
       .map(normalizePath)
-      .filter((path) => isExecutableTestPath(path, language)),
+      .filter((path) => isExecutableTestPath(path, language, inspectors)),
   )];
 }
 
@@ -117,6 +148,7 @@ export interface TestAssetOwnerStep {
   readonly iteration: string;
   readonly phase: Phase;
   readonly outputs: readonly string[];
+  readonly inspectors?: ReadonlySet<string>;
 }
 
 /**
@@ -135,7 +167,7 @@ export function inheritedTestAssets(
 ): string[] {
   if ((V_MODEL_TEST_PHASES as readonly string[]).includes(phase)) return inheritedSupplementRoots(phase, earlier);
   return [...new Set(earlier.filter((step) => step.phase === phase)
-    .flatMap((step) => developmentBaselineTestAssetPaths(step, language)))];
+    .flatMap((step) => developmentBaselineTestAssetPaths(step, language, step.inspectors)))];
 }
 
 const CONTRACT_LEVELS = ['REQUIREMENT_ANALYSIS', 'HIGH_LEVEL_DESIGN', 'DETAILED_DESIGN'] as const satisfies readonly Phase[];

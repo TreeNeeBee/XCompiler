@@ -170,6 +170,51 @@ describe('project quality audit', () => {
     }));
   });
 
+  it('reports a failing inspection in a revised Phase even when the judge accepts the artifact', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-audit-'));
+    const ws = new Workspace(root);
+    await writeBaseDeliveryDocs(ws);
+    await ws.writeFile('src/main.ts', 'export function main() {}\n');
+    await ws.writeFile('tests/main.test.ts', 'import { describe, it, expect } from "vitest";\n');
+    await ws.writeFile('package.json', JSON.stringify({ name: 'audit-app', type: 'module', scripts: {} }));
+
+    await ws.writeFile('records.json', '[]');
+    const options: Parameters<typeof runProjectAudit>[0] = {
+      ws,
+      sandbox: new FakeSandbox({
+        exec: (_command, args) => args[0] === 'inspect.js' ? okResult({ exitCode: 1, stderr: 'Inspection failed' }) : okResult(),
+        runTests: okResult(),
+      }),
+      plan: tsPlan(),
+      profile: getLanguageProfile('typescript'),
+      scenarios: [{
+        name: 'export-records',
+        description: 'Export the expected records.',
+        operation: 'Run the exporter.',
+        environment: 'live',
+        expected: 'The records are present.',
+        execution: { command: 'node', args: ['src/main.ts'] },
+        inspect: [{ command: 'node', args: ['inspect.js', 'records.json'] }],
+      }],
+      judgeScenarioOutcome: async () => ({
+        ok: true, reason: 'The artifact contains the records.', evidence: ['Records present.'],
+      }),
+    };
+
+    const revised = await runProjectAudit({ ...options, requirePassingScenarioInspections: true });
+    const revisedCheck = revised.checks.find(check => check.name === 'scenario:export-records');
+    expect(revised.ok).toBe(false);
+    expect(revisedCheck).toMatchObject({
+      ok: false, severity: 'error', summary: expect.stringContaining('node inspect.js'),
+      scene: { inspections: [{ exitCode: 1, stderrTail: 'Inspection failed',
+        observedFiles: [{ path: 'records.json', digest: 'sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945' }] }] },
+    });
+    expect(revisedCheck?.finding).toBeUndefined();
+
+    const original = await runProjectAudit(options);
+    expect(original.checks.find(check => check.name === 'scenario:export-records')?.ok).toBe(true);
+  });
+
   it('routes the same status evidence according to the LLM contract verdict, not the status', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-audit-'));
     const ws = new Workspace(root);

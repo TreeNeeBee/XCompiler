@@ -103,6 +103,9 @@ only authority that changes Ticket state.
   Bug and its budgets; failures and evidence remain append-only.
   A delivered Bug's pending integration is reconciled before the original reporter starts a
   verification attempt. Pending integration cannot consume a reporter attempt.
+  The original reporter's fixed test gate includes the normal Step suite and the original Bug's
+  file-qualified selectors. Additional selectors resolve to concrete files at the workspace root
+  and use the same permission and test case evidence checks as the Step suite.
   During reporter verification, observed test case verdicts distinguish recurrence within the
   original scope from independently failing cases. An independent failure has its own linked Bug.
   The original Bug retains the observed passing cases and waits for that corrective work and a
@@ -153,15 +156,30 @@ only authority that changes Ticket state.
   Ticket feedback is persisted with the lifecycle event and applied once per event. Existing
   lifecycle history is not backfilled, and dependency, permission, and infrastructure outcomes do
   not enter Ticket quality scoring.
-- An S1–S4 CR processor can submit a structured contradiction of the original failure diagnosis.
-  PM retains the current candidate and original failure selectors and asks the original verification
-  reporter to confirm. A confirmed verification defect may open a Bug linked to the original CR.
-  A verdict without authorized corrective work stops the current run with the CR open. The review
-  preserves the original CR scope and historical review records. If the verifier asks
-  for more evidence, the Runtime may replay the retained test scope in a detached candidate worktree.
-  The replay supports the review and supplies no Ticket closure proof.
-  New reviews include relevant contracts, implementation and tests read from that immutable Git
-  candidate, distinguishing historical failures and processor assertions from current execution.
+- An S1–S8 CR processor may submit a structured contradiction of the original diagnosis. Admission
+  binds an observed tool receipt, the retained candidate and the original verification owner. PM
+  parks the CR as `rejected`, releases its assignment and records the review in the active Phase.
+  Only the original verification actor can adjudicate an observed replay. A supported original finding
+  reopens the CR. A disproved finding permits audited withdrawal of its exclusive, unfulfilled
+  obligations. Shared work and retained changes require separate investigation. Inconclusive evidence
+  remains with the submitting actor for investigation and blocks Phase delivery. Submission,
+  reassignment, evidence requests and withdrawal retain their audit identities for future attribution.
+  A processor who read the failing inspector can submit that receipt with its bound failed Phase
+  assessment. PM replays the original scenario before adjudication. Withdrawal also checks the
+  source Bug, prior CR hops and the submitting attempt for retained changes. When a chain produced
+  no changes, PM releases the Step holds on previously accepted Stories with passing assessments
+  in the same commit as the withdrawal. Outstanding Story work follows its ordinary gates.
+- An operator can authorize one supplemental round through `run --recheck-cr-diagnosis`. A failed
+  Phase inspection can be corrected through `run --phase-gate-correction` on the active Phase.
+  This requires the recorded failed assessment, expected Phase revision and gate digest, a matching
+  frozen candidate and a one-argument comparison on the same artifact. Delivery requires a full
+  assessment of the revised gate. Historical reviews keep their original protocol.
+  Replay compares the bound candidate, scenario, inspection command and process outcome. Retain
+  diagnostic output as evidence. Failed inspectors also record SHA-256 digests for stable project
+  files explicitly named in their arguments or in the scenario inputs. A correction requires a recorded digest for its
+  artifact and matching file evidence from the frozen replay. For an older assessment, rerun
+  the original gate to collect a new failure receipt. Each inspection sequence starts from the
+  same post-scenario worktree and private sandbox storage.
   An operator may explicitly reopen a dismissed first-round diagnosis for its one remaining evidence
   round, only in the current active Phase with the same active CR, candidate and original reporter.
   Authorization persists before replay; candidate artifacts, replay and a new logical request are
@@ -190,9 +208,23 @@ only authority that changes Ticket state.
 - Step completion checks local responsibility: S1-S4 finish or hand off their current processing
   work; S5-S8 finish their acceptance work. PM-held and other-Step Tickets do not prevent completion
   of the local responsibility. Newly reported Bugs can trigger a V-model return.
+- After a V-model return, forward execution checks each Step in canonical order. CR propagation
+  identifies the owner of the next specific change. Steps in between run their own gates. PM uses
+  the ordinary Story for a first pass and durable Step recheck CRs for gates that previously ran.
+  A recheck references the accepted upstream delivery and releases later work after its passing
+  delivery is integrated. Development Steps remain delivered until their paired verifier passes
+  against the updated work. Original Bug reporter verification retains its own closure criteria.
 - S5-S8 independently inspect the inherited baseline tests, add risk-driven functional tests when
   required by their approved contract, freeze the test set, execute it, and distinguish test defects
   from product defects.
+- A Story reporting a quality gap waits while its upstream Enhancement owns the repair. Creating
+  or reusing that ticket records the wait and releases the reporter's execution capacity. Restart
+  restores a missing wait for an unstarted repair from its recorded reporting Story and preserves
+  its attempt history.
+- A Python program invoked directly by a Phase scenario inspector stays in the scenario gate.
+  Standard pytest modules and files explicitly selected as tests retain their baseline checks.
+  New Phase inspection programs have a declared output owner. Structured subtask outputs cannot
+  claim a file already owned by a different Step in the same Phase.
 - Each Phase's tests remain in the suite as regression. A Step inherits, and may update, the
   executable test assets its same-level Steps of earlier Phases left: a development Step the baselines
   its earlier counterparts authored, a verification Step its level's earlier supplement roots. Its
@@ -219,6 +251,10 @@ only authority that changes Ticket state.
   (`docs/p2-01-requirement-analysis.md`, `docs/02-requirement-analysis-p2.md`, `docs/p2-tests/…`) is folded
   into that iteration's canonical path, in outputs, inputs and the Step's own text.
 - A nested correction is a separate chain with explicit sources. The reporter decides each next hop;
+  a blocked Step recheck permits its blocking correction's required work and downstream hops,
+  each intermediate Step outside that recheck must be delivered or closed. An eligible first-pass
+  Story at an intermediate Step may run and resume. If its own dependencies block it, PM reports
+  the waiting correction and intermediate Step. Unrelated work follows the Phase's recheck order;
   a parent CR may resume only after its blocking correction is accepted. A source Bug then returns
   to its original verifier; the final CR never closes it on the verifier's behalf.
 - A Bug repaired at the Step its contract names for verification is proven by that repair's own

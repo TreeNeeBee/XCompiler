@@ -273,7 +273,7 @@ export function streamPostNdjson(
               const piece = obj.message?.content;
               if (piece) {
                 aggregate += piece;
-                if (repeatDetector.feed(piece)) {
+                if (repeatDetector.feed(piece, aggregate)) {
                   fail(
                     new Error('detected token loop in stream (repeated identical token); aborting'),
                   );

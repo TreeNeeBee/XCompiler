@@ -1,11 +1,12 @@
 import type { Changelist } from '../../domain/evidence/evidence.js';
 import type { ObjectId } from '../../domain/identity/object_id.js';
+import type { PersistedDomainObject } from '../../domain/objects/persisted.js';
 import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import {
   STEP_TYPE_ORDER, VERIFICATION_STEP_TYPES, stepDependsOn, stepSatisfiesDependency, type Step,
 } from '../../domain/steps/step.js';
-import { workStepId } from '../../domain/tickets/ticket.js';
+import { isActiveTicket, isCorrectiveTicket, workStepId } from '../../domain/tickets/ticket.js';
 import type {
   BugTicket,
   ChangeRequestApplicationDecision,
@@ -452,7 +453,7 @@ export class CorrectiveWorkflowService {
     // Change Request that found it, resumes and closes the Step through its own gate.
     await this.state.checkpoint(step, `${bug.name} repaired and proven at its own gate`);
     const closed = (await this.state.requireTicket(bug.id)).state === 'closed';
-    if (closed) await this.finishReviewedStep(step.id);
+    if (closed) await this.finishReviewedStep(step.id, input.qualityAssessmentId);
     return closed;
   }
 
@@ -540,7 +541,10 @@ export class CorrectiveWorkflowService {
   async resumeAcceptance(ticketId: ObjectId) {
     const result = await new TicketAcceptanceService(this.repository, this.acceptance).closeStage(ticketId);
     const ticket = await this.state.requireTicket(ticketId);
-    if (result.closed && ticket.type === 'change-request') await this.finishReviewedStep(ticket.targetStepId);
+    if (result.closed && ticket.type === 'change-request' && !isChangeRequestPropagationPending(ticket)) {
+      const delivery = ticket.deliveries.at(-1);
+      if (delivery) await this.finishReviewedStep(ticket.targetStepId, delivery.assessmentId);
+    }
     return result;
   }
 
@@ -548,7 +552,8 @@ export class CorrectiveWorkflowService {
     const ticket = await this.state.requireTicket(ticketId);
     if (ticket.type !== 'change-request' || !isChangeRequestPropagationPending(ticket)) return;
     await new TicketAcceptanceService(this.repository, this.acceptance).propagate(ticketId);
-    await this.finishReviewedStep(ticket.targetStepId);
+    const delivery = ticket.deliveries.at(-1);
+    if (delivery) await this.finishReviewedStep(ticket.targetStepId, delivery.assessmentId);
   }
 
   async verifyDeliveredBug(input: { work: ScheduledWork; qualityAssessmentId: ObjectId; testOutcomes: readonly TestOutcome[] }): Promise<boolean> {
@@ -588,7 +593,7 @@ export class CorrectiveWorkflowService {
     await this.tickets.setSolution(bug.id, { ...bug.solution, status: 'verified', updatedAt: new Date().toISOString() });
     const closed = await this.tickets.closeVerified(bug.id, { verificationStep: step, testOutcomes: input.testOutcomes });
     if (closed.state !== 'closed') return false;
-    await this.finishReviewedStep(step.id);
+    await this.finishReviewedStep(step.id, input.qualityAssessmentId);
     return true;
   }
 
@@ -598,25 +603,31 @@ export class CorrectiveWorkflowService {
     if (!proof || proof.reporterActorId !== bug.reporterActorId) return;
     const step = await this.state.requireStep(bug.verificationContract.verificationStepId);
     if (proof.verificationStepId !== step.id || step.qualityAssessmentId !== proof.qualityAssessmentId) return;
-    await this.finishReviewedStep(step.id);
+    await this.finishReviewedStep(step.id, proof.qualityAssessmentId);
   }
 
-  private async finishReviewedStep(stepId: ObjectId): Promise<void> {
+  private async finishReviewedStep(stepId: ObjectId, assessmentId: ObjectId): Promise<void> {
     let step = await this.state.requireStep(stepId);
-    if (step.state !== 'delivered' && step.state !== 'closed') return;
+    if (step.qualityAssessmentId !== assessmentId || (step.state !== 'delivered' && step.state !== 'closed')) return;
     const tickets = await this.tickets.list();
-    const outstanding = tickets.some(ticket => ticket.state !== 'closed' && ticket.state !== 'cancelled' && !ticket.duplicateOfTicketId &&
-      ticket.pendingReason !== 'change-request' && ['bug', 'enhancement', 'change-request'].includes(ticket.type) && workStepId(ticket) === step.id);
+    const outstanding = tickets.some(ticket => hasOutstandingStepCorrection(ticket, step.id));
     if (outstanding || !isVerificationStep(step)) return;
     if (step.state === 'delivered') step = await this.state.transitionStep(step, 'closed');
     const closed = [step.id];
     if (step.pairedStepId) {
       const source = await this.state.requireStep(step.pairedStepId);
-      const sourcePending = tickets.some(ticket => ticket.state !== 'closed' && ticket.state !== 'cancelled' && !ticket.duplicateOfTicketId &&
-        ticket.pendingReason !== 'change-request' && ['bug', 'enhancement', 'change-request'].includes(ticket.type) && workStepId(ticket) === source.id);
-      if (source.state === 'delivered' && !sourcePending) {
-        await this.state.transitionStep(source, 'closed');
-        closed.push(source.id);
+      const sourcePending = tickets.some(ticket => hasOutstandingStepCorrection(ticket, source.id));
+      if (source.state === 'delivered' && !sourcePending && source.qualityAssessmentId) {
+        const [acceptance, delivery] = await Promise.all([
+          this.repository.read(assessmentId),
+          this.repository.read(source.qualityAssessmentId),
+        ]);
+        if (acceptance.objectType === 'quality-assessment' && acceptance.passed &&
+          acceptance.scope === 'full-step' && delivery.objectType === 'quality-assessment' &&
+          Date.parse(acceptance.createdAt) >= Date.parse(delivery.createdAt)) {
+          await this.state.transitionStep(source, 'closed');
+          closed.push(source.id);
+        }
       }
     }
     const phaseSteps = (await this.repository.list({ objectType: 'step', projectId: step.projectId }))
@@ -624,10 +635,27 @@ export class CorrectiveWorkflowService {
     await this.closeStoriesForClosedSteps([...new Set([...closed, ...phaseSteps.map(candidate => candidate.id)])]);
   }
 
+  /** Transfers the execution hold to PM without releasing the source corrective Tickets. */
+  async prepareRejectedChangeRequestHandoff(request: ChangeRequestTicket): Promise<PersistedDomainObject[]> {
+    const step = await this.state.requireStep(request.targetStepId);
+    const tickets = (await this.tickets.list()).filter(ticket => ticket.projectId === request.projectId && ticket.phaseId === request.phaseId);
+    const objects: PersistedDomainObject[] = [];
+    const anotherExecution = tickets.some(ticket => ticket.id !== request.id && ticket.type !== 'task' &&
+      ticket.state === 'in_progress' && workStepId(ticket) === step.id);
+    if (step.state === 'in_progress' && !anotherExecution) {
+      objects.push(...this.state.prepareStepPending(step, 'manual-review').objects);
+    }
+    for (const ticket of tickets) {
+      if (ticket.type !== 'story' || ticket.workKind !== 'v-model-step' || !isActiveTicket(ticket)) continue;
+      objects.push(...await this.blockers.prepareReleaseFrom(ticket, request.id, { resume: false }));
+    }
+    return objects;
+  }
+
   async activateChangeRequest(ticketId: ObjectId): Promise<ChangeRequestTicket> {
     const ticket = await this.state.requireTicket(ticketId);
     if (ticket.type !== 'change-request') throw new Error(`Ticket ${ticketId} is not a Change Request`);
-    if (ticket.state === 'closed' || ticket.state === 'cancelled') return ticket;
+    if (!isActiveTicket(ticket) || ticket.state === 'rejected') return ticket;
     await this.ensureVerificationStoryBlocked(ticket);
     if (ticket.state === 'deliver') {
       return ticket;
@@ -743,6 +771,11 @@ export class CorrectiveWorkflowService {
     }
     return descendants;
   }
+}
+
+export function hasOutstandingStepCorrection(ticket: Ticket, stepId: ObjectId): boolean {
+  return isActiveTicket(ticket) && ticket.state !== 'rejected' && !ticket.duplicateOfTicketId &&
+    ticket.pendingReason !== 'change-request' && isCorrectiveTicket(ticket.type) && workStepId(ticket) === stepId;
 }
 
 function ticketClosurePath(ticket: Ticket): Array<'in_progress' | 'resolved' | 'closed'> {

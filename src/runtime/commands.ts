@@ -103,6 +103,7 @@ export async function runRunCommand(opts: RuntimeRunCommandOptions): Promise<Exe
     workspace: container.root,
     planPath,
     projectCommand: 'run',
+    ...(opts.phaseGateCorrectionPath ? { phaseGateCorrectionPath: path.resolve(cwd, opts.phaseGateCorrectionPath) } : {}),
     ...(opts.changeRequestPath ? { changeRequestPath: path.resolve(cwd, opts.changeRequestPath) } : {}),
   });
 }

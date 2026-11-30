@@ -27,6 +27,7 @@ export const TICKET_TRACE_EVENT_TYPES = [
   'resolved',
   'closed',
   'reopened',
+  'rejected',
   'cancelled',
   'correction',
 ] as const;

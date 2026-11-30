@@ -8,7 +8,7 @@ import {
   type Language,
 } from '../../domain/planning/execution_plan.js';
 import type { StageQualityAssessment } from '../../domain/quality/stage_quality.js';
-import { isExecutableTestPath } from '../../domain/quality/test_assets.js';
+import { developmentBaselineTestAssetPaths, planInspectorPaths } from '../../domain/quality/test_assets.js';
 import { pythonPathImportReferences } from './python_path_imports.js';
 
 export interface PairedSourceTestInspection {
@@ -64,9 +64,7 @@ export async function inspectPairedSourceTests(
     return { ok: true, testPaths: [], valid: [], invalid: [], references: {} };
   }
 
-  const testPaths = sourceStep.outputs
-    .map(normalizePath)
-    .filter((output) => isExecutableTestPath(output, plan.language));
+  const testPaths = developmentBaselineTestAssetPaths(sourceStep, plan.language, planInspectorPaths(plan));
   if (testPaths.length === 0) {
     return { ok: true, testPaths: [], valid: [], invalid: [], references: {} };
   }

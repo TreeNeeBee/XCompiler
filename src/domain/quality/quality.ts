@@ -3,6 +3,7 @@ import { ObjectEnvelopeSchema } from '../objects/object_envelope.js';
 import { ObjectIdSchema } from '../identity/object_id.js';
 import { ObjectRefSchema } from '../objects/object_ref.js';
 import { DeliveryGateFindingSchema } from './delivery_gate.js';
+import { PhaseGateExecutionSchema } from './phase_gate_execution.js';
 
 export const KPI_COMPARATORS = ['gte', 'lte', 'eq'] as const;
 
@@ -63,6 +64,8 @@ export const QualityAssessmentSchema = ObjectEnvelopeSchema.extend({
   evidence: z.array(z.string().min(1)).default([]),
   /** Retained Runtime-owned test scope. Absence means a historical assessment has no scope record. */
   verificationRuns: z.array(VerificationRunSchema).optional(),
+  /** The precise gate configuration and project candidate evaluated by the Phase audit. */
+  phaseGateExecution: PhaseGateExecutionSchema.optional(),
   /** Independent gate findings retained until each has been converted into its own Ticket. */
   findings: z.array(DeliveryGateFindingSchema).default([]),
 }).strict();

@@ -51,6 +51,20 @@ export type TicketAcceptanceVerdict = z.infer<typeof TicketAcceptanceVerdictSche
 export type TicketPropagationVerdict = z.infer<typeof TicketPropagationVerdictSchema>;
 export type TicketReviewVerdict = z.infer<typeof TicketReviewVerdictSchema>;
 
+const DiagnosisRejectionSchema = z.object({
+  status: z.enum(['queued', 'needs-evidence', 'awaiting-gate-correction', 'reopened', 'withdrawn']),
+  sourceRevision: z.number().int().nonnegative(),
+  submittedByActorId: ObjectIdSchema,
+  submittingStepId: ObjectIdSchema,
+  submittedChanges: z.array(z.string().min(1)).optional(),
+  originalFailureDigest: z.string().min(1),
+  gateDigest: z.string().optional(),
+  gateFindingCode: z.string().min(1).optional(),
+  gateScenarioName: z.string().min(1).optional(),
+  replayRefs: z.array(z.string().min(1)).default([]),
+  reason: z.string().min(1).optional(),
+}).strict();
+
 export const ProblemReviewSchema = z.object({
   id: ObjectIdSchema,
   origin: z.enum(['phase-delivery-gate', 'merge-gate', 'change-request-contradiction']),
@@ -60,16 +74,22 @@ export const ProblemReviewSchema = z.object({
   verificationStepId: ObjectIdSchema,
   correlationId: ObjectIdSchema,
   sourceTicketId: ObjectIdSchema.optional(),
+  phaseGateAssessmentId: ObjectIdSchema.optional(),
   workspaceBinding: TicketWorkspaceBindingSchema.optional(),
+  rejection: DiagnosisRejectionSchema.optional(),
   /** Explicit operator authorization for one evidence round after a dismissed first verdict. */
   recheck: z.object({ afterRequestId: z.uuid(), requestedAt: z.string().datetime({ offset: true }) }).strict().optional(),
   rounds: z.array(z.object({
     requestId: z.uuid(),
+    investigation: z.object({ requestId: z.uuid(), verdict: ProblemConfirmationVerdictSchema.optional() }).strict().optional(),
     evidence: z.array(z.object({ ref: z.string().min(1), content: z.string() }).strict()).min(1),
     verdict: ProblemConfirmationVerdictSchema.optional(),
   }).strict()).min(1).max(2),
   ticketIds: z.array(ObjectIdSchema).optional(),
 }).strict().superRefine((review, ctx) => {
+  if (review.rejection && (review.origin !== 'change-request-contradiction' || !review.sourceTicketId)) {
+    ctx.addIssue({ code: 'custom', path: ['rejection'], message: 'A rejected diagnosis requires its original Change Request' });
+  }
   if (review.recheck && (review.origin !== 'change-request-contradiction' ||
     review.rounds[0]?.verdict?.decision !== 'dismissed' || review.recheck.afterRequestId !== review.rounds[0]?.requestId)) {
     ctx.addIssue({ code: 'custom', path: ['recheck'], message: 'A recheck must follow the original dismissed CR diagnosis' });

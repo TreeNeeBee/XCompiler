@@ -9,6 +9,8 @@ import type { Phase } from '../../domain/phases/phase.js';
 import { STEP_TYPE_ORDER, type Step } from '../../domain/steps/step.js';
 import { ProjectController, type ScheduledWork } from './project_controller.js';
 import { QueueCapacityError, workModeFor } from './work_scheduler.js';
+import { isOpenRejection } from './rejected_diagnosis_service.js';
+import type { PhaseGateExecution } from '../../domain/quality/phase_gate_execution.js';
 import { TicketRegistrationService } from './ticket_registration_service.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import type { RoutingActor } from './role_registry.js';
@@ -90,6 +92,7 @@ export interface ProjectOrchestratorOptions extends Omit<AttemptRunnerOptions, '
     failureLog?: string;
     findings?: DeliveryGateFinding[];
     evidence?: string[];
+    execution?: PhaseGateExecution;
     /** The typed reason behind `reason`, when the gate stopped for one of its own reasons. */
     stop?: RunStop;
   }>;
@@ -178,15 +181,18 @@ export class ProjectOrchestrator {
       isRetainedCrCandidateCurrent: options.isRetainedCrCandidateCurrent,
       readReviewArtifacts: options.readReviewArtifacts,
       readProblemArtifacts: options.readProblemArtifacts,
+      replayRejection: options.replayRejection,
       replayBugGate: async bug => {
         if (!this.options.finalGate) throw new Error('Original Phase gate replay is not configured');
         const gate = await this.options.finalGate();
         const assessment = await this.quality.assessPhase({ phase: await this.requirePhase(bug.phaseId), passed: gate.ok,
-          evidence: gate.evidence ?? [gate.reason ?? 'Original Phase gate replay'], findings: gate.findings ?? [] });
+          evidence: gate.evidence ?? [gate.reason ?? 'Original Phase gate replay'], findings: gate.findings ?? [],
+          phaseGateExecution: gate.execution });
         const unrelated = (gate.findings ?? []).filter(finding => finding.code !== bug.failure.code || finding.target !== bug.failure.details?.findingTarget);
         const blockers = !gate.ok && unrelated.length > 0 ? await this.scheduler.intakeProblems({
           projectId: bug.projectId, phaseId: bug.phaseId, origin: 'phase-delivery-gate', reports: unrelated,
-          correlationId: bug.source.correlationId, candidateIdentity: (await this.options.canonicalRevisionState?.())?.head ?? assessment.id,
+          correlationId: bug.source.correlationId, phaseGateAssessmentId: assessment.id,
+          candidateIdentity: gate.execution?.candidateRevision ?? (await this.options.canonicalRevisionState?.())?.head ?? assessment.id,
         }) : [];
         return { passed: gate.ok, assessmentId: assessment.id, findings: gate.findings ?? [], reason: gate.reason, stop: gate.stop, blockingTicketIds: blockers.map(ticket => ticket.id) };
       },
@@ -583,6 +589,7 @@ export class ProjectOrchestrator {
         reclaimed,
       });
     }
+    await this.scheduler.restoreEnhancementReportingStories(phase.id);
     const unparked = await this.scheduler.releaseCyclicCorrectiveBlockers(phase.projectId);
     if (unparked > 0) {
       await this.options.audit.event('note', `released ${unparked} Ticket(s) parked behind a downstream repair hop`, {
@@ -593,6 +600,9 @@ export class ProjectOrchestrator {
       });
     }
     await this.scheduler.reconcileClosedCorrectiveTickets(phase.projectId);
+    while (await this.scheduler.restoreMissingStageRechecks(phase.id, true)) {
+      this.throwIfAborted();
+    }
     if (this.options.recheckCrDiagnosisId) await this.scheduler.recheckDiagnosis(phase.id, this.options.recheckCrDiagnosisId);
     await this.scheduler.resumeProblemConfirmations(phase.id);
     await this.outbox.dispatchPending(phase.projectId);
@@ -674,9 +684,10 @@ export class ProjectOrchestrator {
     const integratedDeliveries = new Set<string>();
     for (;;) {
       this.throwIfAborted();
+      if (await this.scheduler.resumeRejectedDiagnoses(phase.id)) await this.outbox.dispatchPending(phase.projectId);
       const objects = await this.options.repository.list({ objectType: 'ticket', projectId: phase.projectId });
       for (const ticket of objects) {
-        if (ticket.objectType !== 'ticket' || ticket.phaseId !== phase.id || ticket.type !== 'change-request') continue;
+        if (ticket.objectType !== 'ticket' || ticket.phaseId !== phase.id || ticket.type !== 'change-request' || ticket.state === 'rejected') continue;
         const delivery = ticket.deliveries.at(-1);
         if (!delivery) continue;
         const step = steps.find(candidate => candidate.id === ticket.targetStepId);
@@ -710,6 +721,19 @@ export class ProjectOrchestrator {
         return this.failure(phase.id, steps.length, executed, undefined, (error as Error).message);
       }
       if (!work) {
+        const review = (await this.requirePhase(phase.id)).problemReviews.find(isOpenRejection);
+        if (review?.sourceTicketId) {
+          const ticket = await this.options.repository.read(review.sourceTicketId);
+          return this.failure(phase.id, steps.length, executed, steps.find(step => step.id === review.verificationStepId), {
+            code: 'cr_diagnosis_review_unresolved', ticketName: ticket.name,
+            detail: `PM review ${review.id} (${review.rejection?.status}): ${review.rejection?.reason ?? 'Awaiting original verification.'}`,
+          });
+        }
+        try {
+          if (await this.scheduler.restoreMissingStageRechecks(phase.id)) continue;
+        } catch (error) {
+          return this.failure(phase.id, steps.length, executed, undefined, (error as Error).message);
+        }
         const gate = this.options.finalGate
           ? await this.options.finalGate()
           : { ok: true, evidence: ['All Step and corrective Ticket gates are closed.'] };
@@ -718,6 +742,7 @@ export class ProjectOrchestrator {
           passed: gate.ok,
           evidence: gate.evidence ?? [gate.reason ?? 'Phase delivery gate evaluated.'],
           findings: gate.findings ?? [],
+          phaseGateExecution: gate.execution,
         });
         if (!gate.ok) {
           const acceptance = steps.find((step) => step.type === 'FUNCTIONAL_TEST');
@@ -737,7 +762,8 @@ export class ProjectOrchestrator {
               origin: 'phase-delivery-gate',
               reports: gate.findings,
               correlationId: createObjectId(),
-              candidateIdentity: (await this.options.canonicalRevisionState?.())?.head ?? phaseAssessment.id,
+              phaseGateAssessmentId: phaseAssessment.id,
+              candidateIdentity: gate.execution?.candidateRevision ?? (await this.options.canonicalRevisionState?.())?.head ?? phaseAssessment.id,
             });
           } catch (error) {
             return this.unchangedRecurrenceStop(error, phase, steps.length, executed, acceptance);

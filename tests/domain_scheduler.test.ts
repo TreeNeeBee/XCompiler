@@ -10,6 +10,7 @@ import { ProjectStateService } from '../src/application/project_management/proje
 import { ProjectController, type ScheduledWork } from '../src/application/project_management/project_controller.js';
 import { workModeFor } from '../src/application/project_management/work_scheduler.js';
 import { TicketRegistrationService } from '../src/application/project_management/ticket_registration_service.js';
+import { TicketBlockerService } from '../src/application/project_management/ticket_blocker_service.js';
 import { TicketLifecycleService } from '../src/application/project_management/ticket_lifecycle_service.js';
 import { createObjectId, type ObjectId } from '../src/domain/identity/object_id.js';
 import { createObjectEnvelope, reviseObjectEnvelope } from '../src/domain/objects/object_envelope.js';
@@ -241,6 +242,116 @@ describe('PM WorkScheduler', () => {
       forStepId: resumed!.step.id,
     });
     expect(routed.assignment.id).toBe(activeAssignmentId);
+  });
+
+  it.each(['ordinary', 'intermediate first pass'] as const)('resumes an owned downstream Story in recheck order (%s)', async mode => {
+    const fixture = await setup();
+    const { controller, graph, registration, repository } = fixture;
+    const phase = graph.phases[0]!;
+    for (let index = 0; index < 6; index += 1) {
+      await deliverPassing(fixture, await startNext(fixture));
+    }
+    const module = await startNext(fixture);
+    const state = new ProjectStateService(repository);
+    await state.moveStepPending(module.step, 'defect');
+
+    const design = graph.steps.find(step => step.type === 'DETAILED_DESIGN')!;
+    const code = graph.steps.find(step => step.type === 'CODE')!;
+    const workflow = new TicketWorkflow(repository);
+    const designStory = await workflow.storyForStep(design.id);
+    const creatorActorId = await registration.discovererActorIdForStep(design.id);
+    const change = await workflow.openChangeRequest({
+      changeKind: 'contract-change', creatorActorId,
+      sourceTicketIds: [designStory.id], triggerStepId: design.id,
+      sourceStepId: design.id, targetStepId: design.id, propagationStepIds: [design.id],
+      contractDelta: { summary: 'Clarify the design', before: ['Previous design'], after: ['Updated design'], affectedArtifacts: design.outputs },
+      implementationPlan: ['Update the design'], verificationGate: ['Pass the design gate'],
+    });
+    const finish = async (work: ScheduledWork, summary: string) => {
+      const kpis = await Promise.all(work.step.kpiIds.map(id => repository.read(id)));
+      const assessment = await new QualityAssessmentService(repository).assessStep({
+        step: work.step,
+        metrics: kpis.flatMap(kpi => kpi.objectType === 'kpi' ? [{ metric: kpi.metric, value: kpi.target }] : []),
+      });
+      await expect(controller.completeChangeRequestStep({
+        work, qualityAssessmentId: assessment.id, summary, entries: [], commit: 'b'.repeat(40),
+      })).resolves.toMatchObject({ closed: true });
+    };
+    const designWork = await controller.start({
+      phase, step: design, ticket: (await registration.routeAndAssign(change.id)).ticket,
+    });
+    await finish(designWork, 'Verified the design change');
+    const delivery = asObject(await repository.read(change.id), 'ticket').deliveries.at(-1)!;
+    const recheck = await workflow.openChangeRequest({
+      changeKind: 'step-recheck', creatorActorId,
+      sourceTicketIds: [change.id], parentChangeRequestId: change.id, triggerStepId: design.id,
+      sourceStepId: design.id, targetStepId: code.id, propagationStepIds: [code.id],
+      sourceExternalId: `step-recheck:${delivery.requestId}:${code.id}`,
+      contractDelta: { summary: 'Recheck implementation against the design', before: [], after: [], affectedArtifacts: [] },
+      implementationPlan: ['Verify the implementation against the design'], verificationGate: ['Pass the code gate'],
+    });
+    await registration.register(recheck.id);
+
+    if (mode === 'intermediate first pass') {
+      const unit = graph.steps[4]!;
+      const functional = graph.steps[7]!;
+      const forward = await workflow.openChangeRequest({ changeKind: 'contract-change', creatorActorId,
+        sourceTicketIds: [(await workflow.storyForStep(unit.id)).id], triggerStepId: unit.id,
+        sourceStepId: unit.id, targetStepId: functional.id, propagationStepIds: [functional.id],
+        contractDelta: { summary: 'Update functional acceptance', before: [], after: [], affectedArtifacts: functional.outputs },
+        implementationPlan: ['Update acceptance'], verificationGate: ['Pass functional verification'],
+      });
+      await registration.register(forward.id);
+      const blockers = new TicketBlockerService(repository);
+      await repository.commit(await blockers.prepare(asObject(await repository.read(recheck.id), 'ticket'), forward.id, 'dependency'));
+
+      const story = await startNext(fixture);
+      expect(story).toMatchObject({ step: { id: module.step.id }, ticket: { id: module.ticket.id } });
+      await repository.load();
+      expect(await new ProjectController(repository).resume(phase.id)).toMatchObject({ ticket: { id: story.ticket.id } });
+      await deliverPassing(fixture, story);
+      expect(await controller.resume(phase.id)).toMatchObject({ step: { id: functional.id }, ticket: { id: forward.id } });
+      return;
+    }
+
+    const next = await controller.resume(phase.id);
+    expect(next).toMatchObject({ step: { id: code.id }, ticket: { id: recheck.id } });
+    const recheckWork = await controller.start({ ...next!, ticket: (await registration.routeAndAssign(recheck.id)).ticket });
+    await finish(recheckWork, 'Passed the code recheck');
+    await expect(controller.resume(phase.id)).rejects.toThrow(
+      `Required Step recheck ${code.name} through ${recheck.name} has no eligible work (awaiting integration)`,
+    );
+
+    const closedRecheck = asObject(await repository.read(recheck.id), 'ticket');
+    if (closedRecheck.type !== 'change-request') throw new Error('Expected a recheck CR');
+    await workflow.completePropagationReview(recheck.id, closedRecheck.propagationReview!.requestId);
+    await expect(controller.resume(phase.id)).resolves.toMatchObject({ ticket: { id: module.ticket.id } });
+  });
+
+  it('holds a forward CR even when only a nonadjacent earlier Step is reopened', async () => {
+    const fixture = await setup();
+    const { controller, graph, registration, repository } = fixture;
+    for (const _step of graph.steps) await deliverPassing(fixture, await startNext(fixture));
+    const phase = graph.phases[0]!;
+    const design = graph.steps.find(step => step.type === 'DETAILED_DESIGN')!;
+    const code = graph.steps.find(step => step.type === 'CODE')!;
+    const module = graph.steps.find(step => step.type === 'MODULE_TEST')!;
+    const workflow = new TicketWorkflow(repository);
+    const story = await workflow.storyForStep(design.id);
+    const forward = await workflow.openChangeRequest({
+      changeKind: 'contract-change', creatorActorId: await registration.discovererActorIdForStep(design.id),
+      sourceTicketIds: [story.id], triggerStepId: design.id, sourceStepId: design.id,
+      targetStepId: module.id, propagationStepIds: [module.id],
+      contractDelta: { summary: 'Review the corrected design', before: [], after: [], affectedArtifacts: module.outputs },
+      implementationPlan: ['Verify the module behavior'], verificationGate: ['Pass the module gate'],
+    });
+    await registration.register(forward.id);
+    await expect(controller.next(phase.id)).resolves.toMatchObject({ ticket: { id: forward.id } });
+
+    const state = new ProjectStateService(repository);
+    await state.transitionStep(await state.requireStep(code.id), 'reopened');
+    await expect(controller.next(phase.id)).resolves.toBeUndefined();
+    await expect(controller.resume(phase.id)).resolves.toBeUndefined();
   });
 
   it('resumes a legacy rejected CR after its replacement attempt is deferred', async () => {

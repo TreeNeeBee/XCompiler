@@ -15,8 +15,6 @@ import type { ProjectController, ScheduledWork } from './project_controller.js';
 import { workModeFor } from './work_scheduler.js';
 import type { TicketRegistrationService } from './ticket_registration_service.js';
 import { findingTargetForStepType, FINDING_TARGET_STEP_TYPE, type DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
-import { isExecutableTestPath } from '../../domain/quality/test_assets.js';
-import type { Language } from '../../domain/planning/execution_plan.js';
 import { recordedRunStop, type RunStop } from './run_stop.js';
 import { OriginalVerificationUnavailableError } from './corrective_workflow_service.js';
 import { TicketModelFeedbackService } from './ticket_model_feedback.js';
@@ -96,14 +94,7 @@ export class AttemptResultProcessor {
         ...correctiveAffectedArtifacts(steps, work.step, result),
         ...downstreamFindings.flatMap(finding => finding.affectedArtifacts),
       ])];
-      const project = await this.options.repository.read(work.step.projectId);
-      if (project.objectType !== 'project') {
-        return { action: 'stop', reason: `Step ${work.step.name} has no Project` };
-      }
-      // A known downstream defect can require CODE even when the source only changed its tests.
-      const affected = downstreamFindings.length > 0
-        ? downstreamStepIds(steps, work.step)
-        : correctivePropagationStepIds(steps, work.step, affectedArtifacts, project.language);
+      const affected = downstreamStepIds(steps, work.step);
       const solution = correctiveSolution(work, result.solutionPlan, result.changedFiles, result.commit);
       // No downstream change hands the repair to its original reporter; same-Step repairs can
       // also supply the original verification in this attempt.
@@ -296,8 +287,7 @@ export class AttemptResultProcessor {
       ...(result.assessment?.findings ?? []),
     ]);
     const diagnosis = result.changeRequestDisposition;
-    if (STEP_TYPE_ORDER[work.step.type] <= STEP_TYPE_ORDER.CODE && work.ticket.type === 'change-request' &&
-      result.executor?.validationDefectSource === 'role-asserted' && diagnosis?.outcome === 'not-applicable' &&
+    if (work.ticket.type === 'change-request' && diagnosis?.outcome === 'not-applicable' &&
       diagnosis.reasonCategory === 'diagnosis-contradicted') {
       const source = work.ticket;
       const verifierIds = new Set(source.originFailures.map(failure => failure.verificationStepId));
@@ -306,23 +296,21 @@ export class AttemptResultProcessor {
         return stopFor({ code: 'cr_diagnosis_review_unresolved', ticketName: source.name,
           detail: 'The retained failure does not identify a single original verification Step.' });
       }
-      const binding = result.workspaceBinding ?? source.workspaceBinding;
-      const tickets = await this.options.controller.intakeProblems({
-        origin: 'change-request-contradiction', projectId: phase.projectId, phaseId: phase.id,
-        sourceTicketId: source.id, correlationId: source.source.correlationId,
-        candidateIdentity: result.diagnosisRevision ?? result.commit ?? binding?.revision ?? source.baselineRevision ?? source.id,
-        workspaceBinding: binding,
-        reports: [{ category: 'test-defect', code: VALIDATION_CONTRACT_DEFECT_CODE,
+      const admitted = await this.options.controller.submitRejectedDiagnosis({
+        phaseId: phase.id, sourceTicketId: source.id, stepId: work.step.id,
+        candidateRevision: result.diagnosisRevision, diagnosisResponse: result.executor?.diagnosisResponse,
+        result,
+        report: { category: 'test-defect', code: VALIDATION_CONTRACT_DEFECT_CODE,
           target: findingTargetForStepType(verifier.type), summary: redactCredentialText(diagnosis.rationale),
           evidence: [
             ...diagnosis.evidence,
             JSON.stringify({ sourceRequest: source.id, contractDelta: source.contractDelta, inspectedArtifacts: diagnosis.inspectedArtifacts }),
             JSON.stringify({ originFailures: source.originFailures, observedTests: result.testOutcomes }),
-          ].map(redactCredentialText), affectedArtifacts: [], dependencyPackages: [] }],
+          ].map(redactCredentialText), affectedArtifacts: [], dependencyPackages: [] },
       });
-      if (tickets.some(ticket => ticket.state !== 'closed' && ticket.state !== 'cancelled')) return { action: 'continue' };
+      if (admitted) return { action: 'continue', integrate: false };
       return stopFor({ code: 'cr_diagnosis_review_unresolved', ticketName: source.name,
-        detail: 'The original verifier issued no open corrective Ticket for this candidate.' });
+        detail: 'The submitted contradiction requires new executable evidence on the retained candidate and a registered original verifier.' });
     }
     // Development work is not a verifier's defect report. The original Ticket already owns this
     // failed attempt and its candidate; another Bug/Enhancement would block it behind itself.
@@ -779,41 +767,8 @@ function downstreamStepIds(steps: readonly Step[], source: Step): ObjectId[] {
   const sourceOrder = STEP_TYPE_ORDER[source.type];
   return steps
     .filter((step) => STEP_TYPE_ORDER[step.type] > sourceOrder)
+    .sort((left, right) => STEP_TYPE_ORDER[left.type] - STEP_TYPE_ORDER[right.type])
     .map((step) => step.id);
-}
-
-export function correctivePropagationStepIds(
-  steps: readonly Step[],
-  source: Step,
-  affectedArtifacts: readonly string[],
-  language: Language,
-): ObjectId[] {
-  const downstream = downstreamStepIds(steps, source);
-  const developmentSide = STEP_TYPE_ORDER[source.type] <= STEP_TYPE_ORDER.CODE;
-  // The Project's own language, not both of them: what counts as an executable test path is a
-  // language question, and guessing it means a fixture written in the other language reads as a
-  // test file here.
-  const baselineTestOnly = affectedArtifacts.length > 0 &&
-    affectedArtifacts.every((path) => isExecutableTestPath(path, language));
-  if (developmentSide && baselineTestOnly && source.pairedStepId) {
-    const paired = steps.find((step) => step.id === source.pairedStepId);
-    // Reaching the paired Step directly is only a shortcut if it can actually run. A verification
-    // Step has nothing to verify until the Steps it sits above have delivered, and sending the delta
-    // there first schedules a gate whose subject does not exist yet: a live run took a
-    // HIGH_LEVEL_DESIGN test-only repair straight to MODULE_TEST before CODE had run, the gate failed
-    // for the absence of `src/`, and the Bug it opened named MODULE_TEST as the discoverer — which
-    // told the baseline policy that a product baseline existed and left HIGH_LEVEL_DESIGN required to
-    // execute tests against code nobody had written. When the path is not clear, the delta walks it.
-    const reachable = paired && steps
-      .filter((step) =>
-        STEP_TYPE_ORDER[step.type] > STEP_TYPE_ORDER[source.type] &&
-        STEP_TYPE_ORDER[step.type] < STEP_TYPE_ORDER[paired.type])
-      .every((step) => step.state === 'delivered' || step.state === 'closed');
-    if (paired && reachable && STEP_TYPE_ORDER[paired.type] > STEP_TYPE_ORDER[source.type]) {
-      return [paired.id];
-    }
-  }
-  return downstream;
 }
 
 function bugKindForFailure(failure: AttemptResult['failure']):

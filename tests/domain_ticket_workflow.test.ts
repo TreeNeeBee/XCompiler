@@ -25,6 +25,7 @@ import type { Step } from '../src/domain/steps/step.js';
 import { DomainObjectRepository } from '../src/infrastructure/repository/domain_object_repository.js';
 import { Workspace } from '../src/workspace/workspace.js';
 import { PLAN_VERSION, type Plan } from '../src/domain/planning/execution_plan.js';
+import { phaseDeliveryGate } from '../src/domain/quality/delivery_gate.js';
 import type { CompiledProjectGraph } from '../src/domain/planning/compiler.js';
 import { asObject, asTicket, objectsOf } from './support/domain_objects.js';
 import { bugContracts, failedTestOutcome, passedTestOutcome } from './helpers/ticket_fixtures.js';
@@ -387,6 +388,13 @@ describe('TicketWorkflow', () => {
     expect(asTicket(await repository.read(bug.id), 'bug')).toMatchObject({ state: 'pending', reporterActorId: reporter });
     await controller.resumePropagation(request!.id);
     expect(asTicket(await repository.read(bug.id), 'bug')).toMatchObject({ state: 'deliver', verificationRecords: [] });
+    const recheck = (await controller.next(graph.phases[0]!.id))!;
+    expect(recheck).toMatchObject({ step: { type: 'UNIT_TEST' }, ticket: { changeKind: 'step-recheck' } });
+    const recheckOwner = await registration.routeAndAssign(recheck.ticket.id);
+    const unitWork = await controller.start({ ...recheck, ticket: recheckOwner.ticket });
+    await controller.completeChangeRequestStep({ work: unitWork, qualityAssessmentId: await passingAssessment(repository, unitWork.step),
+      summary: 'Rechecked the unit tests on the accepted implementation', entries: [], commit: 'b'.repeat(40) });
+    await controller.resumePropagation(unitWork.ticket.id);
     const verification = (await controller.next(graph.phases[0]!.id))!;
     expect(verification.ticket.id).toBe(bug.id);
     expect(verification.step.id).toBe(integration.id);
@@ -491,10 +499,19 @@ describe('TicketWorkflow', () => {
     }
   });
 
-  it('routes a skipped legacy paired baseline back to its verifier after closing the target CR', async () => {
+  it.each(['typescript', 'python'] as const)('routes a skipped legacy %s paired baseline back to its verifier after closing the target CR', async language => {
     const plan = samplePlan();
-    const baseline = 'tests/integration/contract.test.ts';
-    plan.steps.find(step => step.phase === 'DETAILED_DESIGN')!.outputs.push(baseline);
+    plan.language = language;
+    const baseline = language === 'typescript' ? 'tests/integration/contract.test.ts' : 'tests/integration/cases.py';
+    const inspector = 'tests/tools/read_result.py';
+    const changedPaths = language === 'python' ? [baseline, inspector] : [baseline];
+    if (language === 'python') {
+      const gate = phaseDeliveryGate('P1');
+      gate.scenarios = [{ name: 'Inspect result', description: 'Read generated result', operation: 'read', expected: 'Result matches',
+        environment: 'controlled', inspect: [{ command: 'python', args: [inspector] }] }];
+      plan.implementationPhases[0]!.deliveryGate = gate;
+    }
+    plan.steps.find(step => step.phase === 'DETAILED_DESIGN')!.outputs.push(...changedPaths);
     const { graph, repository, registration, workflow } = await setup(plan);
     const phase = graph.phases[0]!;
     const source = graph.steps.find(step => step.type === 'HIGH_LEVEL_DESIGN')!;
@@ -513,7 +530,7 @@ describe('TicketWorkflow', () => {
       await controller.deliverNormal(normal, await passingAssessment(repository, normal.step));
     }
     const originalReporter = await registration.discovererActorIdForStep(module.id);
-    const originalTest = 'tests/modules/contract.test.ts';
+    const originalTest = language === 'typescript' ? 'tests/modules/contract.test.ts' : 'tests/modules/test_contract.py';
     const bug = await controller.routeFailure({
       creatorActorId: originalReporter, failedStepId: module.id, targetStepId: source.id,
       summary: 'A contract test fails', message: 'Captured module failure', bugKind: 'test-failure',
@@ -535,7 +552,7 @@ describe('TicketWorkflow', () => {
     const commit = 'b'.repeat(40);
     const parentDelivery = await workflow.deliverForReview({
       ticketId: parent.id, stepId: design.id, qualityAssessmentId: await passingAssessment(repository, designWork.step),
-      summary: 'Updated the baseline test', entries: [{ path: baseline, operation: 'update' }], commit,
+      summary: 'Updated the baseline test', entries: changedPaths.map(path => ({ path, operation: 'update' })), commit,
     });
     const oldReporter = parentDelivery.reporterActorId!;
     const legacyPropagation = {
@@ -579,6 +596,200 @@ describe('TicketWorkflow', () => {
     expect(await repository.read(bug.id)).toMatchObject({ state: 'pending', verificationRecords: [] });
     await controller.resumePropagation(corrections[0]!.id);
     expect(await repository.read(bug.id)).toMatchObject({ state: 'deliver', reporterActorId: originalReporter, verificationRecords: [] });
+  });
+
+  it.each(['integration', 'functional'] as const)('orders nested repair propagation through %s before resuming the blocked Step recheck', async target => {
+      const f = await prepareRevisedS3ForModuleBug();
+      const { repository, phase, registration, workflow, designRequest, code, unit, integration, revision, startNext } = f;
+      const repairTarget = target === 'functional' ? f.graph.steps[7]! : integration;
+      const controller = new ProjectController(repository, { reviewTicket: async (input) => {
+              if (input.payload.subjectId === designRequest.id)
+                  return f.reviewTicket(input);
+              const subject = (await workflow.list()).find(ticket => ticket.id === input.payload.subjectId);
+              if (!subject || subject.type !== 'change-request')
+                  throw new Error('Expected a propagation CR');
+              return { kind: 'ticket-propagation', reason: 'Nested repair requires integration changes', evidenceRefs: [subject.id],
+                  propagation: subject.targetStepId === unit.id && subject.changeKind === 'corrective'
+                      ? { targetStepId: repairTarget.id, summary: 'Apply the nested correction', affectedArtifacts: repairTarget.outputs, implementationPlan: ['Apply'], verificationGate: ['Pass'] } : null };
+          } });
+      await controller.resumePropagation(designRequest.id);
+      const codeCheck = await startNext(controller);
+      await controller.completeChangeRequestStep({ work: codeCheck, qualityAssessmentId: await passingAssessment(repository, code), summary: 'Code recheck passes', entries: [], commit: revision });
+      await controller.resumePropagation(codeCheck.ticket.id);
+      const unitCheck = await startNext(controller);
+      expect(unitCheck.step.id).toBe(unit.id);
+      const bug = await controller.routeFailure({ creatorActorId: await registration.ownerActorId(unitCheck.ticket.id), failedStepId: unit.id, targetStepId: code.id,
+          summary: 'Nested product failure', message: 'Unit regression', bugKind: 'test-failure', correlationId: createObjectId(), parentChangeRequestId: unitCheck.ticket.id,
+          failure: { kind: 'execution', category: 'test', code: 'test_command_failed', message: 'Unit regression', retryable: true, switchProvider: false },
+          testOutcomes: [failedTestOutcome(unit, ['tests/unit/regression.test.ts'])] });
+      const repair = await startNext(controller);
+      expect(repair.ticket.id).toBe(bug.id);
+      const child = (await controller.propagateCorrectiveChange({ work: repair, qualityAssessmentId: await passingAssessment(repository, code),
+          solution: { status: 'proposed', approach: 'Fix implementation', rationale: 'Restore behavior', changes: ['src/main.ts'], verification: [], updatedAt: new Date().toISOString() },
+          affectedStepIds: [unit.id], contractDelta: { summary: 'Nested correction', before: ['Broken'], after: ['Fixed'], affectedArtifacts: ['src/main.ts'] },
+          implementationPlan: ['Apply'], verificationGate: ['Pass'], parentChangeRequestId: unitCheck.ticket.id,
+          sourceChange: { summary: 'Fix implementation', entries: [{ path: 'src/main.ts', operation: 'update' }], commit: 'c'.repeat(40), verification: [] } }))!;
+      const nested = await startNext(controller);
+      expect(nested.ticket.id).toBe(child.id);
+      await controller.completeChangeRequestStep({ work: nested, qualityAssessmentId: await passingAssessment(repository, unit), summary: 'Unit correction', entries: [], commit: 'c'.repeat(40) });
+      await controller.resumePropagation(child.id);
+      if (target === 'functional') {
+          const intermediate = await startNext(controller);
+          expect(intermediate).toMatchObject({ step: { id: integration.id }, ticket: { changeKind: 'step-recheck' } });
+          await controller.completeChangeRequestStep({ work: intermediate, qualityAssessmentId: await passingAssessment(repository, integration),
+              summary: 'Integration recheck passed', entries: [], commit: revision });
+          await controller.resumePropagation(intermediate.ticket.id);
+          await repository.load();
+          expect(await repository.read(f.module.id)).toMatchObject({ state: 'pending' });
+          await expect(new ProjectController(repository).resume(phase.id)).rejects.toThrow('intermediate Step P1-S007');
+          return;
+      }
+      const downstream = (await workflow.list()).find(t => t.type === 'change-request' && t.parentChangeRequestId === child.id && t.targetStepId === integration.id)!;
+      await repository.load();
+      expect(await new ProjectController(repository).resume(phase.id)).toMatchObject({ ticket: { id: downstream.id } });
+      const next = await startNext(controller);
+      expect(next.ticket.id).toBe(downstream.id);
+      await controller.completeChangeRequestStep({ work: next, qualityAssessmentId: await passingAssessment(repository, integration),
+          summary: 'Integration correction passes', entries: [], commit: 'c'.repeat(40) });
+      await controller.resumePropagation(next.ticket.id);
+      const verification = await startNext(controller);
+      expect(verification.ticket.id).toBe(bug.id);
+      await expect(controller.verifyDeliveredBug({ work: verification, qualityAssessmentId: await passingAssessment(repository, unit),
+          testOutcomes: [passedTestOutcome(unit, ['tests/unit/regression.test.ts'])] })).resolves.toBe(true);
+      const resumed = await startNext(controller);
+      expect(resumed.ticket.id).toBe(unitCheck.ticket.id);
+      await controller.completeChangeRequestStep({ work: resumed, qualityAssessmentId: await passingAssessment(repository, unit),
+          summary: 'Original unit recheck passes', entries: [], commit: 'c'.repeat(40) });
+      await controller.resumePropagation(resumed.ticket.id);
+      expect(await controller.resume(phase.id)).toMatchObject({ step: { id: integration.id }, ticket: { changeKind: 'step-recheck' } });
+  });
+
+  it('rechecks S4 through S6 before dispatching S7 after a revised S3 delivery', async () => {
+    const { graph, repository, workflow, phase, design, code, unit, integration, module, oldIntegration,
+      reporter, bug, originalTest, reviewTicket, controller, startNext, designRequest, designAssessmentId, revision,
+    } = await prepareRevisedS3ForModuleBug();
+    const interruption = new Error('Interrupted after recording the rechecks and S7 request');
+    const completePropagation = vi.spyOn(TicketWorkflow.prototype, 'completePropagationReview').mockRejectedValueOnce(interruption);
+    try {
+      await expect(controller.resumePropagation(designRequest.id)).rejects.toBe(interruption);
+    } finally {
+      completePropagation.mockRestore();
+    }
+
+    await repository.load();
+    const restarted = new ProjectController(repository, { reviewTicket });
+    const registered = (await workflow.list()).filter(ticket =>
+      ticket.type === 'change-request' && graph.steps.slice(3, 7).some(step => step.id === ticket.targetStepId));
+    await restarted.resumePropagation(designRequest.id);
+    expect((await workflow.list()).filter(ticket =>
+      ticket.type === 'change-request' && graph.steps.slice(3, 7).some(step => step.id === ticket.targetStepId))
+      .map(ticket => ticket.id).sort()).toEqual(registered.map(ticket => ticket.id).sort());
+
+    for (const step of [code, unit, integration]) {
+      const work = await startNext(restarted);
+      expect(work).toMatchObject({ step: { id: step.id }, ticket: { changeKind: 'step-recheck' } });
+      expect(await repository.read(design.id)).toMatchObject({ state: 'delivered', qualityAssessmentId: designAssessmentId });
+      if (step.id === integration.id) {
+        const failed = await new QualityAssessmentService(repository).assessStep({ step: work.step, metrics: [],
+          gaps: ['Integration test did not pass'] });
+        await expect(restarted.completeChangeRequestStep({ work, qualityAssessmentId: failed.id,
+          summary: 'Integration test failed', entries: [], commit: revision,
+        })).rejects.toThrow();
+        expect(await restarted.resume(phase.id)).toMatchObject({ step: { id: integration.id }, ticket: { id: work.ticket.id } });
+      }
+      const assessment = await passingAssessment(repository, work.step);
+      await expect(restarted.completeChangeRequestStep({ work, qualityAssessmentId: assessment,
+        summary: 'Passed the Step gate on the revised delivery', entries: [], commit: revision,
+      })).resolves.toMatchObject({ closed: true });
+      expect(await repository.read(design.id)).toMatchObject({ state: 'delivered', qualityAssessmentId: designAssessmentId });
+      await restarted.resumePropagation(work.ticket.id);
+    }
+
+    expect(await repository.read(bug.id)).toMatchObject({ state: 'pending', reporterActorId: reporter, verificationRecords: [] });
+    const updatedIntegration = asObject(await repository.read(integration.id), 'step');
+    expect(updatedIntegration.state).toBe('closed');
+    expect(updatedIntegration.qualityAssessmentId).not.toBe(oldIntegration.qualityAssessmentId);
+    expect(await repository.read(design.id)).toMatchObject({ state: 'closed', qualityAssessmentId: designAssessmentId });
+
+    const moduleRequest = await startNext(restarted);
+    expect(moduleRequest).toMatchObject({ step: { id: module.id }, ticket: { type: 'change-request', parentChangeRequestId: designRequest.id } });
+    await restarted.completeChangeRequestStep({ work: moduleRequest, qualityAssessmentId: await passingAssessment(repository, moduleRequest.step),
+      summary: 'Applied the module test replay scope', entries: [], commit: revision });
+    await restarted.resumePropagation(moduleRequest.ticket.id);
+    const originalReplay = await startNext(restarted);
+    expect(originalReplay).toMatchObject({ step: { id: module.id }, ticket: { id: bug.id, state: 'deliver', reporterActorId: reporter } });
+    await expect(restarted.verifyDeliveredBug({ work: originalReplay,
+      qualityAssessmentId: await passingAssessment(repository, originalReplay.step),
+      testOutcomes: [passedTestOutcome(module, [originalTest])],
+    })).resolves.toBe(true);
+    expect(await repository.read(bug.id)).toMatchObject({ state: 'closed', reporterActorId: reporter });
+  });
+
+  it('restores missed rechecks for a completed historical S3 to S7 handoff', async () => {
+    const { graph, repository, registration, workflow, phase, design, code, unit, integration, module, modulePropagation,
+      oldIntegration, bug, originalTest, controller, startNext, designRequest, designAssessmentId, revision,
+    } = await prepareRevisedS3ForModuleBug();
+    const parent = asTicket(await repository.read(designRequest.id), 'change-request');
+    const moduleRequest = await workflow.openChangeRequest({
+      changeKind: 'corrective', creatorActorId: parent.creatorActorId, sourceTicketIds: [bug.id],
+      triggerStepId: module.id, sourceStepId: design.id, targetStepId: module.id, propagationStepIds: [module.id],
+      parentChangeRequestId: parent.id, sourceExternalId: `reporter-propagation:${parent.propagationReview!.requestId}`,
+      contractDelta: { ...parent.contractDelta, summary: modulePropagation.summary },
+      implementationPlan: modulePropagation.implementationPlan, verificationGate: modulePropagation.verificationGate,
+    });
+    await registration.register(moduleRequest.id);
+    await workflow.completePropagationReview(parent.id, parent.propagationReview!.requestId);
+    const forward = await startNext(controller);
+    expect(forward.ticket.id).toBe(moduleRequest.id);
+    await controller.completeChangeRequestStep({ work: forward, qualityAssessmentId: await passingAssessment(repository, forward.step),
+      summary: 'Applied the module test replay scope', entries: [], commit: revision });
+    await controller.resumePropagation(moduleRequest.id);
+    const originalReplay = await startNext(controller);
+    expect(originalReplay.ticket.id).toBe(bug.id);
+    await expect(controller.verifyDeliveredBug({ work: originalReplay,
+      qualityAssessmentId: await passingAssessment(repository, originalReplay.step),
+      testOutcomes: [passedTestOutcome(module, [originalTest])],
+    })).resolves.toBe(true);
+    const functional = graph.steps[7]!;
+    const finalWork = await startNext(controller);
+    expect(finalWork.step.id).toBe(functional.id);
+    await controller.deliverNormal(finalWork, await passingAssessment(repository, finalWork.step));
+    expect(await controller.resume(phase.id)).toBeUndefined();
+    const historyIds = [parent.id, moduleRequest.id, bug.id];
+    const history = await Promise.all(historyIds.map(id => repository.read(id)));
+    expect(history.map(row => asObject(row, 'ticket').state)).toEqual(['closed', 'closed', 'closed']);
+    expect(await repository.read(design.id)).toMatchObject({ state: 'delivered', qualityAssessmentId: designAssessmentId });
+    expect(await repository.read(integration.id)).toEqual(oldIntegration);
+
+    const interruption = new Error('Interrupted after persisting the S4 recheck');
+    const createRequest = TicketWorkflow.prototype.openChangeRequest;
+    const persist = vi.spyOn(TicketWorkflow.prototype, 'openChangeRequest').mockImplementation(async function (this: TicketWorkflow, input) {
+      if (input.changeKind === 'step-recheck' && input.targetStepId === unit.id) throw interruption;
+      return createRequest.call(this, input);
+    });
+    try {
+      await expect(controller.restoreMissingStageRechecks(phase.id)).rejects.toBe(interruption);
+    } finally {
+      persist.mockRestore();
+    }
+
+    await repository.load();
+    const restarted = new ProjectController(repository);
+    await expect(restarted.restoreMissingStageRechecks(phase.id, true)).resolves.toBe(true);
+    await expect(restarted.restoreMissingStageRechecks(phase.id)).resolves.toBe(false);
+    const rechecks = (await workflow.list()).filter(ticket => ticket.type === 'change-request' &&
+      ticket.changeKind === 'step-recheck' && ticket.parentChangeRequestId === parent.id);
+    for (const step of [code, unit, integration, module, functional]) {
+      expect(rechecks.filter(ticket => asTicket(ticket, 'change-request').targetStepId === step.id)).toHaveLength(1);
+      const work = await startNext(restarted);
+      expect(work).toMatchObject({ step: { id: step.id }, ticket: { changeKind: 'step-recheck', parentChangeRequestId: parent.id } });
+      await restarted.completeChangeRequestStep({ work, qualityAssessmentId: await passingAssessment(repository, work.step),
+        summary: 'Passed the historic delivery recheck', entries: [], commit: revision });
+      await restarted.resumePropagation(work.ticket.id);
+    }
+    expect(await repository.read(design.id)).toMatchObject({ state: 'closed', qualityAssessmentId: designAssessmentId });
+    expect(await Promise.all(historyIds.map(id => repository.read(id)))).toEqual(history);
+    expect(await restarted.resume(phase.id)).toBeUndefined();
   });
 
   it('recovers only the current CR application when a replacement uses the same Git revision', async () => {
@@ -686,6 +897,13 @@ describe('TicketWorkflow', () => {
     const resumed = asTicket(await repository.read(bug.id), 'bug');
     expect(resumed).toMatchObject({ state: 'in_progress', blockedByTicketIds: [], attempts: 1, verificationRecords: [] });
     expect(resumed.failure).toEqual(bug.failure);
+    const predecessor = (await controller.resume(graph.phases[0]!.id))!;
+    expect(predecessor).toMatchObject({ step: { type: 'DETAILED_DESIGN' }, ticket: { changeKind: 'step-recheck' } });
+    const predecessorOwner = await registration.routeAndAssign(predecessor.ticket.id);
+    const recheck = await controller.start({ ...predecessor, ticket: predecessorOwner.ticket });
+    await controller.completeChangeRequestStep({ work: recheck, qualityAssessmentId: await passingAssessment(repository, recheck.step),
+      summary: 'Rechecked the detailed design with the corrected manifest', entries: [] });
+    await controller.resumePropagation(recheck.ticket.id);
     const next = await controller.next(graph.phases[0]!.id);
     expect(next?.ticket.id).toBe(bug.id);
   });
@@ -1882,6 +2100,52 @@ describe('TicketWorkflow', () => {
     expect(blocked.objectType === 'ticket' && blocked.blockedByTicketIds).toEqual([bug.id]);
   });
 
+  it.each(['new', 'existing'] as const)('dispatches the %s upstream Enhancement before retrying the reporting Story', async kind => {
+    const { graph, repository, workflow, registration } = await setup();
+    const controller = new ProjectController(repository);
+    const phase = graph.phases[0]!;
+    const source = graph.steps.find(step => step.type === 'FUNCTIONAL_TEST')!;
+    const target = graph.steps.find(step => step.type === 'REQUIREMENT_ANALYSIS')!;
+    for (const step of graph.steps.slice(0, 7)) {
+      const work = (await controller.resume(phase.id))!;
+      expect(work.step.id).toBe(step.id);
+      const assigned = await registration.routeAndAssign(work.ticket.id, { forStepId: step.id });
+      const started = await controller.start({ ...work, ticket: assigned.ticket });
+      await controller.deliverNormal(started, await passingAssessment(repository, started.step));
+    }
+    const report = await workflow.storyForStep(source.id);
+    const assignment = await registration.routeAndAssign(report.id);
+    await controller.start({ phase, step: source, ticket: assignment.ticket });
+    const finding = {
+      sourceStepId: source.id,
+      targetStepId: target.id,
+      finding: 'The required baseline has no executable test case.',
+      kind: 'test-incomplete' as const,
+      creatorActorId: assignment.assignment.assigneeActorId,
+      correlationId: report.source.correlationId,
+      causationId: report.id,
+    };
+    if (kind === 'existing') {
+      await workflow.openEnhancement({ ...finding, sourceStep: source, targetStep: target,
+        verificationStep: source, causationId: undefined });
+    }
+    const repair = await controller.routeQualityGap(finding);
+    const firstHold = await workflow.storyForStep(source.id);
+    expect((await controller.routeQualityGap(finding)).id).toBe(repair.id);
+    expect((await workflow.storyForStep(source.id)).revision).toBe(firstHold.revision);
+    await registration.register(repair.id);
+    await repository.load();
+    expect(await new ProjectController(repository).resume(phase.id)).toMatchObject({
+      step: { id: target.id }, ticket: { id: repair.id },
+    });
+    const parked = asTicket(await repository.read(report.id), 'story');
+    expect(parked).toMatchObject({ state: 'pending', pendingReason: 'quality-gap',
+      attempts: 1, blockedByTicketIds: [repair.id] });
+    expect(parked.activeAssignmentId).toBe(assignment.assignment.id);
+    expect(asObject(await repository.read(assignment.assignment.assigneeActorId), 'actor-registration').activeAssignmentIds)
+      .not.toContain(assignment.assignment.id);
+  });
+
   it('parks the active parent CR instead of blocking a closed Story for a quality gap', async () => {
     const { graph, repository, workflow, registration } = await setup();
     const coding = graph.steps.find((step) => step.type === 'CODE')!;
@@ -2318,6 +2582,81 @@ async function setup(draft = samplePlan()) {
   const registration = new TicketRegistrationService(repository);
   await registration.registerProjectTickets(graph.project.id);
   return { graph, repository, registration, workflow: new TicketWorkflow(repository) };
+}
+
+async function prepareRevisedS3ForModuleBug() {
+  const plan = samplePlan();
+  const designArtifacts = ['docs/detailed-design.md', 'docs/integration-test-plan.md'];
+  plan.steps[2]!.outputs = designArtifacts;
+  const context = await setup(plan);
+  const { graph, repository, registration } = context;
+  const phase = graph.phases[0]!;
+  const highLevelDesign = graph.steps[1]!;
+  const design = graph.steps[2]!;
+  const code = graph.steps[3]!;
+  const unit = graph.steps[4]!;
+  const integration = graph.steps[5]!;
+  const module = graph.steps[6]!;
+  const modulePropagation = {
+    targetStepId: module.id,
+    summary: 'Replay the original module failure',
+    affectedArtifacts: module.outputs,
+    implementationPlan: ['Replay the frozen module test'],
+    verificationGate: ['Module test gate passes'],
+  };
+  let designRequestId: Ticket['id'] | undefined;
+  const reviewTicket: TicketReviewPort = async input => ({
+    kind: 'ticket-propagation',
+    reason: 'The reported failure is owned by the module tests and needs exact replay.',
+    evidenceRefs: [input.payload.subjectId],
+    propagation: input.payload.subjectId === designRequestId ? modulePropagation : null,
+  });
+  const controller = new ProjectController(repository, { reviewTicket });
+  const startNext = async (current: ProjectController) => {
+    const work = (await current.resume(phase.id))!;
+    const routed = await registration.routeAndAssign(work.ticket.id);
+    return current.start({ ...work, ticket: routed.ticket });
+  };
+  for (const step of graph.steps.slice(0, 6)) {
+    const work = await startNext(controller);
+    expect(work.step.id).toBe(step.id);
+    await controller.deliverNormal(work, await passingAssessment(repository, work.step));
+  }
+  const oldIntegration = asObject(await repository.read(integration.id), 'step');
+  expect(oldIntegration.state).toBe('closed');
+  const moduleWork = await startNext(controller);
+  expect(moduleWork.step.id).toBe(module.id);
+  const reporter = await registration.discovererActorIdForStep(module.id);
+  const originalTest = 'tests/modules/contract.test.ts';
+  const bug = await controller.routeFailure({
+    creatorActorId: reporter, failedStepId: module.id, targetStepId: highLevelDesign.id,
+    summary: 'Module test disagrees with the accepted design', message: 'Captured module failure', bugKind: 'test-failure',
+    correlationId: createObjectId(), failure: { kind: 'execution', category: 'test', code: 'tests_failed',
+      message: 'Captured module failure', retryable: true, switchProvider: false },
+    testOutcomes: [failedTestOutcome(module, [originalTest])],
+  });
+  const repair = await startNext(controller);
+  expect(repair).toMatchObject({ step: { id: highLevelDesign.id }, ticket: { id: bug.id } });
+  const designRequest = (await controller.propagateCorrectiveChange({
+    work: repair, qualityAssessmentId: await passingAssessment(repository, repair.step, 'source-delivery'),
+    solution: { status: 'applied', approach: 'Clarify the accepted output', rationale: 'The module test uses the old convention',
+      changes: [], verification: [], updatedAt: new Date().toISOString() },
+    affectedStepIds: graph.steps.slice(2).map(step => step.id),
+    contractDelta: { summary: 'Carry the accepted convention', before: ['Old convention'], after: ['Correct convention'], affectedArtifacts: designArtifacts },
+    implementationPlan: ['Document the corrected design and test convention'], verificationGate: ['Own gate passes'],
+    sourceChange: { summary: 'Accepted the corrected convention', entries: [], verification: [], commit: 'a'.repeat(40) },
+  }))!;
+  designRequestId = designRequest.id;
+  const designWork = await startNext(controller);
+  expect(designWork).toMatchObject({ step: { id: design.id }, ticket: { id: designRequest.id } });
+  const designAssessmentId = await passingAssessment(repository, designWork.step, 'source-delivery');
+  const revision = 'b'.repeat(40);
+  await expect(controller.completeChangeRequestStep({ work: designWork, qualityAssessmentId: designAssessmentId,
+    summary: 'Aligned the detailed design and integration test plan',
+    entries: designArtifacts.map(file => ({ path: file, operation: 'update' as const })), commit: revision,
+  })).resolves.toMatchObject({ closed: true });
+  return { ...context, phase, design, code, unit, integration, module, modulePropagation, oldIntegration,
+    reporter, bug, originalTest, reviewTicket, controller, startNext, designRequest, designAssessmentId, revision };
 }
 
 async function passingAssessment(repository: DomainObjectRepository, step: Step, scope?: 'source-delivery') {

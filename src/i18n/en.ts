@@ -170,9 +170,10 @@ Phase responsibilities:
 
 Strict output ownership:
 - Step inputs/outputs form an auditable artifact graph and must list exact file paths. Do not use globs or directory selectors such as src/**/*.ts or tests/**. Globs may appear inside tsconfig content, never in Planner JSON.
+- For a Phase scenario inspection program that this phase creates or updates, declare its exact path in the producing Step's outputs. Give the owning Step the inspection command and its arguments. List an artifact a subtask creates or modifies in its structured outputs, and put work on a Step-owned file under that Step.
 - REQUIREMENT_ANALYSIS owns functional baseline tests; HIGH_LEVEL_DESIGN owns module baseline tests and architectureModules.testPaths; DETAILED_DESIGN owns integration baseline tests; CODE owns unit baseline tests plus product source/runtime assets.
 - For greenfield projects, a CODE Step outputs the entry the project type needs: application/mixed needs ${profile.id === 'typescript' ? '`src/main.ts`' : '`src/main.py` or a package `__main__.py`'} that runs directly, reuses the CODE modules and answers \`--help\` with usage text; library/mixed needs ${profile.id === 'typescript' ? '`src/index.ts` or an equivalent public API module' : 'a stable public API module'}, documented in the API guide. Incremental work keeps the existing entries.
-- UNIT_TEST / INTEGRATION_TEST / MODULE_TEST / FUNCTIONAL_TEST consume paired baselines and own only validation reports/delivery docs. Runtime assigns the exact risk-supplement root when the Step executes; no Step inputs/outputs in Planner JSON may predeclare supplement, supplemental, or tests/verification paths.
+- UNIT_TEST / INTEGRATION_TEST / MODULE_TEST / FUNCTIONAL_TEST consume paired baselines and own ${profile.id === 'python' ? 'validation reports/delivery docs. FUNCTIONAL_TEST may also own a Phase scenario inspection script.' : 'only validation reports/delivery docs.'} Runtime assigns the exact risk-supplement root when the Step executes; no Step inputs/outputs in Planner JSON may predeclare supplement, supplemental, or tests/verification paths.
 
 Return only the current phase's dependencies, architectureModules, and steps. Complex or multi-concern work must declare architectureModules for the current phase and map module-level work under HIGH_LEVEL_DESIGN/CODE/MODULE_TEST subTasks. Each Step's subTasks may nest at most two levels.
 
@@ -180,7 +181,7 @@ architectureModules may describe only product/business source modules for the cu
 - sourcePaths must be target-language source files under src/. They must not be directories, tests/, docs/, README, fixtures, utils, or report files.
 - assetPaths is optional and may contain only non-code files under src/ that ship with and are used by the product at runtime (for example templates, schemas, or static assets). Do not put test fixtures, sample inputs, temporary outputs, or documentation there.
 - testPaths must be target-language test files under tests/. They must not be directories.
-- Test fixtures, test helpers, sample inputs, and temporary output files belong to the paired left-side source Step outputs/subTasks, not in architectureModules.
+- Paired baseline fixtures, helpers, sample inputs, and temporary outputs belong to the corresponding left-side Step's outputs or subTasks. Keep these paths out of architectureModules.
 
 Return strict JSON only:
 {
@@ -439,6 +440,7 @@ const messages: Messages = {
     optProjectFile: 'XXX.xc project file path (default <workspace>/<name>.xc)',
     optChangeRequest: 'YAML file with a contract change for the Phase in progress; it is opened before work resumes',
     optRetryCrReview: 'Explicitly retry a proved model failure while deciding downstream propagation of a closed change request',
+    optPhaseGateCorrection: 'Correct an active Phase inspection option with frozen-candidate evidence',
     optRecheckCrDiagnosis: 'Collect candidate evidence and recheck a dismissed CR diagnosis once with its original verifier',
     optRetryCrDiagnosis: 'Explicitly retry a proven failed model request of the current CR diagnosis round',
     optDebugWikiPath: 'debug wiki root directory path (default <XCompiler path>/.xcompiler/debug-wiki)',
@@ -1160,7 +1162,7 @@ Return strict JSON StepPlan for the current phase only.`,
         'Change Request convergence: if the inspected evidence disproves the original failure diagnosis, ' +
         'stop probing and do not mutate unrelated files. Return actions=[], done=true and ' +
         'changeRequestDisposition={outcome:"not-applicable",reasonCategory:"diagnosis-contradicted",' +
-        'rationale,inspectedArtifacts,evidence}. PM will route the retained evidence. For an S1–S4 report, the original verification Actor confirms it. Otherwise apply the actual contract delta or report a ' +
+        'rationale,inspectedArtifacts,evidence}. Include an actual receipt from the original test or scenario, or a read receipt for the inspector tied to a recorded Phase failure. PM holds the CR and sends a frozen replay to the original verification Actor. Otherwise apply the actual contract delta or report a ' +
         'different evidence-backed not-applicable category.',
       outputProgressStalled: (rounds, missing) =>
         `Output progress warning: required outputs have not decreased for ${rounds} write/progress rounds. ` +

@@ -1,5 +1,6 @@
 import { calibrationText } from '../src/agents/calibration_text.js';
 import { ArchitectureModuleSchema } from '../src/domain/planning/execution_plan.js';
+import { phaseDeliveryGate } from '../src/domain/quality/delivery_gate.js';
 import { describe, it, expect } from 'vitest';
 import { buildPlan } from '../src/agents/planner.js';
 import { lintPlan } from '../src/domain/planning/plan_lint.js';
@@ -26,6 +27,37 @@ const baseStep = (over: Partial<Step>): Step =>
   }) as Step;
 
 describe('buildPlan — Step id 规整', () => {
+  it('preserves ownership of a scenario inspection script while assigning executable cases to the paired source', () => {
+    const inspector = 'tests/tools/read_artifact.py';
+    const testFile = 'tests/acceptance_cases.py';
+    const gate = phaseDeliveryGate('P1');
+    gate.scenarios = [{ name: 'Inspect report', description: 'Read report rows', operation: 'read',
+      environment: 'controlled', expected: 'The report has rows', inspect: [{ command: 'python', args: [inspector] }] }];
+    const plan = buildPlan({ requirementDigest: 'Render a report', globalPrompt: 'Render',
+      dependencies: [], implementationPhases: [{ id: 'P1', status: 'current', title: 'Core', objective: 'Render',
+        scope: ['report'], deliverables: ['report'], dependsOn: [], deliveryGate: gate }],
+      steps: [baseStep({}), baseStep({ id: 'S008', phase: 'FUNCTIONAL_TEST', dependsOn: ['S001'],
+        outputs: [testFile, inspector] })] });
+    const source = plan.steps.find(step => step.phase === 'REQUIREMENT_ANALYSIS')!;
+    const verifier = plan.steps.find(step => step.phase === 'FUNCTIONAL_TEST')!;
+    expect(source.outputs).toContain(testFile);
+    expect(source.outputs).not.toContain(inspector);
+    expect(verifier.outputs).toContain(inspector);
+    expect(verifier.inputs).toContain(testFile);
+    expect(lintPlan(plan).filter(issue => issue.message.includes(inspector))).toEqual([]);
+
+    verifier.outputs = verifier.outputs.filter(file => file !== inspector);
+    expect(lintPlan(plan)).toContainEqual(expect.objectContaining({
+      level: 'error', message: expect.stringContaining(`Phase inspector ${inspector}`),
+    }));
+    source.outputs.push(inspector);
+    verifier.subTasks = [{ id: 'write-inspector', title: 'Create inspector',
+      description: 'Write the inspection program.', outputs: [inspector] }];
+    expect(lintPlan(plan)).toContainEqual(expect.objectContaining({
+      stepId: verifier.id, message: expect.stringContaining(`belongs to Step ${source.id}`),
+    }));
+  });
+
   it("把 'id_S009' 这种异常 id 修成 'S009'，并同步更新 dependsOn 引用", () => {
     const draft = {
       requirementDigest: 'r',

@@ -18,7 +18,10 @@ import {
   type ScenarioRepairTarget,
   type ScenarioArtifactSnapshot,
 } from '../../domain/quality/delivery_gate.js';
+import { prepareInspectionFiles } from './inspection_files.js';
 import { testAssetOwnerPhase, type TestAssetOwnerStep } from '../../domain/quality/test_assets.js';
+
+type InspectionReceipt = NonNullable<DeliveryGateScene['inspections']>[number];
 
 export interface ProjectAuditCheck {
   name: string;
@@ -72,6 +75,7 @@ export async function runProjectAudit(opts: {
   profile: LanguageProfile;
   earlierTestOwners?: readonly TestAssetOwnerStep[];
   scenarios?: readonly DeliveryGateScenario[];
+  requirePassingScenarioInspections?: boolean;
   runLiveScenario?: <T>(operation: () => Promise<T>) => Promise<T>;
   judgeScenarioOutcome?: ScenarioOutcomeJudge;
   /** The workspace as it stands right now, called once before each scenario runs. */
@@ -100,6 +104,7 @@ async function runQualityAudit(opts: {
   scope: 'project' | 'iteration';
   iterationId?: string;
   scenarios?: readonly DeliveryGateScenario[];
+  requirePassingScenarioInspections?: boolean;
   runLiveScenario?: <T>(operation: () => Promise<T>) => Promise<T>;
   judgeScenarioOutcome?: ScenarioOutcomeJudge;
   /** The workspace as it stands right now, called once before each scenario runs. */
@@ -136,7 +141,9 @@ async function runQualityAudit(opts: {
     // touched files, and each scenario changes files the next would otherwise inherit. A snapshot
     // from before all of that credits every one of those changes to whichever scenario is judged.
     const before = (await opts.snapshotArtifacts?.()) ?? [];
-    const operation = () => runScenarioAudit(opts.sandbox, opts.plan, scenario, before, opts.judgeScenarioOutcome);
+    const operation = () => runScenarioAudit(
+      opts.sandbox, opts.plan, scenario, before, opts.requirePassingScenarioInspections ?? false, opts.judgeScenarioOutcome, opts.ws,
+    );
     checks.push(await (opts.runLiveScenario ? opts.runLiveScenario(operation) : operation()));
   }
 
@@ -374,53 +381,72 @@ async function runEntrypointAudit(
   };
 }
 
-async function runScenarioAudit(
+export async function executeDeliveryScenario(
   sandbox: Sandbox,
-  plan: Plan,
   scenario: DeliveryGateScenario,
-  before: readonly ScenarioArtifactSnapshot[],
-  judge?: ScenarioOutcomeJudge,
-): Promise<ProjectAuditCheck> {
+): Promise<DeliveryGateScene> {
   const capturedAt = new Date().toISOString();
   const execution = scenario.execution;
   if (!execution) {
     throw new Error(`Phase delivery scenario ${scenario.name} has no concrete execution command`);
   }
   const result = await sandbox.exec(execution.command, execution.args, { timeoutMs: 120_000 });
-  const probe = {
-    // The process result, and nothing read out of its text. Network-failure wording in the output is
-    // evidence for the judge, not a verdict: a run that degrades gracefully prints the source it lost
-    // and still satisfies an expectation asking for two of them. Deciding `ok` from that text made
-    // the judge's agreement an error, and the branch below turns disagreement into a thrown run.
-    ok: result.exitCode === (execution.expectExitCode ?? 0) && !result.timedOut,
+  return {
+    scenario,
+    capturedAt,
     command: [execution.command, ...execution.args].join(' '),
     exitCode: result.exitCode,
     timedOut: result.timedOut,
-    stdoutTail: tailText(result.stdout),
-    stderrTail: tailText(result.stderr),
+    ...(result.stdout ? { stdoutTail: tailText(result.stdout) } : {}),
+    ...(result.stderr ? { stderrTail: tailText(result.stderr) } : {}),
   };
-  const scene: DeliveryGateScene = {
-    scenario,
-    capturedAt,
-    command: probe.command,
-    exitCode: probe.exitCode,
-    timedOut: probe.timedOut,
-    ...(probe.stdoutTail ? { stdoutTail: tailText(probe.stdoutTail) } : {}),
-    ...(probe.stderrTail ? { stderrTail: tailText(probe.stderrTail) } : {}),
+}
+
+export async function inspectDeliveryScenario(
+  sandbox: Sandbox,
+  inspection: NonNullable<DeliveryGateScenario['inspect']>[number],
+  workspace?: Workspace,
+  inputs: readonly string[] = [],
+): Promise<InspectionReceipt> {
+  const collect = workspace && await prepareInspectionFiles(workspace, [...inspection.args, ...inputs]);
+  const output = await sandbox.exec(inspection.command, inspection.args, { timeoutMs: 60_000 });
+  const observedFiles = collect && output.exitCode > 0 && !output.timedOut ? await collect() : undefined;
+  return {
+    ...(observedFiles === undefined ? {} : { observedFiles }),
+    command: [inspection.command, ...inspection.args].join(' '),
+    exitCode: output.exitCode,
+    timedOut: output.timedOut,
+    ...(output.stdout ? { stdoutTail: tailText(output.stdout) } : {}),
+    ...(output.stderr ? { stderrTail: tailText(output.stderr) } : {}),
   };
+}
+
+export async function captureDeliveryScenario(sandbox: Sandbox, scenario: DeliveryGateScenario, workspace?: Workspace): Promise<DeliveryGateScene> {
+  const scene = await executeDeliveryScenario(sandbox, scenario);
   // What the declared inspections print is what the judge can read of a result that is not text.
   const inspections = [];
   for (const inspection of scenario.inspect ?? []) {
-    const output = await sandbox.exec(inspection.command, inspection.args, { timeoutMs: 60_000 });
-    inspections.push({
-      command: [inspection.command, ...inspection.args].join(' '),
-      exitCode: output.exitCode,
-      timedOut: output.timedOut,
-      ...(output.stdout ? { stdoutTail: tailText(output.stdout) } : {}),
-      ...(output.stderr ? { stderrTail: tailText(output.stderr) } : {}),
-    });
+    inspections.push(await inspectDeliveryScenario(sandbox, inspection, workspace, scenario.inputs));
   }
   if (inspections.length > 0) scene.inspections = inspections;
+  return scene;
+}
+
+async function runScenarioAudit(
+  sandbox: Sandbox,
+  plan: Plan,
+  scenario: DeliveryGateScenario,
+  before: readonly ScenarioArtifactSnapshot[],
+  requirePassingInspections: boolean,
+  judge?: ScenarioOutcomeJudge,
+  workspace?: Workspace,
+): Promise<ProjectAuditCheck> {
+  const scene = await captureDeliveryScenario(sandbox, scenario, workspace);
+  // A process result is evidence. The LLM identifies the kind and owner of a failure.
+  const probe = {
+    ...scene,
+    ok: scene.exitCode === (scenario.execution?.expectExitCode ?? 0) && !scene.timedOut,
+  };
   // A non-zero process result still contains routing evidence. The old branch returned before the
   // scenario judge ran, so every failed command became a CODE Bug even when satisfying the original
   // expectation required an accepted contract/capability change. The verdict may not turn a failed
@@ -438,6 +464,17 @@ async function runScenarioAudit(
     // was supposed to produce; until something reads that, a project can pass delivery having done
     // the wrong thing successfully.
     if (verdict.ok) {
+      const failedInspections = requirePassingInspections
+        ? scene.inspections?.filter(inspection => inspection.timedOut || inspection.exitCode !== 0) ?? []
+        : [];
+      if (failedInspections.length > 0) {
+        const failures = failedInspections.map(({ command, exitCode, timedOut }) =>
+          t().execute.auditCommandFailed(command, exitCode, timedOut));
+        return {
+          name: `scenario:${scenario.name}`, severity: 'error', ok: false,
+          summary: failures[0]!, detail: [...failures, ...renderSceneEvidence(scene)].join('\n'), scene,
+        };
+      }
       return {
         name: `scenario:${scenario.name}`,
         severity: 'info',
@@ -462,6 +499,7 @@ async function runScenarioAudit(
         // status code, service, or project-specific matcher decides this route.
         ...scenarioFindingTarget(verdict.target, plan),
         dependencyPackages: [],
+        scene,
       },
     };
   }

@@ -14,6 +14,7 @@ import {
 } from './paired_test_contract.js';
 import {
   pairedTestAssetPaths,
+  planInspectorPaths,
   verificationSupplementRoot,
   verificationSupplementUpwardPrefix,
 } from '../../domain/quality/test_assets.js';
@@ -45,7 +46,7 @@ export class TestPhaseValidator {
   constructor(private readonly workspace: Workspace) {}
 
   testArgs(plan: Plan, step: Step): string[] {
-    return pairedTestAssetPaths(plan.steps, step, plan.language)
+    return pairedTestAssetPaths(plan.steps, step, plan.language, planInspectorPaths(plan))
       .map((testPath) => normalizeGitPath(testPath));
   }
 
@@ -71,9 +72,10 @@ export class TestPhaseValidator {
     const invalid: string[] = [];
     const sourceContracts: PairedSourceTestInspection[] = [];
     const supplementalRoot = this.supplementalRoot(step);
+    const inspectors = planInspectorPaths(plan);
     const illegallyOwnedTests = step.outputs
       .map((output) => normalizeGitPath(output))
-      .filter((output) => isTestFilePath(output) && !output.startsWith(supplementalRoot));
+      .filter((output) => isTestFilePath(output) && !inspectors.has(output) && !output.startsWith(supplementalRoot));
 
     if (testArgs.length === 0) invalid.push(`${step.phase} has no executable paired baseline test`);
     if (illegallyOwnedTests.length > 0) {

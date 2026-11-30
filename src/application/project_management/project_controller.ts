@@ -43,11 +43,12 @@ import { latestChangeRequestRejection } from '../execution/ticket_prompt_context
 import { buildDebugBrief, buildFailureSignature } from '../execution/debug_brief.js';
 import { WorkScheduler, workModeFor, type ScheduledWork } from './work_scheduler.js';
 import { CorrectiveWorkflowService } from './corrective_workflow_service.js';
-import type { TicketAcceptanceOptions } from './ticket_acceptance_service.js';
+import { TicketAcceptanceService, type TicketAcceptanceOptions } from './ticket_acceptance_service.js';
 import {
   ProjectManagerIntakeService,
   type ProjectManagerProblemIntake,
 } from './project_manager_intake.js';
+import { isOpenRejection, type RejectedDiagnosisService } from './rejected_diagnosis_service.js';
 
 export type { ScheduledWork, WorkMode } from './work_scheduler.js';
 
@@ -102,6 +103,10 @@ export class ProjectController {
     await this.corrective.resumePropagation(ticketId);
   }
 
+  async restoreMissingStageRechecks(phaseId: ObjectId, resumeOnly = false): Promise<boolean> {
+    return new TicketAcceptanceService(this.repository).restoreMissingStageRechecks(phaseId, resumeOnly);
+  }
+
   async resumeProblemConfirmations(phaseId: ObjectId) {
     await this.intake.resume(phaseId);
   }
@@ -117,6 +122,7 @@ export class ProjectController {
   async start(work: ScheduledWork): Promise<ScheduledWork> {
     const mode = workModeFor(work.ticket);
     let ticket = await this.requireTicket(work.ticket.id);
+    if (ticket.state === 'rejected') throw new Error(`Ticket ${ticket.name} is under PM diagnosis review`);
     if (ticket.attempts >= ticket.maxAttempts) {
       ticket = await this.extendConvergingTicket(ticket);
     }
@@ -571,6 +577,14 @@ export class ProjectController {
     return this.intake.accept(input);
   }
 
+  submitRejectedDiagnosis(input: Parameters<RejectedDiagnosisService['submit']>[0]): Promise<boolean> {
+    return this.intake.rejected.submit(input);
+  }
+
+  async resumeRejectedDiagnoses(phaseId: ObjectId): Promise<boolean> {
+    return this.intake.rejected.resume(phaseId);
+  }
+
   async propagateCorrectiveChange(input: {
     work: ScheduledWork;
     qualityAssessmentId: ObjectId;
@@ -618,6 +632,10 @@ export class ProjectController {
     return this.tickets.reclaimUnreachableWork(projectId);
   }
 
+  async restoreEnhancementReportingStories(phaseId: ObjectId): Promise<void> {
+    return this.tickets.restoreEnhancementReportingStories(phaseId);
+  }
+
   async releaseCyclicCorrectiveBlockers(projectId: ObjectId): Promise<number> {
     return this.tickets.releaseCyclicCorrectiveBlockers(projectId);
   }
@@ -653,18 +671,11 @@ export class ProjectController {
 
   async completePhase(phaseId: ObjectId): Promise<{ nextPhaseId?: ObjectId; projectDelivered: boolean }> {
     let phase = await this.requirePhase(phaseId);
+    if (phase.problemReviews.some(isOpenRejection)) throw new Error(`Cannot deliver ${phase.name}: PM diagnosis review is outstanding`);
     if (!phase.qualityAssessmentId) {
       throw new Error(`Cannot deliver ${phase.name}: Phase delivery gate has no passing assessment`);
     }
-    const phaseAssessment = await this.repository.read(phase.qualityAssessmentId);
-    if (
-      phaseAssessment.objectType !== 'quality-assessment' ||
-      phaseAssessment.subject.objectType !== 'phase' ||
-      phaseAssessment.subject.id !== phase.id ||
-      !phaseAssessment.passed
-    ) {
-      throw new Error(`Cannot deliver ${phase.name}: Phase delivery assessment is invalid or failed`);
-    }
+    await this.state.requirePassingPhaseQualityAssessment(phase, phase.qualityAssessmentId);
     const incomplete = (await this.scheduler.phaseSteps(phase)).filter((step) => step.state !== 'closed');
     const phaseTickets = await this.tickets.list();
     const activeDefects = phaseTickets.filter((ticket) =>

@@ -27,6 +27,7 @@ import { ProjectManagerIntakeService } from '../../src/application/project_manag
 import { ProjectStateService } from '../../src/application/project_management/project_state_service.js';
 import { bindTicketWorkspace } from '../../src/domain/tickets/ticket.js';
 import { ProjectController } from '../../src/application/project_management/project_controller.js';
+import { captureDeliveryScenario } from '../../src/application/delivery/project_audit.js';
 import { QualityAssessmentService } from '../../src/application/execution/quality_assessment_service.js';
 import type { TicketReviewPayload } from '../../src/application/execution/ticket_review_request.js';
 import { RoleRegistry } from '../../src/application/project_management/role_registry.js';
@@ -44,6 +45,10 @@ import { defaultRoleForStep, stepWork } from '../../src/domain/workflow/work.js'
 import { reviseActor } from '../../src/domain/project_management/actor.js';
 import { LLM_USER_SCORES_FILE } from '../../src/llm/scores.js';
 import { phaseDeliveryGate } from '../../src/domain/quality/delivery_gate.js';
+import { phaseGateDigest } from '../../src/domain/quality/phase_gate_execution.js';
+import * as scenarioJudgement from '../../src/runtime/scenario_outcome.js';
+import { GitService } from '../../src/workspace/git.js';
+import { SubprocessSandbox } from '../../src/sandbox/subprocess.js';
 import { FileDebugWiki } from '../../src/infrastructure/knowledge/file_debug_wiki.js';
 import { FilePlanStore } from '../../src/infrastructure/planning/file_plan_store.js';
 import { DomainObjectRepository } from '../../src/infrastructure/repository/domain_object_repository.js';
@@ -101,6 +106,120 @@ it('proves reused CR evidence only in its clean registered Git worktree', async 
 });
 
 describe('Runtime initializes the configured knowledge store', () => {
+  it.each(['count', 'workspace-cache', 'home-cache', 'different-failure', 'different-input', 'legacy'] as const)('checks an authorized frozen inspection correction before normal scheduling (%s)', async mode => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-runtime-inspection-')));
+    try {
+      vi.stubEnv('XC_PATH', path.join(root, 'installation'));
+      vi.stubEnv('XCOMPILER_PATH', path.join(root, 'installation'));
+      const container = new ProjectContainer(path.join(root, 'project'));
+      const workspace = container.canonical().workspace;
+      await workspace.ensure('.');
+      const git = new GitService(workspace);
+      await git.ensureRepo();
+      await workspace.writeFile('export.cjs', "const fs=require('node:fs'); fs.writeFileSync('data.json', JSON.stringify([fs.existsSync('prior-sample.json') ? null : 'header', 'a', 'b']));");
+      const inspector = (mode === 'count' || mode === 'different-failure' || mode === 'different-input' || mode === 'legacy')
+        ? "const rows=JSON.parse(require('node:fs').readFileSync(process.argv[2])); if (!rows[0] || (require('node:fs').existsSync('format.json') && !JSON.parse(require('node:fs').readFileSync('format.json')).header)) {console.error('missing header'); process.exitCode=1;} else if (rows.length !== Number(process.argv[4])) {console.error('count mismatch at ' + process.cwd()); process.exitCode = 1;}"
+        : `const fs = require('node:fs'), path = require('node:path');
+           const dir = ${mode === 'workspace-cache' ? 'process.cwd()' : 'process.env.HOME'};
+           fs.mkdirSync(dir, { recursive: true });
+           const cache = path.join(dir, 'count.cache');
+           if (!fs.existsSync(cache)) { fs.writeFileSync(cache, 'ready'); console.error('cache cold'); process.exitCode = 1; }`;
+      await workspace.writeFile('inspect.cjs', inspector);
+      if (mode === 'different-input') await workspace.writeFile('format.json', '{"header":true}');
+      const revision = await git.snapshot(createObjectId(), 0, 'frozen scenario');
+      const draft = runtimePlan();
+      const gate = draft.implementationPhases[0]!.deliveryGate!;
+      const scenario = { ...gate.scenarios[0]!, execution: { command: 'node', args: ['export.cjs'] },
+        ...(mode === 'different-input' ? { inputs: ['format.json'] } : {}),
+        expected: 'Two records and a header.', inspect: [{ command: 'node', args: ['inspect.cjs', 'data.json', '--rows', '2'] }] };
+      gate.scenarios = [scenario];
+      const graph = materializeProjectGraph({ draft, topic: 'Export two records.', projectName: 'inspection' });
+      const repository = new DomainObjectRepository(container.state);
+      await repository.load();
+      await new ProjectGraphPersistenceService(repository).persistGraph(graph);
+      const phase = await new ProjectStateService(repository).transitionPhase(graph.phases[0]!, 'in_progress');
+      const code = 'incorrect-row-count';
+      if (mode === 'different-failure') await workspace.writeFile('prior-sample.json', '{}');
+      if (mode === 'different-input') await workspace.writeFile('format.json', '{"header":false}');
+      const scene = await captureDeliveryScenario(new SubprocessSandbox({ ws: workspace,
+        environmentRoot: path.join(root, 'initial-env'),
+        limits: { cpu: 1, memory_mb: 128, wall_seconds: 10, network: 'off' } }), scenario, mode === 'legacy' ? undefined : workspace);
+      expect(scene.inspections![0]!.exitCode).toBe(1);
+      expect(!!scene.inspections![0]!.observedFiles?.some(file => file.path === 'data.json')).toBe(mode !== 'legacy');
+      await fs.rm(workspace.abs('data.json'));
+      if (mode === 'different-failure') await fs.rm(workspace.abs('prior-sample.json'));
+      if (mode === 'different-input') await workspace.writeFile('format.json', '{"header":true}');
+      if (mode === 'workspace-cache') await fs.rm(workspace.abs('count.cache'));
+      const digest = phaseGateDigest(phase.deliveryGate!);
+      const failed = await new QualityAssessmentService(repository).assessPhase({ phase, passed: false,
+        evidence: ['Inspector failed.'], findings: [{ category: 'test-defect', target: 'code', code,
+          summary: 'Inspector counts the header.', evidence: ['Two rows and a header.'], affectedArtifacts: [], dependencyPackages: [] }],
+        phaseGateExecution: { gateDigest: digest, candidateRevision: revision, scenes: [scene], scenarioFindings: [{ code, scenarioName: scenario.name }] },
+      });
+      const request = { phaseId: phase.id, expectedPhaseRevision: phase.revision, expectedGateDigest: digest,
+        failedAssessmentId: failed.id, candidateRevision: revision, findingCode: code, scenarioName: scenario.name,
+        inspectionIndex: 0, argumentIndex: 3, previousValue: '2', replacementValue: '3', artifactPath: 'data.json', reason: 'Count the header once.' };
+      const file = path.join(root, 'correction.json');
+      await fs.writeFile(file, JSON.stringify(request));
+      const planPath = container.control.abs('plan.P1.json');
+      await new FilePlanStore().savePlan(planPath, draft);
+      const command = { workspace: container.root, planArg: planPath, configPath: await writeConfig(root),
+        debugWikiPath: path.join(root, 'wiki'), phaseGateCorrectionPath: file, recordReplayMode: 'off' } as const;
+      // Use a temporary host home so an inheriting subprocess exposes cross-arm cache leaks safely.
+      vi.stubEnv('HOME', path.join(root, 'inherited-home'));
+      vi.mocked(createSandbox).mockClear().mockImplementation((_cfg, ws, environmentRoot, _audit, _lang, _cache, options) => {
+        const sandbox = new SubprocessSandbox({ ws, environmentRoot, inheritEnv: mode === 'home-cache', privateStorage: options?.privateStorage,
+          limits: { cpu: 1, memory_mb: 128, wall_seconds: 10, network: 'off' } });
+        vi.spyOn(sandbox, 'build').mockResolvedValue({ rebuilt: false, reason: 'Node built-ins only.' });
+        return sandbox;
+      });
+      const judge = vi.spyOn(scenarioJudgement, 'judgeRuntimeScenarioOutcome').mockResolvedValue({
+        ok: true, reason: 'Two records remain.', evidence: ['Both inspections ran on the same file.'],
+      });
+      const stop = new Error('Reached normal scheduling after correction');
+      const scheduled = vi.spyOn(ProjectOrchestrator.prototype, 'run').mockRejectedValue(stop);
+      const denied = await runRunCommand({ ...command, io: { ...silentRuntimeIO, permissionPolicy: 'request',
+        requestPermission: async request => ({ approved: request.operationType !== 'network_access', reason: 'Fixture permission decision' }) } });
+      if (mode === 'legacy') {
+        expect(denied).toMatchObject({ status: 'error', message: expect.stringContaining('Rerun the original Phase gate') });
+        expect(createSandbox).not.toHaveBeenCalled();
+        expect(judge).not.toHaveBeenCalled();
+        await repository.load();
+        expect(await repository.read(failed.id)).toEqual(failed);
+        expect(await repository.read(phase.id)).toEqual(phase);
+        return;
+      }
+      expect(denied).toMatchObject({ status: 'error', message: expect.stringContaining('network_access') });
+      expect(judge).not.toHaveBeenCalled();
+      expect(scheduled).not.toHaveBeenCalled();
+      await repository.load();
+      expect(await repository.read(phase.id)).toEqual(phase);
+      const applied = await runRunCommand({ ...command, io: { ...silentRuntimeIO, permissionPolicy: 'auto' } });
+      if (mode !== 'count') {
+        expect(applied).toMatchObject({ status: 'error', message: expect.stringContaining(mode === 'different-failure' || mode === 'different-input' ? 'inputs do not match' : 'frozen replay') });
+        expect(scheduled).not.toHaveBeenCalled();
+        expect(judge).not.toHaveBeenCalled();
+        await repository.load();
+        expect(await repository.read(phase.id)).toEqual(phase);
+        return;
+      }
+      expect(applied).toMatchObject({ status: 'error', message: stop.message });
+      expect(judge).toHaveBeenCalledTimes(1);
+      await repository.load();
+      expect(await repository.read(phase.id)).toMatchObject({ deliveryGateCorrections: [{ failedAssessmentId: failed.id,
+        evidence: { originalScene: { inspections: [{ exitCode: 1 }] }, correctedScene: { inspections: [{ exitCode: 0 }] } } }] });
+      const correctedPhase = await repository.read(phase.id);
+      if (correctedPhase.objectType !== 'phase') throw new Error('Expected the corrected Phase');
+      const replayed = correctedPhase.deliveryGateCorrections![0]!.evidence.originalScene.inspections![0]!;
+      expect(replayed.stderrTail).toContain('count mismatch at ');
+      expect(replayed.stderrTail).not.toBe(scene.inspections![0]!.stderrTail);
+      expect(await workspace.exists('data.json')).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
   it.each(['after-application', 'before-delivery', 'after-delivery', 'before-propagation', 'after-failed-propagation'] as const)(
     'closes a CR at its target gate and recovers its separate propagation request at the Run boundary (%s)', async interruptionPoint => {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-runtime-review-')));

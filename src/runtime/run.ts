@@ -33,10 +33,20 @@ import {
   FileDebugWiki,
   defaultDebugWikiPath,
 } from '../infrastructure/knowledge/file_debug_wiki.js';
-import { runProjectAudit } from '../application/delivery/project_audit.js';
+import { captureDeliveryScenario, runProjectAudit } from '../application/delivery/project_audit.js';
 import { earlierPhaseTestOwners } from '../application/execution/earlier_phase_test_owners.js';
 import { createObjectId, type ObjectId } from '../domain/identity/object_id.js';
 import { testSelectorPath } from '../domain/tickets/failure_identity.js';
+import { PhaseGateCorrectionService, verifyPhaseGateComparison } from '../application/project_management/phase_gate_correction_service.js';
+import {
+  failedInspectorSourcePaths, failedPhaseFindingScene, PhaseGateCandidateSchema, PhaseGateCorrectionRequestSchema, phaseGateDigest,
+  type PhaseGateCorrectionRequest, type PhaseGateExecution,
+} from '../domain/quality/phase_gate_execution.js';
+import type { DeliveryGateScenario } from '../domain/quality/delivery_gate.js';
+import {
+  comparePhaseGateInspection, confinedReplayPath, redactPhaseGateScene, withFrozenWorkspace, withInspectionEnvironment,
+} from './phase_gate_replay.js';
+import { vitestCaseReportArgs, vitestCaseResults } from '../tools/vitest_verification.js';
 import { tagPhaseRelease } from '../application/project_management/phase_release_tag.js';
 import {
   ProjectManagerIntakeService, type UserChangeRequestInput,
@@ -67,7 +77,7 @@ import { PluginHost } from '../plugins/host.js';
 import type { XCompilerPlugin } from '../plugins/types.js';
 import { hasXcEnv } from '../config/env.js';
 import type { ProjectAuditResult } from '../application/delivery/project_audit.js';
-import { PermissionDeniedError, type ToolExecutionEvent, type ToolPermissionRequest } from '../tools/types.js';
+import { isPathPattern, PermissionDeniedError, type ToolExecutionEvent, type ToolPermissionRequest } from '../tools/types.js';
 import { DomainObjectRepository } from '../infrastructure/repository/domain_object_repository.js';
 import { acceptedContractChanges } from '../application/execution/accepted_contract_changes.js';
 import { DomainAuditTrail } from '../application/observability/domain_audit_trail.js';
@@ -128,6 +138,8 @@ export interface ExecuteOptions {
   permissionMode?: import('./io.js').RuntimePermissionPolicy;
   /** A contract change for the Phase in progress, opened before its work resumes. */
   changeRequestPath?: string;
+  /** User-approved correction of an existing Phase gate inspection parameter. */
+  phaseGateCorrectionPath?: string;
   /** Explicitly retry a proven failed model request for the current immutable CR delivery. */
   retryCrReviewRequestId?: string;
   /** Explicitly retry a proven terminal model failure of the current CR diagnosis round. */
@@ -209,6 +221,26 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
   );
   if (!domainPhase || domainPhase.objectType !== 'phase') {
     throw new Error(`Canonical Phase ${plan.phaseId} is missing from Project ${domainProject.name}`);
+  }
+  const phaseGateCorrections = new PhaseGateCorrectionService(domainRepository);
+  let phaseGateCorrection: PhaseGateCorrectionRequest | undefined;
+  if (opts.phaseGateCorrectionPath !== undefined) {
+    try {
+      if (opts.changeRequestPath || opts.retryCrReviewRequestId ||
+        opts.retryCrDiagnosisRequestId || opts.recheckCrDiagnosisId) {
+        throw new Error('A Phase gate correction requires its own execution invocation');
+      }
+      phaseGateCorrection = PhaseGateCorrectionRequestSchema.parse(JSON.parse(
+        await fsp.readFile(opts.phaseGateCorrectionPath, 'utf8'),
+      ));
+      await phaseGateCorrections.prepare(domainProject.id, domainPhase.id, phaseGateCorrection);
+    } catch (error) {
+      const message = redactCredentialText(error instanceof Error ? error.message : String(error));
+      await runtimeLog(io, 'error', message);
+      await audit.end({ status: 'error', stage: 'phase-gate-correction', message });
+      await runtimeResult(io, 'run', 'error', { message, exitCode: 7 });
+      return { status: 'error', message, exitCode: 7 };
+    }
   }
   let retryCrReviewTicketId: ObjectId | undefined;
   let retryCrDiagnosisReviewId: ObjectId | undefined;
@@ -657,6 +689,23 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
       return runMergeGateChecks(gateSandbox, plan.language, recordReplay, scope);
     },
   });
+  async function authorizeFrozenExecution(target: string, live: boolean): Promise<void> {
+    const operations = ['git_operation', 'install_dependency', 'test_command', ...(live ? ['network_access' as const] : [])] as const;
+    for (const operationType of operations) {
+      const request: ToolPermissionRequest = { operationType, target, reason: 'Replay the original verification contract.',
+        risk: 'The configured sandbox executes project code from the frozen revision.', scope: 'detached candidate sandbox',
+        skippable: false, denyBehavior: 'stop' };
+      const decision = await requestPermission(request);
+      if (!decision.approved) throw new PermissionDeniedError(request, decision.reason);
+    }
+  }
+
+  const frozenSandbox = (workspace: Workspace) => {
+    return createSandbox(cfg, workspace,
+      sandboxEnvironmentPath(container.state.root, { scope: 'gate', projectId: domainProject.id, phaseId: domainPhase.id }),
+      audit, plan.language, downloadCacheRoot);
+  };
+
   let finalProjectAudit: ProjectAuditResult | undefined;
   const engine = new ProjectOrchestrator({
     eventPublisher: { publish: event => publishTicketModelFeedback(router, event) },
@@ -683,6 +732,60 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
         artifactRefs: artifacts.map(artifact => artifact.ref),
         originFailures: 'Historical failure evidence; not an execution result on this candidate.',
         processorDiagnosis: 'Processor assertions; compare with candidate artifacts and executable evidence.' }) }, ...artifacts];
+    },
+    replayRejection: async (review, source) => {
+      const unavailable = (reason: string) => ({ status: 'unavailable' as const, evidence: [{ ref: 'replay-status', content: reason }] });
+      let revision = review.candidateIdentity;
+      let scenario: DeliveryGateScenario | undefined;
+      let inspectorSources: string[] = [];
+      if (review.rejection?.gateDigest) {
+        const qa = review.phaseGateAssessmentId && await domainRepository.read(review.phaseGateAssessmentId);
+        if (!qa || qa.objectType !== 'quality-assessment' || qa.subject.id !== source.phaseId || qa.passed ||
+          !qa.phaseGateExecution || qa.phaseGateExecution.gateDigest !== review.rejection.gateDigest || source.originFailures.length !== 1) {
+          return unavailable('Missing frozen assessment for the original Phase finding.');
+        }
+        const scene = failedPhaseFindingScene(qa.phaseGateExecution, source.originFailures[0]!.code);
+        if (!scene) return unavailable('The original scenario is absent or ambiguous.');
+        scenario = scene.scenario;
+        inspectorSources = failedInspectorSourcePaths(scene);
+        revision = qa.phaseGateExecution.candidateRevision;
+      }
+      const selectors = [...new Set(source.originFailures.flatMap(failure => failure.identity.testSelectors))];
+      const files = [...new Set(selectors.map(testSelectorPath))];
+      if (!scenario && (!files.length || files.some(file => !file || file.startsWith('-') || isPathPattern(file)))) {
+        return unavailable('The original test contract has no exact executable selector.');
+      }
+      if (recordReplay.mode === 'replay' && recordReplay.enabled('subprocess')) return unavailable('The original verification requires live subprocess evidence.');
+      await authorizeFrozenExecution(source.name, scenario?.environment === 'live');
+      return withFrozenWorkspace({ git, container, repositoryGit, revision, ownerId: review.id, signal: opts.abortSignal, run: async workspace => {
+        const runner = frozenSandbox(workspace);
+        await runner.build(profile.manifestFile);
+        if (scenario) {
+          const artifacts = await readTicketReviewArtifacts({ revision, paths: inspectorSources,
+            filesAt: candidate => repositoryGit.filesAt(candidate),
+            readAt: (candidate, file) => git.raw().raw(['show', `${candidate}:${file}`]),
+          });
+          const observed = await captureDeliveryScenario(runner, scenario);
+          if (observed.timedOut || observed.inspections?.some(item => item.timedOut)) return unavailable('Frozen scenario timed out.');
+          return { status: 'observed', evidence: [{ ref: 'phase-scenario', content: JSON.stringify({
+            revision, scene: redactPhaseGateScene(observed), inspectorSources: artifacts,
+          }) }] };
+        }
+        for (const file of files) if (!await confinedReplayPath(workspace, file)) return unavailable('A retained test file is absent.');
+        const report = '.xcompiler-replay-' + createObjectId() + '.json';
+        const args = plan.language === 'python' ? selectors : vitestCaseReportArgs(files, report);
+        const result = await runner.runTests(args, { capturePytestCases: plan.language === 'python' });
+        const reportPath = plan.language === 'typescript' && await confinedReplayPath(workspace, report);
+        const cases = reportPath ? vitestCaseResults(await fsp.readFile(reportPath, 'utf8'), runner.guestWorkspaceRoot ?? workspace.root) : result.caseResults;
+        const executed = [...(cases?.passed ?? []), ...(cases?.failed ?? [])];
+        if (result.timedOut || ![0, 1].includes(result.exitCode) || !selectors.every(selector =>
+          executed.some(item => item === selector || (selector === testSelectorPath(selector) && testSelectorPath(item) === selector)))) {
+          return unavailable('The test runner supplied no complete verdict for the original selectors.');
+        }
+        return { status: 'observed', evidence: [{ ref: 'original-tests', content: redactCredentialText(JSON.stringify({
+          revision, selectors, args, exitCode: result.exitCode, cases, stdout: result.stdout, stderr: result.stderr,
+        })) }] };
+      } });
     },
     retestProblem: async (review, phaseId) => {
       opts.abortSignal?.throwIfAborted();
@@ -903,7 +1006,10 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
       });
     },
     finalGate: async () => {
-      const phaseGate = resolvePhaseDeliveryGate(domainPhase);
+      const current = await domainRepository.read(domainPhase.id);
+      if (current.objectType !== 'phase') throw new Error('Delivery requires a canonical Phase');
+      const phaseGate = resolvePhaseDeliveryGate(current);
+      const gateCandidate = await repositoryGit.head();
       if (requestPermission) {
         const decision = await requestPermission({
           operationType: 'test_command',
@@ -984,6 +1090,7 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
         profile,
         earlierTestOwners: await earlierPhaseTestOwners(domainRepository, domainPhase.id),
         scenarios: phaseGate.scenarios,
+        requirePassingScenarioInspections: !!current.deliveryGateCorrections?.length,
         runLiveScenario: (operation) => recordReplay.runWithMode('off', operation),
         snapshotArtifacts,
         judgeScenarioOutcome: async ({ scenario, scene, before }) => judgeRuntimeScenarioOutcome({
@@ -1047,6 +1154,12 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
       await emitProjectAudit(io, finalProjectAudit);
       return {
         ok: finalProjectAudit.ok,
+        execution: PhaseGateCandidateSchema.safeParse(gateCandidate).success && changedBeforeGate.size === 0 ? {
+          gateDigest: phaseGateDigest(phaseGate), candidateRevision: gateCandidate,
+          scenes: auditResult.checks.flatMap(check => check.scene ? [redactPhaseGateScene(check.scene)] : []),
+          scenarioFindings: auditResult.checks.flatMap(check => check.scene && check.finding
+            ? [{ scenarioName: check.scene.scenario.name, code: check.finding.code }] : []),
+        } satisfies PhaseGateExecution : undefined,
         ...(finalProjectAudit.ok ? {} : gateStop({ code: 'gate_audit_failed', errors: finalProjectAudit.errors })),
         failureLog: finalProjectAudit.checks
           .filter((check) => check.severity === 'error' && !check.ok)
@@ -1063,6 +1176,38 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
   }, plan);
 
   try {
+    if (phaseGateCorrection) {
+      const request = phaseGateCorrection;
+      if (recordReplay.mode === 'replay' && recordReplay.enabled('subprocess')) throw new Error('Gate correction requires live subprocess evidence.');
+      const candidate = await phaseGateCorrections.prepare(domainProject.id, domainPhase.id, request);
+      await authorizeFrozenExecution(candidate.phase.name, candidate.originalScene.scenario.environment === 'live');
+      const evidence = await withFrozenWorkspace({ container, git, repositoryGit, ownerId: request.phaseId,
+        revision: request.candidateRevision, signal: opts.abortSignal, run: async workspace => {
+          const { originalScene, correctedScene, artifactDigest, before } = await withInspectionEnvironment(workspace, async environment => {
+            const runner = createSandbox(cfg, workspace, environment, audit, plan.language, undefined, { privateStorage: true });
+            await runner.build(profile.manifestFile);
+            return comparePhaseGateInspection({ workspace, sandbox: runner, environment, candidate, request });
+          });
+          verifyPhaseGateComparison(candidate, request, { originalScene, correctedScene, artifactDigest });
+          const { actor } = await new RoleRegistry(domainRepository).ensureOperationActor(domainProject.id, 'judge.scenario');
+          const file = await confinedReplayPath(workspace, request.artifactPath);
+          if (!file) throw new Error('Frozen inspection artifact is missing.');
+          const reqPath = phaseDocForIteration('REQUIREMENT_ANALYSIS', plan.phaseId);
+          const frozenReq = reqPath && await confinedReplayPath(workspace, reqPath);
+          const verdict = await judgeRuntimeScenarioOutcome({ scenario: correctedScene.scenario, scene: correctedScene, before,
+            config: cfg.rules, container, router, recordReplay, audit, projectId: domainProject.id, phaseId: domainPhase.id,
+            actor: { actorId: actor.id, role: actor.roleId, roleVersion: actor.roleVersion, modelPool: actor.modelPool },
+            plannedScope: planContractFor(plan).phaseScope, requirementDigest: plan.requirementDigest, signal: opts.abortSignal,
+            frozenRequirements: reqPath && frozenReq ? frozenRequirementsFor(reqPath, await fsp.readFile(frozenReq, 'utf8')) : undefined,
+            acceptedContractChanges: await acceptedContractChanges(domainRepository, { projectId: domainProject.id, phaseId: domainPhase.id }),
+            artifacts: { snapshot: async () => [{ path: request.artifactPath, mtimeMs: (await fsp.stat(file)).mtimeMs }],
+              read: async (relative, limit) => relative === request.artifactPath ? scenarioArtifactText(await fsp.readFile(file), limit) : undefined },
+          });
+          if (!verdict.ok) throw new Error('Corrected inspection failed its original business expectation: ' + redactCredentialText(verdict.reason));
+          return { originalScene, correctedScene, artifactDigest, judgementEvidence: verdict.evidence.map(redactCredentialText) };
+        } });
+      await phaseGateCorrections.apply({ projectId: domainProject.id, phaseId: domainPhase.id, request, evidence });
+    }
     if (userChange) {
       const accepted = await changeRequestIntake.acceptUserChangeRequest({ ...userChange, correlationId: createObjectId() });
       if (accepted.status === 'accepted') {

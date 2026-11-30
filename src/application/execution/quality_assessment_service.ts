@@ -2,6 +2,7 @@ import { createObjectEnvelope } from '../../domain/objects/object_envelope.js';
 import type { Step } from '../../domain/steps/step.js';
 import type { Phase } from '../../domain/phases/phase.js';
 import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
+import type { PhaseGateExecution } from '../../domain/quality/phase_gate_execution.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import {
   KpiObservationSchema,
@@ -90,6 +91,7 @@ export class QualityAssessmentService {
     passed: boolean;
     evidence: readonly string[];
     findings?: readonly DeliveryGateFinding[];
+    phaseGateExecution?: PhaseGateExecution;
     now?: string;
   }): Promise<QualityAssessment> {
     const observedAt = input.now ?? new Date().toISOString();
@@ -108,6 +110,7 @@ export class QualityAssessmentService {
       gaps: findings.map((finding) => `${finding.category}: ${finding.summary}`),
       evidence: input.evidence,
       findings,
+      phaseGateExecution: input.phaseGateExecution,
     });
     await this.repository.insert(assessment, assessment.passed ? 'passed' : 'failed');
     return assessment;

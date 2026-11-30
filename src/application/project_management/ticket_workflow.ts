@@ -28,6 +28,7 @@ import {
   changeRequestHopKey,
   failureIdentityKey,
   isChangeRequestPropagationPending,
+  isDiagnosisWithdrawn,
   linkDuplicateBugs,
 } from '../../domain/tickets/ticket.js';
 import { ChangelistSchema, type Changelist } from '../../domain/evidence/evidence.js';
@@ -290,10 +291,9 @@ export class TicketWorkflow {
     if (sourceBug && sourceBug.type !== 'bug') {
       throw new Error(`Enhancement source ${sourceBug.id} is not a Bug`);
     }
-    const causationTicket = input.causationId
-      ? await this.ticketIfPresent(input.causationId)
-      : undefined;
-    const existing = (await this.list()).find((ticket): ticket is EnhancementTicket =>
+    const tickets = await this.list();
+    const causationTicket = tickets.find(ticket => ticket.id === input.causationId);
+    const existing = tickets.find((ticket): ticket is EnhancementTicket =>
       ticket.type === 'enhancement' &&
       ticket.state !== 'closed' &&
       ticket.state !== 'cancelled' &&
@@ -307,7 +307,11 @@ export class TicketWorkflow {
       ticket.sourceBugTicketId === input.sourceBugTicketId &&
       ticket.finding === input.finding,
     );
-    if (existing) return existing;
+    if (existing) {
+      const reporter = await this.prepareEnhancementReporter(existing, causationTicket, input.sourceStep, input.targetStep);
+      if (reporter.length) await this.repository.commit([...(input.routingObjects ?? []), ...reporter]);
+      return existing;
+    }
     const envelope = createObjectEnvelope({
       name: await this.nextName('ENH', input.targetStep.name.split('-')[0] ?? 'P'),
       objectType: 'ticket',
@@ -368,14 +372,54 @@ export class TicketWorkflow {
     const blockedSourceBug = sourceBug
       ? await this.blockers.prepare(sourceBug, enhancement.id, 'quality-gap')
       : undefined;
+    const reporter = await this.prepareEnhancementReporter(enhancement, causationTicket, input.sourceStep, input.targetStep);
     await this.repository.commit([
       ...(input.routingObjects ?? []),
       enhancement,
-      ...blockedStory,
-      ...(blockedParent ?? []),
-      ...(blockedSourceBug ?? []),
+      ...await mergeActorCapacityEdits(this.repository, [
+        ...blockedStory, ...(blockedParent ?? []), ...(blockedSourceBug ?? []), ...reporter,
+      ]),
     ]);
     return enhancement;
+  }
+
+  /** The Story that actually reported the gap yields to its upstream repair. Other callers have their own hand-off. */
+  private async prepareEnhancementReporter(
+    enhancement: EnhancementTicket, reporter: Ticket | undefined, source: Step, target: Step,
+  ): Promise<PersistedDomainObject[]> {
+    if (enhancement.solution || enhancement.changeRequestTicketIds.length ||
+        !['created', 'in_progress', 'reopened'].includes(enhancement.state) ||
+        reporter?.type !== 'story' || reporter.workKind !== 'v-model-step' ||
+        reporter.stepId !== source.id ||
+        reporter.phaseId !== enhancement.phaseId || reporter.projectId !== enhancement.projectId ||
+        source.id === target.id || source.phaseId !== target.phaseId || source.projectId !== target.projectId ||
+        (reporter.state !== 'in_progress' && !(reporter.state === 'pending' && reporter.pendingReason === 'quality-gap')) ||
+        reporter.blockedByTicketIds.includes(enhancement.id)) return [];
+    const steps = (await this.repository.list({ objectType: 'step', projectId: enhancement.projectId }))
+      .filter((object): object is Step => object.objectType === 'step' && object.phaseId === source.phaseId);
+    if (stepDependsOn(target, source.id, new Map(steps.map(step => [step.id, step])))) return [];
+    return this.blockers.prepareWorkIfLive(reporter, enhancement.id, 'quality-gap');
+  }
+
+  /** Recover the missing hand-off of an unstarted repair before an exhausted Story can be dispatched again. */
+  async restoreEnhancementReportingStories(phaseId: ObjectId): Promise<void> {
+    const state = new ProjectStateService(this.repository);
+    const phase = await state.requirePhase(phaseId);
+    const tickets = (await this.repository.list({ objectType: 'ticket', projectId: phase.projectId }))
+      .filter((object): object is Ticket => object.objectType === 'ticket' && object.phaseId === phaseId);
+    const storyIds = new Set(tickets.filter(ticket => ticket.type === 'story').map(ticket => ticket.id));
+    for (const ticket of tickets) {
+      if (ticket.type !== 'enhancement' || ticket.state !== 'created' || ticket.attempts !== 0 ||
+          !ticket.stepId || !ticket.source.causationId || !storyIds.has(ticket.source.causationId)) continue;
+      const reporter = await this.requireTicket(ticket.source.causationId);
+      if (reporter.blockedByTicketIds.includes(ticket.id)) continue;
+      const source = await state.requireStep(ticket.stepId);
+      const target = await state.requireStep(ticket.targetStepId);
+      const blocked = await this.prepareEnhancementReporter(ticket, reporter, source, target);
+      if (!blocked.length) continue;
+      const routing = reporter.state === 'in_progress' ? state.prepareCorrectiveRouting(source, target, 'quality-gap').objects : [];
+      await this.repository.commit([...routing, ...blocked]);
+    }
   }
 
   /**
@@ -519,7 +563,7 @@ export class TicketWorkflow {
   }
 
   async openChangeRequest(input: {
-    changeKind?: 'corrective' | 'work-correction' | 'contract-change';
+    changeKind?: Exclude<ChangeRequestTicket['changeKind'], 'dependency'>;
     creatorActorId: ObjectId;
     sourceTicketIds: ObjectId[];
     triggerStepId: ObjectId;
@@ -531,17 +575,25 @@ export class TicketWorkflow {
     implementationPlan: string[];
     verificationGate: string[];
     parentChangeRequestId?: ObjectId;
+    dependencyTicketIds?: ObjectId[];
+    restoredStageRecheck?: true;
     sourceKind?: TicketSource['kind'];
     sourceExternalId?: string;
     correlationId?: ObjectId;
   }): Promise<ChangeRequestTicket> {
     const changeKind = input.changeKind ?? 'corrective';
+    if (input.restoredStageRecheck && changeKind !== 'step-recheck') {
+      throw new Error('Only a Step recheck can restore missed verification');
+    }
     if (input.propagationStepIds.length === 0 || input.propagationStepIds[0] !== input.targetStepId) {
       throw new Error('Change Request propagation must start with its target Step');
     }
     const sourceTickets = await Promise.all(input.sourceTicketIds.map((id) => this.requireTicket(id)));
     const validSource = changeKind === 'corrective'
       ? (ticket: Ticket) => ticket.type === 'bug' || ticket.type === 'enhancement'
+      : changeKind === 'step-recheck'
+        ? (ticket: Ticket) => ticket.type === 'change-request' && ticket.state === 'closed' &&
+          ticket.stageClosure !== undefined && ticket.id === input.parentChangeRequestId
       : changeKind === 'work-correction'
         ? (ticket: Ticket) => ticket.type !== 'epic'
         : (ticket: Ticket) => ticket.type === 'story' || ticket.type === 'task';
@@ -558,7 +610,13 @@ export class TicketWorkflow {
       throw new Error('Change Request sources must belong to the same Project and Phase');
     }
     const target = await this.validateChangeRequestScope(input, source);
-    const parent = changeKind === 'contract-change' || changeKind === 'work-correction'
+    const state = new ProjectStateService(this.repository);
+    if (changeKind === 'step-recheck' && source.type === 'change-request' &&
+      (sources.length !== 1 || source.targetStepId !== input.sourceStepId ||
+        STEP_TYPE_ORDER[(await state.requireStep(input.sourceStepId)).type] >= STEP_TYPE_ORDER[target.type])) {
+      throw new Error('Step recheck must follow its accepted source delivery');
+    }
+    const parent = changeKind === 'contract-change' || changeKind === 'work-correction' || changeKind === 'step-recheck'
       ? source
       : source.parentTicketId
         ? await this.requireTicket(source.parentTicketId)
@@ -574,6 +632,21 @@ export class TicketWorkflow {
       parentChangeRequestId: input.parentChangeRequestId,
     });
     const tickets = await this.list();
+    const dependencies = [...new Set(input.dependencyTicketIds ?? [])];
+    for (const dependencyId of dependencies) {
+      const dependency = tickets.find(ticket => ticket.id === dependencyId);
+      if (changeKind === 'step-recheck' && source.type === 'change-request' && dependency?.type === 'bug' &&
+        source.sourceTicketIds.includes(dependency.id) &&
+        STEP_TYPE_ORDER[(await state.requireStep(dependency.verificationContract.verificationStepId)).type] < STEP_TYPE_ORDER[target.type]) {
+        continue;
+      }
+      if (dependency?.type !== 'change-request' || dependency.changeKind !== 'step-recheck' ||
+        dependency.projectId !== source.projectId || dependency.phaseId !== source.phaseId ||
+        dependency.parentChangeRequestId !== input.parentChangeRequestId ||
+        STEP_TYPE_ORDER[(await state.requireStep(dependency.targetStepId)).type] >= STEP_TYPE_ORDER[target.type]) {
+        throw new Error('Change Request replay dependency must be an earlier recheck of the same delivery');
+      }
+    }
     if (input.sourceExternalId && input.parentChangeRequestId) {
       const previous = tickets.find((ticket): ticket is ChangeRequestTicket => ticket.type === 'change-request' &&
         ticket.projectId === source.projectId && ticket.phaseId === source.phaseId &&
@@ -581,7 +654,8 @@ export class TicketWorkflow {
       if (previous) {
         if (previous.targetStepId !== input.targetStepId || previous.changeKind !== changeKind ||
           previous.creatorActorId !== input.creatorActorId || !sameIds(previous.sourceTicketIds, input.sourceTicketIds) ||
-          canonicalJson(previous.contractDelta) !== canonicalJson(input.contractDelta)) {
+          canonicalJson(previous.contractDelta) !== canonicalJson(input.contractDelta) ||
+          !sameIds(previous.dependencyTicketIds, dependencies)) {
           throw new Error('Change Request identity is already bound to a different contract');
         }
         return previous;
@@ -594,14 +668,14 @@ export class TicketWorkflow {
       ticket.changeKind === changeKind &&
       sameIds(ticket.sourceTicketIds, sources.map((candidate) => candidate.id)) &&
       ticket.parentChangeRequestId === input.parentChangeRequestId &&
-      (changeKind === 'work-correction'
+      (changeKind === 'work-correction' || changeKind === 'step-recheck'
         ? ticket.source.externalId === input.sourceExternalId
         : changeKind === 'corrective' ||
         (ticket.targetStepId === input.targetStepId &&
           ticket.contractDelta.summary === input.contractDelta.summary)),
     );
     if (sameSource) {
-      if (changeKind === 'corrective') {
+      if (changeKind === 'corrective' && sameSource.state !== 'rejected') {
         for (const candidate of correctiveSources) {
           if (candidate.state !== 'in_progress') continue;
           await this.repository.commit(await this.prepareSourceChangeRequest(candidate, sameSource));
@@ -611,7 +685,7 @@ export class TicketWorkflow {
       return await this.requireTicket(sameSource.id) as ChangeRequestTicket;
     }
     const sameHop = open.find((ticket) =>
-      ticket.changeKind === changeKind && ticket.state !== 'deliver' &&
+      ticket.changeKind === changeKind && ticket.state !== 'deliver' && ticket.state !== 'rejected' &&
       ticket.creatorActorId === input.creatorActorId &&
       changeRequestHopKey({
         sourceStepId: ticket.sourceStepId,
@@ -628,16 +702,22 @@ export class TicketWorkflow {
         input.propagationStepIds,
       );
     }
+    const phaseName = changeKind === 'step-recheck'
+      ? (await state.requirePhase(source.phaseId)).name
+      : parent.name.split('-')[0] ?? 'P';
     const envelope = createObjectEnvelope({
-      name: await this.nextName('CR', parent.name.split('-')[0] ?? 'P'),
+      name: await this.nextName('CR', phaseName),
       objectType: 'ticket',
       projectId: source.projectId,
     });
-    const workspaceBinding = inheritedWorkspaceBinding(source.workspaceBinding, envelope.createdAt);
+    const workspaceBinding = changeKind === 'step-recheck'
+      ? undefined
+      : inheritedWorkspaceBinding(source.workspaceBinding, envelope.createdAt);
     const request = TicketSchema.parse({
       ...envelope,
       type: 'change-request',
       changeKind,
+      restoredStageRecheck: input.restoredStageRecheck,
       phaseId: source.phaseId,
       // The CR works on its target Step, so it is routed to whoever owns that Step — not to the
       // role that happened to open it. A chain crosses roles by design.
@@ -649,8 +729,7 @@ export class TicketWorkflow {
       rootTicketId: source.rootTicketId,
       description: input.contractDelta.summary,
       acceptance: input.verificationGate,
-      /** Source linkage is causal, not a scheduling dependency: the source waits for this CR. */
-      dependencyTicketIds: [],
+      dependencyTicketIds: dependencies,
       relatedTicketIds: sources.map((candidate) => candidate.id),
       ...(workspaceBinding
         ? { workspaceBinding, workspaceBindingHistory: [workspaceBinding] }
@@ -814,6 +893,9 @@ export class TicketWorkflow {
 
   async setSolution(ticketId: ObjectId, solution: TicketSolution): Promise<Ticket> {
     let ticket = await this.requireTicket(ticketId);
+    if (ticket.state === 'rejected' || isDiagnosisWithdrawn(ticket)) {
+      throw new Error(`Ticket ${ticket.name} cannot accept a solution while its diagnosis is rejected or withdrawn`);
+    }
     if (ticket.state === 'created' || ticket.state === 'reopened') {
       ticket = await this.saveTransition(ticket, 'in_progress');
     } else if (ticket.state === 'pending') {
@@ -934,6 +1016,9 @@ export class TicketWorkflow {
     application?: ChangeRequestApplicationDecision;
   }): Promise<Changelist> {
     const ticket = await this.requireTicket(input.ticketId);
+    if (ticket.state === 'rejected' || isDiagnosisWithdrawn(ticket)) {
+      throw new Error(`Ticket ${ticket.name} cannot accept changes while its diagnosis is rejected or withdrawn`);
+    }
     if (input.verificationAssessmentId) {
       const assessment = await this.repository.read(input.verificationAssessmentId);
       if (
@@ -1041,6 +1126,16 @@ export class TicketWorkflow {
       return ticket;
     }
     await this.requirePassingStepAssessment(input.stepId, input.qualityAssessmentId, 'CR delivery requires its own passing assessment');
+    if (ticket.changeKind === 'step-recheck') {
+      const [step, assessment] = await Promise.all([
+        new ProjectStateService(this.repository).requireStep(input.stepId),
+        this.repository.read(input.qualityAssessmentId),
+      ]);
+      if (VERIFICATION_STEP_TYPES.some(type => type === step.type) &&
+        (assessment.objectType !== 'quality-assessment' || assessment.scope !== 'full-step')) {
+        throw new Error(`Required Step recheck ${step.name} must have a full passing verification assessment`);
+      }
+    }
     const change = await this.recordChange({ ...input, verificationAssessmentId: input.qualityAssessmentId });
     const actor = await this.processingActor(ticket);
     await this.setSolution(ticket.id, {
@@ -1220,8 +1315,14 @@ export class TicketWorkflow {
   ): Promise<Ticket> {
     let ticket = await this.requireTicket(ticketId);
     let stepDelivery: PersistedDomainObject[] = [];
+    if (isDiagnosisWithdrawn(ticket)) {
+      throw new Error(`Withdrawn Ticket ${ticket.name} cannot be closed as verified`);
+    }
     if (ticket.state === 'cancelled') {
       throw new Error(`Cancelled Ticket ${ticket.name} must be reopened before verified closure`);
+    }
+    if (ticket.state === 'rejected') {
+      throw new Error(`Rejected Ticket ${ticket.name} requires a diagnosis review disposition before it can close`);
     }
     const request = ticket.type === 'change-request' ? ticket : undefined;
     if (request && request.state !== 'closed') {
@@ -1347,6 +1448,7 @@ export class TicketWorkflow {
     const lastRepair = await this.lastChangelistOn(waiting, input.targetStep.id);
     const chainChanges = (await this.list()).filter((candidate): candidate is ChangeRequestTicket =>
       candidate.type === 'change-request' && candidate.sourceTicketIds.includes(waiting.id));
+    if (chainChanges.some(request => request.state === 'rejected')) return undefined;
     const downstreamChanges = await Promise.all(chainChanges.flatMap(request => request.changelistIds).map(id => this.repository.read(id)));
     const changedDownstream = downstreamChanges.some(change => change.objectType === 'changelist' && change.entries.length > 0 &&
       (!lastRepair || change.createdAt >= lastRepair.createdAt));
@@ -1663,7 +1765,7 @@ export class TicketWorkflow {
           : tickets.filter((hop): hop is ChangeRequestTicket =>
             hop.type === 'change-request' && hop.sourceTicketIds.includes(blocker.id));
         const unreachable = hops.some((hop) => {
-          if (hop.state === 'closed' || hop.state === 'cancelled') return false;
+          if (hop.state === 'closed' || hop.state === 'cancelled' || hop.state === 'rejected') return false;
           const target = steps.get(hop.targetStepId);
           return target !== undefined &&
             target.id !== ticket.stepId &&
@@ -1710,6 +1812,7 @@ export class TicketWorkflow {
       ticket.type === 'change-request' &&
       ticket.state !== 'closed' &&
       ticket.state !== 'cancelled' &&
+      ticket.state !== 'rejected' &&
       ticket.solution?.status === 'verified' &&
       ticket.applications.some((application) =>
         application.stepId === ticket.targetStepId && application.verificationAssessmentId) &&

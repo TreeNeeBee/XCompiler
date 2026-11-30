@@ -22,7 +22,7 @@ export const TicketReviewPayloadSchema = z.object({
   projectId: z.uuid(), phaseId: z.uuid(),
   subjectId: z.uuid(), candidateIdentity: z.string().min(1),
   evidence: z.array(z.object({ ref: z.string().min(1), content: z.string() }).strict()).min(1),
-  confirmationMode: z.literal('change-request-contradiction').optional(),
+  confirmationMode: z.enum(['change-request-contradiction', 'rejected-diagnosis-review', 'rejected-diagnosis-investigation']).optional(),
 }).strict();
 export type TicketReviewPayload = z.infer<typeof TicketReviewPayloadSchema>;
 export interface TicketReviewInput {
@@ -44,7 +44,12 @@ export function ticketReviewProtocol(kind: TicketReviewPayload['kind']) {
 export function buildTicketReviewMessages(payload: TicketReviewPayload): ChatMessage[] {
   const mode = payload.kind === 'problem-confirmation' ? payload.confirmationMode : undefined;
   const criteria = mode === 'change-request-contradiction'
-    ? ' Evaluate whether the original verification diagnosis or test contract is defective. Confirm as a Bug with an identified owner only when the supplied evidence supports that finding. A test that simulates the expected behavior does not establish that the product performs it. Dismiss an unsupported finding, or request additional evidence if executable verification could resolve it.' : '';
+    ? ' Evaluate whether the original verification diagnosis or test contract is defective. Confirm as a Bug with an identified owner only when the supplied evidence supports that finding. A test that simulates the expected behavior does not establish that the product performs it. Dismiss an unsupported finding, or request additional evidence if executable verification could resolve it.'
+    : mode === 'rejected-diagnosis-investigation'
+      ? ' You submitted this contradiction. Investigate the retained failure, fresh replay and PM evidence request. Decide whether the new evidence justifies your claim or the original diagnosis. Cite observed replay references. Use needs-evidence if neither is established. The original verifier will independently adjudicate.'
+    : mode === 'rejected-diagnosis-review'
+      ? ' Use the observed frozen-candidate replay. Confirm only if it disproves the original diagnosis, using ticketType "bug" and the supplied verification Step as targetStepId. Dismiss only if the replay establishes the original diagnosis. Cite executable replay evidence for either conclusion. If the evidence does not settle the diagnosis, use needs-evidence.'
+      : '';
   const template = payload.kind === 'ticket-propagation' ? PROPAGATION_TEMPLATE : TEMPLATE + criteria;
   return [{ role: 'system', content: template }, { role: 'user', content: JSON.stringify(TicketReviewPayloadSchema.parse(payload)) }];
 }

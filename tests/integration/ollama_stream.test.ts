@@ -256,6 +256,50 @@ describe('OllamaClient streaming', () => {
     }
   });
 
+  it.each([
+    { name: 'allows a 16-column Markdown separator', columns: 16, separatorCells: 16, accepts: true },
+    { name: 'allows a 44-column Markdown separator split into identical frames', columns: 44, separatorCells: 44, accepts: true },
+    { name: 'rejects an overlong Markdown separator', columns: 16, separatorCells: 17, accepts: false },
+  ])('streams Markdown separators through an Ollama write action ($name)', async ({ columns, separatorCells, accepts }) => {
+    const header = Array.from({ length: columns }, (_, index) => `Station ${index + 1}`).join(' | ');
+    const readings = Array.from({ length: columns }, (_, index) => String(index + 10)).join(' | ');
+    const notes = Array.from({ length: 40 }, (_, index) => `Observation ${index + 1} was recorded in the station log.`);
+    const separator = `|${' --- |'.repeat(separatorCells)}`;
+    const document = [...notes, '', `| ${header} |`, separator, `| ${readings} |`, '', 'Station observations complete.'].join('\n');
+    const payload = JSON.stringify({ actions: [{ tool: 'write_file', args: { path: 'stations.md', content: document } }], done: false });
+    const separatorStart = payload.indexOf(`\\n${separator}`) + 2;
+    const chunks = [
+      payload.slice(0, separatorStart - 1),
+      payload.slice(separatorStart - 1, separatorStart + 1),
+      ...Array<string>(separatorCells).fill(' --- |'),
+      payload.slice(separatorStart + separator.length),
+    ];
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      for (const content of chunks) {
+        res.write(`${JSON.stringify({ message: { role: 'assistant', content }, done: false })}\n`);
+      }
+      res.end(`${JSON.stringify({ done: true })}\n`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const client = new OllamaClient({ baseUrl: `http://127.0.0.1:${port}`, model: 'table-model', requestTimeoutMs: 5000 });
+      const received: string[] = [];
+      const response = client.chat([{ role: 'user', content: 'Write the station report.' }], {
+        responseFormat: 'json', onToken: (piece) => received.push(piece),
+      });
+      if (accepts) {
+        await expect(response).resolves.toBe(payload);
+      } else {
+        await expect(response).rejects.toThrow(/token loop/u);
+        expect(received.join('')).not.toContain('Station observations complete.');
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('times out while waiting for response headers', async () => {
     const server = createServer((_req, _res) => {
       // Accept the request but never send response headers. Watchdogs must cover

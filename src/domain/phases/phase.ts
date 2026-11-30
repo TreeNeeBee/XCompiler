@@ -4,6 +4,7 @@ import { ObjectEnvelopeSchema, reviseObjectEnvelope } from '../objects/object_en
 import { ObjectIdSchema } from '../identity/object_id.js';
 import { PendingReasonSchema } from '../workflow/pending_reason.js';
 import { DeliveryGateSchema, phaseDeliveryGate } from '../quality/delivery_gate.js';
+import { PhaseGateCorrectionSchema } from '../quality/phase_gate_execution.js';
 import { ProblemReviewSchema } from '../tickets/ticket_review.js';
 
 export const PHASE_STATES = [
@@ -47,6 +48,8 @@ export const PhaseSchema = ObjectEnvelopeSchema.extend({
   verificationGate: z.array(z.string().min(1)).min(1),
   /** Phase-level integrated delivery and live-scenario acceptance contract. */
   deliveryGate: DeliveryGateSchema.optional(),
+  /** Immutable approvals linking previous gate input and failure evidence to its correction. */
+  deliveryGateCorrections: z.array(PhaseGateCorrectionSchema).optional(),
   /**
    * The revision the Phase delivered: the milestone a later Phase's tests are judged against. Absent
    * for a Phase delivered before it was recorded, and for one not delivered yet.

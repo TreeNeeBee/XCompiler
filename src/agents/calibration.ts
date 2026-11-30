@@ -537,6 +537,7 @@ export function calibrateLanguageStepOwnership(
     language: Language;
     intent?: string;
     architectureModules?: ArchitectureModule[];
+    inspectors?: ReadonlySet<string>;
   },
 ): Step[] {
   const profile = getLanguageProfile(args.language);
@@ -569,7 +570,7 @@ export function calibrateLanguageStepOwnership(
     if (!sourcePhase) continue;
     const kept: string[] = [];
     for (const output of step.outputs) {
-      if (isExecutableTestPath(output, args.language)) {
+      if (isExecutableTestPath(output, args.language, args.inspectors)) {
         movedTests.push({ from: step, output, sourcePhase });
       } else {
         kept.push(output);
@@ -1033,8 +1034,12 @@ export function calibrateArchitectureStepMappings(
         .filter((owner): owner is string => Boolean(owner));
       dependsOn = dedup([...dependsOn, ...testedOwners]);
       const inputs = dedup([...ownedStep.inputs, ...testedModules.flatMap((module) => module.testPaths)]);
+      // Module cases are authored in HIGH_LEVEL_DESIGN. Keep the verifier's subtasks, and align
+      // their output declarations with the input ownership already established for these cases.
+      const moduleInputs = moduleTestPaths.filter(file => pathCoveredByOutputs(file, inputs));
+      const subTasks = ownedStep.subTasks?.map(task => removeSubtaskOutputs(task, moduleInputs));
       return withModuleSubTasks(
-        { ...ownedStep, dependsOn, inputs },
+        { ...ownedStep, dependsOn, inputs, subTasks },
         testedModules,
         'MODULE_TEST',
       );
@@ -1042,6 +1047,14 @@ export function calibrateArchitectureStepMappings(
 
     return { ...ownedStep, dependsOn };
   });
+}
+
+function removeSubtaskOutputs(task: StepSubtask, paths: readonly string[]): StepSubtask {
+  return {
+    ...task,
+    ...(task.outputs ? { outputs: task.outputs.filter(output => !paths.includes(output)) } : {}),
+    ...(task.subTasks ? { subTasks: task.subTasks.map(child => removeSubtaskOutputs(child, paths)) } : {}),
+  };
 }
 
 function dedupModules(modules: ArchitectureModule[]): ArchitectureModule[] {
@@ -1134,8 +1147,10 @@ function flattenSubTaskTexts(tasks: StepSubtask[]): string[] {
  * 在自己的隔离目录按风险补充测试、冻结并执行完整集合。若缺少 UNIT_TEST 宏 Step，
  * 则补充一个遵循相同门禁的验证 Step；基线测试文件仍由 CODE 阶段拥有。
  */
-export function calibratePlanCoverage(steps: Step[], language: Language = 'python', locale: Locale = 'en'): Step[] {
-  const withPairedTestAssets = ensurePairedTestAssets(steps, language, locale);
+export function calibratePlanCoverage(
+  steps: Step[], language: Language = 'python', locale: Locale = 'en', inspectors?: ReadonlySet<string>,
+): Step[] {
+  const withPairedTestAssets = ensurePairedTestAssets(steps, language, locale, inspectors);
   const stepById = new Map(withPairedTestAssets.map((s) => [s.id, s] as const));
   const codeExtensions = getLanguageProfile(language).codeExtensions;
   const isInitOnly = (s: Step): boolean => {
@@ -1202,7 +1217,7 @@ export function calibratePlanCoverage(steps: Step[], language: Language = 'pytho
       phase: 'UNIT_TEST',
     });
     const testOutputs = uncovered.map((codeStep) => {
-      const existing = codeStep.outputs.find((output) => isExecutableTestPath(output, language));
+      const existing = codeStep.outputs.find((output) => isExecutableTestPath(output, language, inspectors));
       if (existing) return existing;
       const testOutput = uniqueRunnableTestPath(codeStep, 'UNIT_TEST', language, usedPaths);
       usedPaths.add(testOutput);
@@ -1245,10 +1260,10 @@ export function calibratePlanCoverage(steps: Step[], language: Language = 'pytho
     };
   });
 
-  return ensurePairedTestAssets([...rewired, ...syntheticSteps], language, locale);
+  return ensurePairedTestAssets([...rewired, ...syntheticSteps], language, locale, inspectors);
 }
 
-function ensurePairedTestAssets(steps: Step[], language: Language, locale: Locale): Step[] {
+function ensurePairedTestAssets(steps: Step[], language: Language, locale: Locale, inspectors?: ReadonlySet<string>): Step[] {
   const out = steps.map((step) => ({
     ...step,
     inputs: dedup(step.inputs.filter((path) => !isRuntimeOwnedVerificationTestPath(path))),
@@ -1276,19 +1291,19 @@ function ensurePairedTestAssets(steps: Step[], language: Language, locale: Local
       if (sourceSteps.length === 0) continue;
 
       const movedFromTests = testSteps.flatMap((step) =>
-        step.outputs.filter((output) => isExecutableTestPath(output, language)),
+        step.outputs.filter((output) => isExecutableTestPath(output, language, inspectors)),
       );
       for (const testStep of testSteps) {
         testStep.outputs = testStep.outputs.filter(
-          (output) => !isExecutableTestPath(output, language),
+          (output) => !isExecutableTestPath(output, language, inspectors),
         );
       }
 
       const sourceAssets = sourceSteps.flatMap((step) =>
-        step.outputs.filter((output) => isExecutableTestPath(output, language)),
+        step.outputs.filter((output) => isExecutableTestPath(output, language, inspectors)),
       );
       const declaredInputs = testSteps.flatMap((step) =>
-        step.inputs.filter((input) => isExecutableTestPath(input, language)),
+        step.inputs.filter((input) => isExecutableTestPath(input, language, inspectors)),
       );
       let testAssets = dedup([...sourceAssets, ...movedFromTests, ...declaredInputs]);
       const owner = sourceSteps[0]!;

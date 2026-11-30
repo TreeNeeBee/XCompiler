@@ -4,6 +4,7 @@ import type { ObjectId } from '../../domain/identity/object_id.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import {
   TicketSchema,
+  isDiagnosisWithdrawn,
   sameFailureIdentity,
   workStepId,
   type BugTicket,
@@ -40,7 +41,7 @@ export class TicketRegistrationService {
   async register(ticketId: ObjectId): Promise<Ticket> {
     const ticket = await this.requireTicket(ticketId);
     if (ticket.registeredAt) {
-      if (ticket.type !== 'bug' || ticket.duplicateOfTicketId) return ticket;
+      if (ticket.type !== 'bug' || ticket.duplicateOfTicketId || isDiagnosisWithdrawn(ticket)) return ticket;
       return this.checkAndParkDuplicate(ticket, await this.projectManager(ticket.projectId));
     }
     const creator = await this.roles.require(ticket.creatorActorId);
@@ -286,6 +287,10 @@ export class TicketRegistrationService {
     } = {},
   ): Promise<{ ticket: Ticket; assignment: TicketAssignment }> {
     let ticket = await this.register(ticketId);
+    if (ticket.state === 'rejected') throw new Error(`Rejected Ticket ${ticket.name} is held by Project Manager for diagnosis review`);
+    if (isDiagnosisWithdrawn(ticket)) {
+      throw new Error(`Withdrawn Ticket ${ticket.name} cannot be assigned`);
+    }
     if (ticket.state === 'deliver' && !ticket.reporterActorId) throw new Error(`Ticket ${ticket.name} needs reporter migration before acceptance`);
     if (ticket.duplicateOfTicketId) {
       throw new Error(

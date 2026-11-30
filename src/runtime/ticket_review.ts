@@ -39,7 +39,7 @@ export async function readTicketReviewArtifacts(input: {
   filesAt(revision: string): Promise<string[]>;
   readAt(revision: string, file: string): Promise<string>;
 }) {
-  if (!/^[a-f0-9]{7,40}$/u.test(input.revision)) throw new Error('Review candidate must be a commit identity');
+  if (!/^(?:[a-f0-9]{7,40}|[a-f0-9]{64})$/u.test(input.revision)) throw new Error('Review candidate must be a commit identity');
   const paths = [...new Set(input.paths)];
   if (paths.some(file => !file || file.startsWith('/') || file.includes('\\') || file.includes('\0') || file.split('/').includes('..'))) {
     throw new Error('Review evidence paths must be project-relative');
@@ -150,18 +150,21 @@ export async function resolveRuntimeCrDiagnosisRetry(input: {
   const review = phase.problemReviews.find(item => item.id === owner.subjectId);
   const round = review?.rounds.at(-1);
   const source = review?.sourceTicketId && await repository.read(review.sourceTicketId);
+  const investigation = round?.investigation && !round.investigation.verdict ? round.investigation : undefined;
+  const reviewerId = investigation ? review?.rejection?.submittedByActorId : review?.reporterActorId;
   if (!review || review.origin !== 'change-request-contradiction' || !round || round.verdict ||
-    review.reporterActorId !== owner.actorId || !source || source.objectType !== 'ticket' ||
+    reviewerId !== owner.actorId || !source || source.objectType !== 'ticket' ||
     source.type !== 'change-request' || source.phaseId !== phaseId || source.state === 'closed' || source.state === 'cancelled' ||
     source.workspaceBinding?.revision !== review.candidateIdentity) throw unfinishedReview(requestId, 'diagnosis_retry_scope');
   const retries = new FileTicketReviewRetryStore(root, container.root);
   const visited = new Set<string>();
-  let current = round.requestId.toLowerCase();
+  const roundRequestId = investigation?.requestId ?? round.requestId;
+  let current = roundRequestId.toLowerCase();
   while (!visited.has(current)) {
     if (current === requestId.toLowerCase()) return review.id;
     visited.add(current);
     const previous = await inputs.read(current);
-    const receipt = previous && await retries.read(round.requestId, previous);
+    const receipt = previous && await retries.read(roundRequestId, previous);
     if (!receipt) break;
     current = receipt.retryRequestId;
   }
@@ -181,7 +184,7 @@ export async function judgeRuntimeTicketReview(input: TicketReviewInput & {
   const recovery = createRuntimeBusinessRequestRecovery(container, audit);
   const inputs = createRuntimeBusinessRequestInputs(container, audit);
   const root = container.state.abs('llm', 'business-inputs');
-  const diagnosis = payload.kind === 'problem-confirmation' && payload.confirmationMode === 'change-request-contradiction';
+  const diagnosis = payload.kind === 'problem-confirmation' && (payload.confirmationMode === 'change-request-contradiction' || payload.confirmationMode === 'rejected-diagnosis-review' || payload.confirmationMode === 'rejected-diagnosis-investigation');
   const retries = payload.kind === 'ticket-propagation' || diagnosis ? new FileTicketReviewRetryStore(root, container.root) : undefined;
   const requested = input.retryFailedRequestId?.toLowerCase();
   let logicalRequestId = deliveryRequestId;

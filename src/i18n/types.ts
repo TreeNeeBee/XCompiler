@@ -194,6 +194,7 @@ export interface Messages {
     optProjectFile: string;
     optChangeRequest: string;
     optRetryCrReview: string;
+    optPhaseGateCorrection: string;
     optRecheckCrDiagnosis: string;
     optRetryCrDiagnosis: string;
     optDebugWikiPath: string;

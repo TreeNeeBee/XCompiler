@@ -9,9 +9,9 @@ import {
 } from './execution_plan.js';
 import { DOC_NAMES, deliveryDocsForIteration, phaseDocForIteration, testPlanDocForIteration } from './document_contract.js';
 import { getLanguageContract } from './language_contract.js';
-import { analyzeArchitectureDemand, validateArchitectureContract } from './architecture_policy.js';
+import { analyzeArchitectureDemand, pathCoveredByOutputs, validateArchitectureContract } from './architecture_policy.js';
 import { stepTransitivelyDependsOn } from '../workflow/step_dependency.js';
-import { isExecutableTestPath } from '../quality/test_assets.js';
+import { isExecutableTestPath, planInspectorPaths } from '../quality/test_assets.js';
 
 export interface LintIssue {
   level: 'error' | 'warn';
@@ -31,6 +31,7 @@ export class PlanLintError extends Error {
 
 export function lintPlan(plan: Plan): LintIssue[] {
   const issues: LintIssue[] = [];
+  const inspectors = planInspectorPaths(plan);
   const ids = new Set<string>();
   const profile = getLanguageContract(plan.language);
 
@@ -55,6 +56,30 @@ export function lintPlan(plan: Plan): LintIssue[] {
   const iterationOrder = new Map(implementationPhases.map((phase, index) => [phase.id, index]));
   const stepIterationId = (step: Step): string => step.iterationId ?? 'P1';
   const stepIterationOrder = (step: Step): number => iterationOrder.get(stepIterationId(step)) ?? 0;
+
+  for (const inspector of inspectors) {
+    const owners = plan.steps.filter(step => pathCoveredByOutputs(inspector, step.outputs));
+    if (owners.length > 1 || (owners.length === 0 && plan.intent === 'greenfield' && plan.phaseId === 'P1')) {
+      issues.push({ level: 'error', message: `Declare exactly one Step output owner for Phase inspector ${inspector}.` });
+    }
+  }
+  for (const step of plan.steps) {
+    const siblingSteps = plan.steps.filter(other => other.id !== step.id && stepIterationId(other) === stepIterationId(step));
+    const tasks = [...(step.subTasks ?? [])];
+    while (tasks.length > 0) {
+      const task = tasks.pop()!;
+      tasks.push(...(task.subTasks ?? []));
+      for (const output of task.outputs ?? []) {
+        if (pathCoveredByOutputs(output, step.outputs)) continue;
+        const owner = siblingSteps.find(other => pathCoveredByOutputs(output, other.outputs));
+        if (owner) issues.push({
+          level: 'error',
+          stepId: step.id,
+          message: `Subtask ${task.id} declares ${output}, which belongs to Step ${owner.id}. Declare the output under its owning Step and consume it as an input here.`,
+        });
+      }
+    }
+  }
 
   for (const step of plan.steps) {
     const iterationId = stepIterationId(step);
@@ -262,7 +287,7 @@ export function lintPlan(plan: Plan): LintIssue[] {
   for (const s of plan.steps) {
     for (const out of s.outputs) {
       const isImplementationPath = out.startsWith('src/') && (profile.codeExtensions.some((e) => out.endsWith(e)) || out.endsWith('/'));
-      const isTestAsset = isExecutableTestPath(out, plan.language);
+      const isTestAsset = isExecutableTestPath(out, plan.language, inspectors);
       if (
         (DESIGN_PHASES.has(s.phase) && isImplementationPath) ||
         (TEST_PHASES.has(s.phase) && (isImplementationPath || isTestAsset))
@@ -342,7 +367,7 @@ export function lintPlan(plan: Plan): LintIssue[] {
       }
       const sourceTestAssets = dedup(
         sourceSteps.flatMap((step) =>
-          step.outputs.filter((output) => isExecutableTestPath(output, plan.language)),
+          step.outputs.filter((output) => isExecutableTestPath(output, plan.language, inspectors)),
         ),
       );
       if (sourceTestAssets.length === 0) {
@@ -370,7 +395,7 @@ export function lintPlan(plan: Plan): LintIssue[] {
         }
         for (const testStep of pairedTestSteps) {
           const ownedTestOutputs = testStep.outputs.filter((output) =>
-            isExecutableTestPath(output, plan.language),
+            isExecutableTestPath(output, plan.language, inspectors),
           );
           if (ownedTestOutputs.length > 0) {
             issues.push({

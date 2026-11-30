@@ -173,12 +173,17 @@ export class ExecutionTurnEnvelopeError extends Error {
   }
 }
 
+export interface ExecutionResponseIdentity {
+  logicalRequestId: string; providerAttemptId: string; responseRecordId: string;
+  provider: string; model: string; responseEvidenceDigest: string;
+}
+
 export interface ExecutionTurnRequestPort {
   readonly name: string;
   send(input: {
     payload: ExecutionTurnPayload; messages: readonly ChatMessage[]; options?: RuleBusinessChatOptions;
     validate: (text: string) => void | Promise<void>; onWindow?: (window: SkillOperationWindow) => void; signal?: AbortSignal;
-  }): Promise<{ text: string; provider: string }>;
+  }): Promise<{ text: string; provider: string; responseIdentity?: ExecutionResponseIdentity }>;
 }
 export type ExecutionTurnRequestPortFactory = (scope: ExecutionRequestScope) => ExecutionTurnRequestPort;
 

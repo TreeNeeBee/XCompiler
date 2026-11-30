@@ -33,6 +33,7 @@ import { bugContracts } from './helpers/ticket_fixtures.js';
 import { getLanguageProfile } from '../src/application/execution/language_support.js';
 import { computeIncrementalAllowedWrites, computeStepAllowedWrites } from '../src/application/execution/execution_context.js';
 import { earlierPhaseTestOwners } from '../src/application/execution/earlier_phase_test_owners.js';
+import { phaseDeliveryGate } from '../src/domain/quality/delivery_gate.js';
 import { ProjectGraphPersistenceService, materializeProjectGraph } from '../src/application/planning/project_graph_persistence_service.js';
 import { ProjectManagerIntakeService } from '../src/application/project_management/project_manager_intake.js';
 import { CorrectiveWorkflowService } from '../src/application/project_management/corrective_workflow_service.js';
@@ -93,6 +94,28 @@ describe('test assets an earlier Phase leaves to this one', () => {
 });
 
 describe('the Steps of earlier Phases, read from the repository', () => {
+  it('inherits the previous baseline cases while the inspector stays in its scenario', async () => {
+    const draft = twoPhasePlan();
+    const inspector = 'tests/tools/read_columns.py';
+    const moduleTest = 'tests/tools/reader_contract.py';
+    const gate = phaseDeliveryGate('P1');
+    gate.scenarios = [{ name: 'Read columns', operation: 'read', description: 'Read the generated report',
+      expected: 'Column headings match', environment: 'controlled', inspect: [
+        { command: 'python', args: [inspector] }, { command: 'python', args: [moduleTest] },
+      ] }];
+    draft.implementationPhases[0]!.deliveryGate = gate;
+    draft.steps.find(step => step.phase === 'REQUIREMENT_ANALYSIS')!.outputs.push(inspector);
+    draft.steps.find(step => step.phase === 'HIGH_LEVEL_DESIGN')!.outputs.push(moduleTest);
+    draft.steps.find(step => step.phase === 'MODULE_TEST')!.inputs.push(moduleTest);
+    const repository = new DomainObjectRepository(new Workspace(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-inherited-inspector-'))));
+    await repository.load();
+    const graph = materializeProjectGraph({ draft, topic: 'Export signals.', projectName: 'signals' });
+    await new ProjectGraphPersistenceService(repository).persistGraph(graph);
+    const earlier = await earlierPhaseTestOwners(repository, graph.phases[1]!.id);
+    expect(inheritedTestAssets('REQUIREMENT_ANALYSIS', earlier, 'python')).toEqual(['tests/test_functional_acceptance.py']);
+    expect(inheritedTestAssets('HIGH_LEVEL_DESIGN', earlier, 'python')).toContain(moduleTest);
+  });
+
   it('returns every Step before the Phase, and none for the first', async () => {
     const repository = new DomainObjectRepository(new Workspace(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-earlier-owners-'))));
     await repository.load();

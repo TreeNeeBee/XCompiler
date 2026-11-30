@@ -55,6 +55,7 @@ V-model behavior:
 - S5-S8 independently inspect the paired baseline, add risk-driven functional tests only in a verification-owned supplement namespace (a file there that is not a test is that Step's to repair once it runs, never a reason to stop it before), freeze the combined suite, and execute it with deterministic external data. No individual Step owns a privileged live-network escape hatch.
 - Each gate stores this contract structurally: `validationTypes` identifies deliverable, baseline, and supplemental-functional validation; `baselineExecutionPolicy` distinguishes initial pre-code deferral, required execution, and freeze-then-execute acceptance.
 - Incomplete or misaligned deliverables can open an `enhancement`. S5-S8 verification actors file Bugs for test or product failures. S1-S4 retain their own failures on the current Ticket and use a CR when another Step owns the correction. The Step addresses test runs that reached no verdict, such as a pytest usage error or a missing declared test file.
+- A verification Story waits for the upstream Enhancement it reports and releases its execution slot. Resuming a project restores a missing wait for an unstarted Enhancement from its recorded reporting Story and preserves the attempt count.
 - S5 enforces line, branch, and test-case pass coverage, measured by Runtime rather than reported by the model (Vitest V8 coverage for TypeScript, pytest-cov for Python, which every Python project's requirements include); S6 enforces interface and integration-scenario coverage; S7 enforces module and contract coverage; S8 enforces functional, requirement, and end-to-end coverage. Each plan can override thresholds and bounded `tolerance`.
 - Each Phase has its own `deliveryGate` for complete deliverables, integrated build/tests, and declared real-user scenarios. Runtime executes those cases with Replay disabled, captures the operation, command, environment, timestamp, exit status, timeout, and output tails, then submits each failure to PM as a non-Ticket problem report.
 - A delivered Phase is a release. Its delivered revision is recorded on the Phase and tagged in the generated project's local Git repository with an annotated tag: the n-th Phase is `v<n>.0.0`, and delivering it again after a reopening tags the next patch (`v<n>.0.1`, ...). Tags are never pushed. They restore the delivered code, not XCompiler's own Project state.
@@ -68,7 +69,7 @@ V-model behavior:
 - A verification failure in downstream CR work can open a linked Bug and block that CR pending correction. The Actor performing the CR's target Step is its reporter. A passing gate for that Step closes the CR on its recorded candidate. PM separately tracks whether the change needs to propagate downstream.
 - A repaired Bug waits for associated propagation, CRs and integration. Its original reporter then replays the recorded scope at its original Step. A full passing assessment is required. A Bug from the Phase delivery gate also replays that gate. A repeated original failure reopens the Bug. An independent failure gets a linked Bug, while the original retains passing case evidence and awaits a full passing verification.
 - PM compares independently filed Bugs before assignment and parks a structural duplicate against the earliest active Bug with the same target Step and failure identity. PM records the routing decision and resolves the duplicate once the original reaches a terminal state.
-- A Change Request carries the propagation scope decided when its chain opened, so a repair confined to the paired baseline tests reaches its verification Step directly instead of walking every Step between.
+- After a V-model rollback, Steps advance in order on the updated candidate. CRs carry changes to their owners. PM schedules gate rechecks for previously delivered Steps between those owners, and the paired verifier closes the corresponding development Step after it passes.
 - The PM application service owns Project/Phase/V-model advancement. It registers every Ticket, routes it to a registered role by capability, monitors state, records decisions, and caches a rebuildable project-status projection. Domain transition policies remain the final authority.
 - PM derives a serial queue from persisted Tickets. A Step can handle multiple Tickets. Ready Bug rechecks precede the ordinary work for their Step. Work that is blocked by Actor capacity waits while PM checks other ready work. Attempt budgets are used after dispatch. A framework exception during reporter verification retains the evidence on the original Bug and returns the slot and attempt.
 - The Assignment names the current processor. The reporter owns acceptance and closure. Each handoff appends an immutable trace event with the actor, role, reason, assignment, correlation, and causation.
@@ -181,6 +182,7 @@ xcompiler bootstrap -r path/to/XCompiler -i self_req.md --yes
 | `xcompiler run --debug-wiki-path <dir>` | Reuse and update a shared layered debug wiki path |
 | `xcompiler run --change-request <file>` | Open a contract change in the Phase in progress, then continue it |
 | `xcompiler run --retry-cr-review <request-id>` | Retry a proved model failure in the current CR propagation decision |
+| `xcompiler run --phase-gate-correction <json>` | Correct one inspection argument of the active Phase and rerun its gate |
 | `xcompiler run --recheck-cr-diagnosis <review-id>` | Collect candidate evidence and recheck a dismissed CR diagnosis once with its original verifier |
 | `xcompiler run --retry-cr-diagnosis <request-id>` | Retry a proven failed model request within the current CR diagnosis round |
 | `xcompiler load <name.xc>` | Load project config/progress and continue |
@@ -237,9 +239,33 @@ actor. A plain `run` restores an adopted propagation response by identity.
 
 ### Rechecking a dismissed CR diagnosis
 
-When an S1–S4 processor disputes the original failure diagnosis, the original verification reporter
-reviews the claim. New reviews include the immutable candidate's relevant contracts, implementation
-and test files; historical failures are identified separately from current execution evidence.
+A CR processor at any Step may submit executable evidence contradicting its original diagnosis.
+PM holds the CR as `rejected`. The original verifier reviews a replay against the frozen candidate.
+A supported diagnosis reopens the CR. An invalid diagnosis can withdraw its exclusive, unfulfilled
+work. The Phase waits for outstanding reviews. For a review awaiting evidence, use its ID with
+`--recheck-cr-diagnosis` to authorize one additional evidence round.
+
+### Correcting a Phase inspection argument
+
+Run `xcompiler run --phase-gate-correction correction.json --dry-run` to validate the request.
+Omit `--dry-run` to reproduce the failure at the frozen commit, compare both inspectors against
+the same generated artifact and have the scenario judge verify the original business expectation.
+Both inspections start with the same workspace and private sandbox cache. The replay must match
+the recorded digest of the named artifact, the other recorded file arguments and declared input files. If an older
+failed assessment lacks the artifact digest, rerun the original gate and reference the new failed
+assessment. Delivery still requires the complete revised Phase gate to pass.
+
+| JSON fields | Values |
+| --- | --- |
+| `phaseId`, `expectedPhaseRevision`, `expectedGateDigest` | Active Phase ID, integer revision and current `sha256:` gate digest |
+| `failedAssessmentId`, `candidateRevision`, `findingCode`, `scenarioName` | Failed assessment ID, its full Git commit, finding code and scenario name |
+| `inspectionIndex`, `argumentIndex`, `artifactPath` | Zero-based inspection index, index of the named option's **value** in `args`, and project-relative output path |
+| `previousValue`, `replacementValue`, `reason` | Original value, proposed value and justification as strings |
+
+PM records a withdrawn diagnosis on the cancelled tickets and retains its review evidence for
+attribution. Withdrawal earns no repair credit.
+
+### Historical diagnosis reviews
 
 For a dismissed first-round diagnosis, use the ID in the active Phase's `problemReviews`:
 `xcompiler run --recheck-cr-diagnosis <review-id>`. The CR must remain active and bound to that same
