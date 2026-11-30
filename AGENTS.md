@@ -95,6 +95,10 @@ This rule applies to repository-development work only.
 - Verify a heuristic against the case that motivated it before keeping it. A rule inferred from a
   defect but never run against that defect is unevidenced; if it does not catch its own motivating
   example, delete it rather than shipping a check that only appears to help.
+- For adjustable limits defined by production constants or configuration, including capacity, quantity, length, resource budgets, and retry counts, tests MUST reference the single source of truth to dynamically generate test inputs and expected results.
+- Tests MUST cover boundary conditions, including values below, at, and above the defined limits.
+- Tests MUST NOT duplicate or hardcode adjustable limits. However, tests MUST NOT reuse the production logic under test to calculate expected results.
+- For fixed external protocols, security constraints, or contractual requirements, independent contract tests MUST be maintained to prevent unintended changes from being silently accepted.
 
 ## Configuration And Security
 

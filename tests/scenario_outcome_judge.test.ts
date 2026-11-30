@@ -134,7 +134,7 @@ describe('scenario outcome judgement', () => {
         return { assessment: assessment('{"ok":true,"reason":"met"}') };
       },
       before: [{ path: 'unchanged.txt', mtimeMs: 7 }], scenario,
-      scene: { ...scene, stdoutTail: 's'.repeat(2_001), stderrTail: 'e'.repeat(2_001) },
+      scene: { ...scene, stdoutTail: 's'.repeat(4_001), stderrTail: 'e'.repeat(4_001) },
       artifacts: {
         snapshot: async () => [
           { path: 'unchanged.txt', mtimeMs: 7 }, { path: 'old.txt', mtimeMs: 1 },
@@ -144,8 +144,8 @@ describe('scenario outcome judgement', () => {
       },
     });
     expect(read.mock.calls).toEqual([['first.txt', 4_000], ['second.txt', 4_000], ['third.txt', 4_000]]);
-    expect(payload?.evidence[1]).toBe(`stdout:\n${'s'.repeat(2_000)}\n…(truncated)`);
-    expect(payload?.evidence[2]).toBe(`stderr:\n${'e'.repeat(2_000)}\n…(truncated)`);
+    expect(payload?.evidence[1]).toBe(`stdout:\n${'s'.repeat(4_000)}\n…(truncated)`);
+    expect(payload?.evidence[2]).toBe(`stderr:\n${'e'.repeat(4_000)}\n…(truncated)`);
     expect(payload?.evidence).toHaveLength(6);
     expect(payload?.evidence.join('\n')).not.toContain('old.txt');
     expect(payload?.evidence.join('\n')).not.toContain('unchanged.txt');
