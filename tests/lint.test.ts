@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { lintPlan, topoSort } from '../src/core/lint.js';
-import { PLAN_VERSION, PlanSchema, type Plan } from '../src/core/plan.js';
+import { lintPlan, topoSort } from '../src/domain/planning/plan_lint.js';
+import { PLAN_VERSION, PlanSchema, type Plan } from '../src/domain/planning/execution_plan.js';
 
 const baseDeliveryDocs = ['README.md', 'docs/quickstart.md', 'docs/08-functional-test.md'];
 
@@ -9,6 +9,7 @@ function makePlan(overrides: Partial<Plan> = {}): Plan {
     version: PLAN_VERSION,
     language: 'python',
     intent: 'greenfield',
+    phaseId: 'P1',
     projectType: 'application',
     requirementDigest: 'todo CLI app',
     complexityAssessment: {
@@ -46,7 +47,6 @@ function makePlan(overrides: Partial<Plan> = {}): Plan {
         title: 'collect requirements',
         description: 'd',
         systemPrompt: '本 Step 专属提示词：明确范围、输入、产出、验收与禁令。',
-        role: 'Planner',
         tools: [],
         inputs: [],
         outputs: [
@@ -65,7 +65,6 @@ function makePlan(overrides: Partial<Plan> = {}): Plan {
         title: 'design architecture and deps',
         description: 'd',
         systemPrompt: '本 Step 专属提示词：明确范围、输入、产出、验收与禁令。',
-        role: 'Architect',
         tools: [],
         inputs: ['docs/01-requirement-analysis.md'],
         outputs: [
@@ -84,7 +83,6 @@ function makePlan(overrides: Partial<Plan> = {}): Plan {
         title: 'plan tasks',
         description: 'd',
         systemPrompt: '本 Step 专属提示词：明确范围、输入、产出、验收与禁令。',
-        role: 'Planner',
         tools: [],
         inputs: ['docs/02-high-level-design.md'],
         outputs: [
@@ -103,7 +101,6 @@ function makePlan(overrides: Partial<Plan> = {}): Plan {
         title: 'implement core',
         description: 'd',
         systemPrompt: '本 Step 专属提示词：明确范围、输入、产出、验收与禁令。',
-        role: 'Coder',
         tools: ['write_file', 'apply_patch'],
         inputs: ['docs/02-high-level-design.md', 'docs/03-detailed-design.md'],
         outputs: ['src/app.py', 'docs/tests/unit-test-plan.md', 'tests/test_app.py'],
@@ -118,7 +115,6 @@ function makePlan(overrides: Partial<Plan> = {}): Plan {
         title: 'unit test core',
         description: 'd',
         systemPrompt: '本 Step 专属提示词：明确范围、输入、产出、验收与禁令。',
-        role: 'Tester',
         tools: ['run_tests'],
         inputs: ['src/app.py', 'tests/test_app.py'],
         outputs: ['docs/05-unit-test.md'],
@@ -133,7 +129,6 @@ function makePlan(overrides: Partial<Plan> = {}): Plan {
         title: 'integration test core',
         description: 'd',
         systemPrompt: '本 Step 专属提示词：明确范围、输入、产出、验收与禁令。',
-        role: 'Tester',
         tools: ['run_tests'],
         inputs: ['src/app.py', 'tests/test_integration.py'],
         outputs: ['docs/06-integration-test.md'],
@@ -148,7 +143,6 @@ function makePlan(overrides: Partial<Plan> = {}): Plan {
         title: 'module test core',
         description: 'd',
         systemPrompt: '本 Step 专属提示词：明确范围、输入、产出、验收与禁令。',
-        role: 'Tester',
         tools: ['run_tests'],
         inputs: ['src/app.py', 'tests/test_module.py'],
         outputs: ['docs/07-module-test.md'],
@@ -163,7 +157,6 @@ function makePlan(overrides: Partial<Plan> = {}): Plan {
         title: 'functional validation',
         description: 'd',
         systemPrompt: '本 Step 专属提示词：明确范围、输入、产出、验收与禁令。',
-        role: 'Tester',
         tools: ['run_program'],
         inputs: ['docs/01-requirement-analysis.md', 'src/app.py', 'tests/test_functional.py'],
         outputs: [...baseDeliveryDocs],
@@ -254,10 +247,9 @@ describe('lintPlan', () => {
   });
 
   it('requires planning complexity and implementation phase metadata', () => {
-    const plan = makePlan();
-    delete plan.complexityAssessment;
-    delete plan.implementationPhases;
-    const errs = lintPlan(plan).filter((i) => i.level === 'error');
+    // Required metadata absent, as in a draft that never went through the schema: lint must say so.
+    const { complexityAssessment: _complexity, implementationPhases: _phases, ...plan } = makePlan();
+    const errs = lintPlan(plan as Plan).filter((i) => i.level === 'error');
     expect(errs.some((e) => e.message.includes('complexityAssessment'))).toBe(true);
     expect(errs.some((e) => e.message.includes('implementationPhases'))).toBe(true);
   });
@@ -457,5 +449,29 @@ describe('topoSort', () => {
     const plan = makePlan();
     plan.steps[0]!.dependsOn = ['S005'];
     expect(() => topoSort(plan.steps)).toThrow();
+  });
+});
+
+// Delivery now promotes a later Phase's README to the root, and new plans ask for it. A plan made before
+// that still has to load: lint keeps requiring only the documents it always required.
+describe('a later Phase\'s delivery documents', () => {
+  const p2Plan = async (outputs: string[]) => {
+    const { iterationPlan } = await import('./support/two_phase_plan.js');
+    const plan = iterationPlan('P2');
+    plan.steps = plan.steps.map((step) => step.phase === 'FUNCTIONAL_TEST' ? { ...step, outputs } : step);
+    return plan;
+  };
+  const delivery = (issues: ReturnType<typeof lintPlan>) =>
+    issues.filter((issue) => issue.message.startsWith('FUNCTIONAL_TEST step outputs must include'));
+
+  it('does not require the README that delivery promotes', async () => {
+    const plan = await p2Plan(['docs/iterations/P2/08-functional-test.md', 'docs/iterations/P2/quickstart.md']);
+    expect(delivery(lintPlan(plan))).toEqual([]);
+  });
+
+  it('still requires the documents it always required', async () => {
+    const plan = await p2Plan(['docs/iterations/P2/08-functional-test.md']);
+    expect(delivery(lintPlan(plan)).map((issue) => issue.message))
+      .toEqual(['FUNCTIONAL_TEST step outputs must include docs/iterations/P2/quickstart.md']);
   });
 });

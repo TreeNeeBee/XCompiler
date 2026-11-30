@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -25,6 +26,7 @@ const catalogs = {
     'package.cjs_build': ([entry]) => `==> [1/4] Build CJS bundle -> ${entry}`,
     'package.entry_missing': ([entry]) => `ERROR: ${entry} was not generated; inspect tsup.pkg.config.ts`,
     'package.pkg_missing': ([value]) => `ERROR: packaging tool not found at ${value}; run npm ci or npm install first`,
+    'package.required_asset_missing': ([value]) => `ERROR: required release resource is missing: ${value}`,
     'package.cross_compile': () => '==> [2/4] Cross-platform compilation with @yao-pkg/pkg',
     'package.target': ([target]) => `  -> ${target}`,
     'package.target_failed': ([target]) => `ERROR: failed to build target ${target}; no partial artifact was retained`,
@@ -33,7 +35,8 @@ const catalogs = {
     'package.unsigned': () => 'ERROR: ldid is unavailable and automatic download failed; refusing to release an unsigned macOS binary.',
     'package.codesign_hint': ([exe]) => `          Before first run on macOS execute: codesign --sign - ${exe}`,
     'package.codesign_missing': () => 'ERROR: macOS system codesign utility was not found',
-    'package.smoke_failed': ([binary]) => `ERROR: packaged executable failed to start: ${binary}`,
+    'package.signing_failed': ([binary]) => `ERROR: signing or signature verification failed for ${binary}`,
+    'package.smoke_failed': ([binary, option]) => `ERROR: packaged executable failed its ${option} check: ${binary}`,
     'package.smoke_version_mismatch': ([expected, actual]) => `ERROR: packaged version mismatch: expected ${expected}, got ${actual}`,
     'package.smoke_passed': ([target, version]) => `    Native smoke test passed: ${target} v${version}`,
     'package.host_unsupported': ([os, arch]) => `ERROR: unsupported native packaging host: ${os}/${arch}; specify an explicit target`,
@@ -43,6 +46,9 @@ const catalogs = {
     'package.zip_missing': ([dir]) => `ERROR: zip command not found; cannot create the release archive for ${dir}/`,
     'package.created': ([file]) => `  -> ${file}`,
     'package.checksum': () => '==> [4/4] Generate SHA-256 checksums',
+    'package.artifact_not_reused': ([name]) => `  -- excluded ${name}: the previous artifact or checksum is incomplete or invalid`,
+    'package.output_locked': ([lock]) => `ERROR: another packaging run holds ${lock}`,
+    'package.restore_failed': ([backup]) => `ERROR: previous output could not be restored; it is still at ${backup}`,
     'package.checksum_tool_missing': () => 'ERROR: neither sha256sum nor shasum is available',
     'package.no_archives': () => 'ERROR: no release archives were generated',
     'package.complete': ([root]) => `✔ Packaging complete. Artifacts: ${root}/`,
@@ -68,6 +74,7 @@ const catalogs = {
     'package.cjs_build': ([entry]) => `==> [1/4] 生成 CJS 单文件 -> ${entry}`,
     'package.entry_missing': ([entry]) => `错误：未生成 ${entry}；请检查 tsup.pkg.config.ts`,
     'package.pkg_missing': ([value]) => `错误：未找到打包工具 ${value}；请先运行 npm ci 或 npm install`,
+    'package.required_asset_missing': ([value]) => `错误：缺少必需的发布资源：${value}`,
     'package.cross_compile': () => '==> [2/4] 使用 @yao-pkg/pkg 跨平台编译',
     'package.target': ([target]) => `  -> ${target}`,
     'package.target_failed': ([target]) => `错误：目标 ${target} 构建失败；未保留不完整产物`,
@@ -76,7 +83,8 @@ const catalogs = {
     'package.unsigned': () => '错误：ldid 不可用且自动下载失败；拒绝发布未签名的 macOS 二进制。',
     'package.codesign_hint': ([exe]) => `          首次运行前请在 macOS 执行：codesign --sign - ${exe}`,
     'package.codesign_missing': () => '错误：未找到 macOS 系统 codesign 工具',
-    'package.smoke_failed': ([binary]) => `错误：打包后的可执行程序无法启动：${binary}`,
+    'package.signing_failed': ([binary]) => `错误：签名或验签失败：${binary}`,
+    'package.smoke_failed': ([binary, option]) => `错误：打包后的可执行程序未通过 ${option} 检查：${binary}`,
     'package.smoke_version_mismatch': ([expected, actual]) => `错误：打包版本不一致：期望 ${expected}，实际 ${actual}`,
     'package.smoke_passed': ([target, version]) => `    原生包冒烟验证通过：${target} v${version}`,
     'package.host_unsupported': ([os, arch]) => `错误：不支持当前宿主机原生打包：${os}/${arch}；请显式指定目标`,
@@ -86,6 +94,9 @@ const catalogs = {
     'package.zip_missing': ([dir]) => `错误：未找到 zip 命令，无法为 ${dir}/ 生成发布压缩包`,
     'package.created': ([file]) => `  -> ${file}`,
     'package.checksum': () => '==> [4/4] 生成 SHA-256 校验和',
+    'package.artifact_not_reused': ([name]) => `  -- 已跳过 ${name}：旧产物或校验和不完整或无效`,
+    'package.output_locked': ([lock]) => `错误：打包目录被另一打包进程锁定：${lock}`,
+    'package.restore_failed': ([backup]) => `错误：无法恢复旧产物，旧产物仍位于 ${backup}`,
     'package.checksum_tool_missing': () => '错误：未找到 sha256sum 或 shasum 工具',
     'package.no_archives': () => '错误：未生成任何发布压缩包',
     'package.complete': ([root]) => `✔ 打包完成。产物位于 ${root}/`,
@@ -98,6 +109,8 @@ export function scriptMessage(id, ...args) {
   return renderer(args);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+// Node resolves symlinks for the main module, so compare real paths: a script reached through a
+// symlinked directory (macOS /var -> /private/var) must still print its message.
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(path.resolve(process.argv[1]))) {
   console.log(scriptMessage(process.argv[2], ...process.argv.slice(3)));
 }

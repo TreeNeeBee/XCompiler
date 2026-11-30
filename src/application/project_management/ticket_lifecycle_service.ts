@@ -5,6 +5,7 @@ import {
   TicketSchema,
   transitionTicketPath,
   type Ticket,
+  type TicketRejectionAction,
   type TicketState,
 } from '../../domain/tickets/ticket.js';
 import type { PendingReason } from '../../domain/workflow/pending_reason.js';
@@ -20,6 +21,7 @@ import { TicketTraceService } from './ticket_trace_service.js';
 import { TicketDistillationService } from '../context/ticket_distillation_service.js';
 import type { TicketTraceAppendInput } from './ticket_trace_service.js';
 import { createDomainEvent } from '../observability/domain_event_factory.js';
+import { TicketModelFeedbackService } from './ticket_model_feedback.js';
 
 export interface TicketTransitionInput {
   initiatorActorId?: ObjectId;
@@ -28,6 +30,7 @@ export interface TicketTransitionInput {
   reason?: string;
   evidenceRefs?: string[];
   beforeTrace?: TicketTraceAppendInput[];
+  rejection?: TicketRejectionAction;
 }
 
 export interface PreparedTicketTransition {
@@ -58,13 +61,14 @@ export class TicketLifecycleService {
     ticketOrId: Ticket | ObjectId,
     path: readonly TicketState[],
     input: TicketTransitionInput = {},
+    relatedObjects: readonly PersistedDomainObject[] = [],
   ): Promise<Ticket> {
     const prepared = await this.prepareTransitionPath(ticketOrId, path, input);
     // Distilled before the closure commits, not after: if the Step Context write fails, nothing has
     // moved and the caller can retry. Distilling afterwards would leave a closed Ticket whose
     // knowledge was lost with no transition left to re-run.
     if (prepared.ticket.state === 'closed') await this.distillation.distil(prepared.ticket);
-    await this.repository.commit(prepared.objects);
+    await this.repository.commit([...prepared.objects, ...relatedObjects]);
     return prepared.ticket;
   }
 
@@ -99,9 +103,17 @@ export class TicketLifecycleService {
     }
     const initiatorId = input.initiatorActorId ?? assignment?.assigneeActorId ?? ticket.creatorActorId;
     const initiator = await this.roles.require(initiatorId);
+    if (input.rejection) {
+      const project = await this.repository.read(ticket.projectId);
+      if (project.objectType !== 'project' || input.initiatorActorId !== project.pmActorId ||
+          initiator.roleId !== 'project-manager' || initiator.state !== 'active' || initiator.projectId !== ticket.projectId) {
+        throw new Error(`Only the registered Project Manager can adjudicate Ticket ${ticket.name}'s diagnosis review`);
+      }
+    }
     const now = new Date().toISOString();
     const transitioned = transitionTicketPath(ticket, path, {
       pendingReason: input.pendingReason,
+      rejection: input.rejection,
       now,
     });
     const finalState = path.at(-1)!;
@@ -112,7 +124,7 @@ export class TicketLifecycleService {
       const trace: TicketTraceAppendInput = {
         eventType: traceEventForTransition(fromState, toState),
         initiatorActorId: initiator.id,
-        initiatorRole: initiator.role,
+        initiatorRole: initiator.roleId,
         assignmentId: assignment?.id,
         fromOwnerActorId: assignment?.assigneeActorId,
         toOwnerActorId: isFinal && assignmentNext ? undefined : assignment?.assigneeActorId,
@@ -163,6 +175,7 @@ export class TicketLifecycleService {
         transitionPath: path,
         ownerActorId: assignment?.assigneeActorId,
         reasonCode: input.reasonCode,
+        ...(input.rejection ? { diagnosisReviewId: input.rejection.reviewId, diagnosisAction: input.rejection.action } : {}),
       },
       phaseId: ticket.phaseId,
       stepId: ticket.stepId,
@@ -172,6 +185,9 @@ export class TicketLifecycleService {
       objectRevision: updatedTicket.revision,
       now,
     }));
+    if (ticket.state !== 'closed' && finalState === 'closed' && input.reasonCode === 'ticket.verified_close') {
+      objects.push(...await new TicketModelFeedbackService(this.repository).closure(updatedTicket));
+    }
     return { ticket: updatedTicket, objects };
   }
 
@@ -191,9 +207,11 @@ export class TicketLifecycleService {
 function traceEventForTransition(from: TicketState, to: TicketState): TicketTraceEventType {
   if (to === 'in_progress') return from === 'pending' || from === 'reopened' ? 'resumed' : 'started';
   if (to === 'pending') return 'pending';
+  if (to === 'deliver') return 'handed_off';
   if (to === 'resolved') return 'resolved';
   if (to === 'closed') return 'closed';
   if (to === 'reopened') return 'reopened';
+  if (to === 'rejected') return 'rejected';
   if (to === 'cancelled') return 'cancelled';
   return 'correction';
 }
@@ -256,8 +274,9 @@ function reconcileActorCapacity(
 function assignmentStateForTicket(
   next: TicketState,
   assignment: TicketAssignment | undefined,
-): 'completed' | 'cancelled' | undefined {
+): 'completed' | 'released' | 'cancelled' | undefined {
   if (!assignment || assignment.state !== 'accepted') return undefined;
+  if (next === 'rejected') return 'released';
   if (next === 'closed') return 'completed';
   if (next === 'cancelled') return 'cancelled';
   return undefined;

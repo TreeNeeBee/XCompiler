@@ -1,5 +1,7 @@
+import { stripVTControlCharacters } from 'node:util';
+import { redactCredentialText } from '../../audit/audit.js';
 import type { ObjectId } from '../../domain/identity/object_id.js';
-import { stepContextFingerprint, xcompilerBuildId } from '../../core/build_identity.js';
+import { stepContextFingerprint, xcompilerBuildId } from '../identity/build_identity.js';
 import { reviseObjectEnvelope } from '../../domain/objects/object_envelope.js';
 import type { Checkpoint } from '../../domain/evidence/evidence.js';
 import type { Phase } from '../../domain/phases/phase.js';
@@ -11,6 +13,8 @@ import {
 } from '../../domain/steps/step.js';
 import {
   isActiveTicket,
+  isChangeRequestPropagationPending,
+  workStepId,
   TicketSchema,
   type BugTicket,
   type ChangeRequestApplicationDecision,
@@ -25,6 +29,7 @@ import {
 import type { Changelist } from '../../domain/evidence/evidence.js';
 import type { PendingReason } from '../../domain/workflow/pending_reason.js';
 import { TicketWorkflow } from './ticket_workflow.js';
+import { releaseCapacityFor } from './ticket_lifecycle_service.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import { evaluateAttemptExtension } from '../../domain/tickets/retry_policy.js';
 import { TicketRegistrationService } from './ticket_registration_service.js';
@@ -34,14 +39,16 @@ import { createDomainEvent } from '../observability/domain_event_factory.js';
 import { DomainAuditTrail } from '../observability/domain_audit_trail.js';
 import type { AttemptFailure } from '../execution/failure_classification.js';
 import type { TestOutcome } from '../execution/test_outcome.js';
-import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
-import { buildDebugBrief, buildFailureSignature } from '../../core/debug_brief.js';
+import { latestChangeRequestRejection } from '../execution/ticket_prompt_context.js';
+import { buildDebugBrief, buildFailureSignature } from '../execution/debug_brief.js';
 import { WorkScheduler, workModeFor, type ScheduledWork } from './work_scheduler.js';
 import { CorrectiveWorkflowService } from './corrective_workflow_service.js';
+import { TicketAcceptanceService, type TicketAcceptanceOptions } from './ticket_acceptance_service.js';
 import {
   ProjectManagerIntakeService,
   type ProjectManagerProblemIntake,
 } from './project_manager_intake.js';
+import { isOpenRejection, type RejectedDiagnosisService } from './rejected_diagnosis_service.js';
 
 export type { ScheduledWork, WorkMode } from './work_scheduler.js';
 
@@ -64,15 +71,19 @@ export class ProjectController {
      * ChangeSet has merged, so nothing more will be written, and delivery has not closed, so what
      * this produces is part of the delivered record rather than a change made to it afterwards.
      */
-    private readonly hooks: { onStepsClosed?: (phaseId: ObjectId) => Promise<void> } = {},
+    private readonly hooks: {
+      onStepsClosed?: (phaseId: ObjectId) => Promise<void>;
+      /** The revision the Phase delivers, read once its last delivery artifact is committed. */
+      deliveredRevision?: (phaseId: ObjectId) => Promise<string | undefined>;
+    } & TicketAcceptanceOptions = {},
   ) {
     this.tickets = new TicketWorkflow(repository);
     this.registration = new TicketRegistrationService(repository);
     this.state = new ProjectStateService(repository);
     this.governance = new GovernanceService(repository);
     this.scheduler = new WorkScheduler(repository);
-    this.corrective = new CorrectiveWorkflowService(repository);
-    this.intake = new ProjectManagerIntakeService(repository);
+    this.corrective = new CorrectiveWorkflowService(repository, hooks);
+    this.intake = new ProjectManagerIntakeService(repository, hooks);
     this.traces = new DomainAuditTrail(repository);
   }
 
@@ -84,17 +95,34 @@ export class ProjectController {
     return this.scheduler.resume(phaseId);
   }
 
-  async reconcilePhaseDeliveryBugs(
-    phaseId: ObjectId,
-    findings: readonly Pick<DeliveryGateFinding, 'code' | 'target'>[],
-    phaseGateAssessmentId: ObjectId,
-  ): Promise<ObjectId[]> {
-    return this.tickets.reconcilePhaseDeliveryBugs(phaseId, findings, phaseGateAssessmentId);
+  async resumeAcceptance(ticketId: ObjectId) {
+    return this.corrective.resumeAcceptance(ticketId);
+  }
+
+  async resumePropagation(ticketId: ObjectId): Promise<void> {
+    await this.corrective.resumePropagation(ticketId);
+  }
+
+  async restoreMissingStageRechecks(phaseId: ObjectId, resumeOnly = false): Promise<boolean> {
+    return new TicketAcceptanceService(this.repository).restoreMissingStageRechecks(phaseId, resumeOnly);
+  }
+
+  async resumeProblemConfirmations(phaseId: ObjectId) {
+    await this.intake.resume(phaseId);
+  }
+
+  async recheckDiagnosis(phaseId: ObjectId, reviewId: string) {
+    await this.intake.recheckDiagnosis(phaseId, reviewId);
+  }
+
+  async verifyDeliveredBug(input: Parameters<CorrectiveWorkflowService['verifyDeliveredBug']>[0]) {
+    return this.corrective.verifyDeliveredBug(input);
   }
 
   async start(work: ScheduledWork): Promise<ScheduledWork> {
     const mode = workModeFor(work.ticket);
     let ticket = await this.requireTicket(work.ticket.id);
+    if (ticket.state === 'rejected') throw new Error(`Ticket ${ticket.name} is under PM diagnosis review`);
     if (ticket.attempts >= ticket.maxAttempts) {
       ticket = await this.extendConvergingTicket(ticket);
     }
@@ -127,12 +155,19 @@ export class ProjectController {
   }
 
   private async extendConvergingTicket(ticket: Ticket): Promise<Ticket> {
+    // The verdict already belongs to a durable, request-bound delivery. It explains the stop but
+    // lacks a stable issue identity for the recurrence policy.
+    const rejection = ticket.type === 'change-request'
+      ? latestChangeRequestRejection(ticket, ticket.targetStepId)
+      : undefined;
     const evidence: Array<{
       signature?: string;
       category?: string;
       toolchainBuildId?: string;
       stepContextFingerprint?: string;
     }> = [];
+    // What each recorded failure was, by signature, so a refusal can name the one that recurred.
+    const failureBySignature = new Map<string, { code?: string; reason: string }>();
     const recordedAttemptNumbers = new Set<number>();
     for (const logId of ticket.logIds) {
       const object = await this.repository.read(logId);
@@ -145,6 +180,14 @@ export class ProjectController {
         recordedAttemptNumbers.add(object.data.attempt);
       }
       if (object.level !== 'error') continue;
+      if (typeof object.data.failureSignature === 'string') {
+        const structured = object.data.structuredFailure;
+        const code = typeof structured === 'object' && structured !== null &&
+          typeof (structured as { code?: unknown }).code === 'string'
+          ? (structured as { code: string }).code
+          : undefined;
+        failureBySignature.set(object.data.failureSignature, { code, reason: object.message });
+      }
       evidence.push({
         signature: typeof object.data.failureSignature === 'string'
           ? object.data.failureSignature
@@ -169,6 +212,7 @@ export class ProjectController {
     if (
       evidence.length === 0 &&
       ticket.type === 'change-request' &&
+      !rejection &&
       ticket.applications.length === 0 &&
       ticket.attempts > 0 &&
       recordedAttemptNumbers.size >= ticket.maxAttempts
@@ -179,15 +223,27 @@ export class ProjectController {
         throw new Error('Change Request type changed while recording its missing attempt outcome');
       }
     }
-    const stepForContext = ticket.stepId ? await this.requireStep(ticket.stepId) : undefined;
+    const executionStepId = workStepId(ticket);
+    const stepForContext = executionStepId ? await this.requireStep(executionStepId) : undefined;
     const decision = evaluateAttemptExtension(
       evidence,
       xcompilerBuildId(),
       stepForContext ? stepContextFingerprint(stepForContext) : undefined,
     );
     if (!decision.extend) {
+      // "The same failure" names nothing the reader can act on; say which one it was.
+      const recurring = decision.recurringSignature ? failureBySignature.get(decision.recurringSignature) : undefined;
+      const recurringDetail = recurring
+        ? ` — ${recurring.code ? `${recurring.code}: ` : ''}${recurring.reason.split('\n')[0]!.slice(0, 300)}`
+        : '';
+      let detail = `${decision.reason}${recurringDetail}`;
+      if (rejection) {
+        const reason = redactCredentialText(stripVTControlCharacters(rejection.reason)).replace(/\s+/gu, ' ').trim();
+        const reporterDetail = `reporter verdict ${rejection.decision} (${rejection.deliveryRequestId}): ${reason}`;
+        detail = evidence.length === 0 ? reporterDetail : `${detail} — ${reporterDetail}`;
+      }
       throw new Error(
-        `Ticket ${ticket.name} stopped after ${ticket.attempts} attempts: ${decision.reason}`,
+        `Ticket ${ticket.name} stopped after ${ticket.attempts} attempts: ${detail}`,
       );
     }
     const project = await this.requireProject(ticket.projectId);
@@ -295,11 +351,23 @@ export class ProjectController {
     );
   }
 
+  async deferFrameworkExecutionFailure(work: ScheduledWork, reason: string): Promise<void> {
+    await this.deferNonProjectAttempt(work, 'interrupted', `XCompiler interrupted verification: ${reason}`);
+  }
+
   async deferPermissionBlocked(work: ScheduledWork, reason: string): Promise<void> {
     await this.deferNonProjectAttempt(
       work,
       'permission',
       `Permission blocked without V-model routing: ${reason}`,
+    );
+  }
+
+  async deferEvidencePersistenceFailure(work: ScheduledWork, reason: string): Promise<void> {
+    await this.deferNonProjectAttempt(
+      work,
+      'interrupted',
+      `Required evidence storage failed without V-model routing: ${reason}`,
     );
   }
 
@@ -314,7 +382,7 @@ export class ProjectController {
   async retainAgentExecutionFailure(work: ScheduledWork, reason: string): Promise<void> {
     const step = await this.requireStep(work.step.id);
     const ticket = await this.requireTicket(work.ticket.id);
-    if (step.state !== 'in_progress' || ticket.state !== 'in_progress') {
+    if (step.state !== 'in_progress' || (ticket.state !== 'in_progress' && ticket.state !== 'deliver')) {
       throw new Error(`Only active work can retain an agent execution failure: ${step.name}/${ticket.name}`);
     }
     await this.checkpoint(
@@ -406,7 +474,7 @@ export class ProjectController {
   ): Promise<void> {
     const step = await this.requireStep(work.step.id);
     const ticket = await this.requireTicket(work.ticket.id);
-    if (step.state !== 'in_progress' || ticket.state !== 'in_progress') {
+    if (step.state !== 'in_progress' || (ticket.state !== 'in_progress' && ticket.state !== 'deliver')) {
       throw new Error(`Only active work can return an attempt to PM: ${step.name}/${ticket.name}`);
     }
     const revisedStep = StepSchemaWithRevision(step, {
@@ -415,17 +483,21 @@ export class ProjectController {
     const revisedTicket = TicketSchemaWithRevision(ticket, {
       attempts: Math.max(0, ticket.attempts - 1),
     });
-    await this.repository.commit([revisedStep, revisedTicket]);
+    // A reporter interruption leaves the Bug delivered. A no-op transition would keep the same
+    // revision and be rejected by the registry, so release the reserved reporter slot directly.
+    const released = ticket.state === 'deliver' ? await releaseCapacityFor(this.repository, ticket) : undefined;
+    await this.repository.commit([revisedStep, revisedTicket, ...(released ? [released] : [])]);
     for (const task of await this.ticketDescendants(revisedTicket.id)) {
       if (task.state === 'in_progress') {
         await this.state.transitionTicket(task, 'pending', pendingReason);
       }
     }
-    const parkedTicket = await this.state.transitionTicket(revisedTicket, 'pending', pendingReason);
+    if (ticket.state !== 'deliver') await this.state.transitionTicket(revisedTicket, 'pending', pendingReason);
     const parkedStep = await this.state.transitionStep(revisedStep, 'pending', pendingReason);
+    const ticketStatus = ticket.state === 'deliver' ? 'awaits reporter verification' : `is pending (${pendingReason})`;
     await this.checkpoint(
       parkedStep,
-      `${checkpoint}; ${parkedTicket.name} is pending (${pendingReason}) and actor capacity was released.`,
+      `${checkpoint}; ${ticket.name} ${ticketStatus} and actor capacity was released.`,
     );
   }
 
@@ -448,10 +520,10 @@ export class ProjectController {
       step = await this.saveStepTransition(step, 'closed');
       if (!step.pairedStepId) throw new Error(`Verification Step ${step.name} has no paired source Step`);
       let source = await this.requireStep(step.pairedStepId);
-      if (source.state !== 'delivered') {
+      if (source.state !== 'delivered' && source.state !== 'closed') {
         throw new Error(`Paired source Step ${source.name} must be delivered before ${step.name} can close`);
       }
-      source = await this.saveStepTransition(source, 'closed');
+      if (source.state !== 'closed') source = await this.saveStepTransition(source, 'closed');
       const sourceStory = await this.tickets.storyForStep(source.id);
       if (sourceStory.state === 'resolved') await this.saveTicketTransition(sourceStory, 'closed');
       await this.checkpoint(source, `Closed after paired verification ${step.name}`);
@@ -459,28 +531,11 @@ export class ProjectController {
     await this.checkpoint(step, `Delivered ${step.name} through ${story.name}`);
   }
 
-  async routeFailure(input: {
-    failedStepId: ObjectId;
-    targetStepId?: ObjectId;
-    message: string;
-    summary: string;
-    failure: AttemptFailure;
-    bugKind: BugTicket['bugKind'];
-    rawEvidenceRef?: string;
-    tool?: string;
-    exitCode?: number;
-    statusCode?: number;
-    correlationId: ObjectId;
-    causationId?: ObjectId;
-    parentChangeRequestId?: ObjectId;
-    discoveringStepId?: ObjectId;
-    creatorActorId: ObjectId;
-    sourceKind?: TicketSource['kind'];
-    sourceExternalId?: string;
-    workspaceBinding?: TicketWorkspaceBinding;
-    testOutcomes?: readonly TestOutcome[];
-    affectedArtifacts?: readonly string[];
-  }): Promise<BugTicket> {
+  routeWorkCorrection(input: Parameters<CorrectiveWorkflowService['routeWorkCorrection']>[0]) {
+    return this.corrective.routeWorkCorrection(input);
+  }
+
+  async routeFailure(input: Parameters<CorrectiveWorkflowService['routeFailure']>[0]): Promise<BugTicket> {
     return this.corrective.routeFailure(input);
   }
 
@@ -491,6 +546,7 @@ export class ProjectController {
     affectedArtifacts?: string[];
     kind: EnhancementTicket['enhancementKind'];
     qualityAssessmentId?: ObjectId;
+    modelFeedbackExcluded?: true;
     correlationId: ObjectId;
     causationId?: ObjectId;
     parentChangeRequestId?: ObjectId;
@@ -521,6 +577,14 @@ export class ProjectController {
     return this.intake.accept(input);
   }
 
+  submitRejectedDiagnosis(input: Parameters<RejectedDiagnosisService['submit']>[0]): Promise<boolean> {
+    return this.intake.rejected.submit(input);
+  }
+
+  async resumeRejectedDiagnoses(phaseId: ObjectId): Promise<boolean> {
+    return this.intake.rejected.resume(phaseId);
+  }
+
   async propagateCorrectiveChange(input: {
     work: ScheduledWork;
     qualityAssessmentId: ObjectId;
@@ -539,6 +603,12 @@ export class ProjectController {
     };
   }): Promise<ChangeRequestTicket | undefined> {
     return this.corrective.propagateCorrectiveChange(input);
+  }
+
+  async completeCorrectiveWithoutPropagation(
+    input: Parameters<CorrectiveWorkflowService['completeCorrectiveWithoutPropagation']>[0],
+  ): Promise<boolean> {
+    return this.corrective.completeCorrectiveWithoutPropagation(input);
   }
 
   async completeChangeRequestStep(input: {
@@ -562,6 +632,10 @@ export class ProjectController {
     return this.tickets.reclaimUnreachableWork(projectId);
   }
 
+  async restoreEnhancementReportingStories(phaseId: ObjectId): Promise<void> {
+    return this.tickets.restoreEnhancementReportingStories(phaseId);
+  }
+
   async releaseCyclicCorrectiveBlockers(projectId: ObjectId): Promise<number> {
     return this.tickets.releaseCyclicCorrectiveBlockers(projectId);
   }
@@ -570,8 +644,11 @@ export class ProjectController {
     await this.tickets.reconcileClosedCorrectiveTickets(projectId);
     const tickets = await this.tickets.list();
     for (const ticket of tickets) {
-      if (ticket.projectId === projectId && ticket.type === 'change-request' && isActiveTicket(ticket)) {
+      if (ticket.projectId !== projectId) continue;
+      if (ticket.type === 'change-request' && isActiveTicket(ticket)) {
         await this.corrective.activateChangeRequest(ticket.id);
+      } else if (ticket.type === 'bug' && ticket.state === 'closed') {
+        await this.corrective.resumeBugVerificationCompletion(ticket);
       }
     }
     const objects = await this.repository.list({ objectType: 'step', projectId });
@@ -594,20 +671,14 @@ export class ProjectController {
 
   async completePhase(phaseId: ObjectId): Promise<{ nextPhaseId?: ObjectId; projectDelivered: boolean }> {
     let phase = await this.requirePhase(phaseId);
+    if (phase.problemReviews.some(isOpenRejection)) throw new Error(`Cannot deliver ${phase.name}: PM diagnosis review is outstanding`);
     if (!phase.qualityAssessmentId) {
       throw new Error(`Cannot deliver ${phase.name}: Phase delivery gate has no passing assessment`);
     }
-    const phaseAssessment = await this.repository.read(phase.qualityAssessmentId);
-    if (
-      phaseAssessment.objectType !== 'quality-assessment' ||
-      phaseAssessment.subject.objectType !== 'phase' ||
-      phaseAssessment.subject.id !== phase.id ||
-      !phaseAssessment.passed
-    ) {
-      throw new Error(`Cannot deliver ${phase.name}: Phase delivery assessment is invalid or failed`);
-    }
+    await this.state.requirePassingPhaseQualityAssessment(phase, phase.qualityAssessmentId);
     const incomplete = (await this.scheduler.phaseSteps(phase)).filter((step) => step.state !== 'closed');
-    const activeDefects = (await this.tickets.list()).filter((ticket) =>
+    const phaseTickets = await this.tickets.list();
+    const activeDefects = phaseTickets.filter((ticket) =>
       ticket.phaseId === phase.id &&
       (ticket.type === 'bug' || ticket.type === 'enhancement' || ticket.type === 'change-request') &&
       isActiveTicket(ticket),
@@ -618,8 +689,12 @@ export class ProjectController {
         `active Tickets [${activeDefects.map((ticket) => ticket.name).join(', ')}]`,
       );
     }
+    const pendingPropagation = phaseTickets.filter(ticket => ticket.phaseId === phase.id &&
+      ticket.type === 'change-request' && isChangeRequestPropagationPending(ticket));
+    if (pendingPropagation.length > 0) {
+      throw new Error(`Cannot deliver ${phase.name}: pending CR propagation [${pendingPropagation.map(ticket => ticket.name).join(', ')}]`);
+    }
     if (phase.state !== 'in_progress') throw new Error(`Phase ${phase.name} is not in progress`);
-    const phaseTickets = await this.tickets.list();
     const incompleteStories = phaseTickets.filter((ticket) =>
       ticket.phaseId === phase.id &&
       ticket.type === 'story' &&
@@ -630,6 +705,10 @@ export class ProjectController {
       throw new Error(`Cannot deliver ${phase.name}: incomplete Stories [${incompleteStories.map((ticket) => ticket.name).join(', ')}]`);
     }
     await this.hooks.onStepsClosed?.(phase.id);
+    // What delivery assembled may have written the Phase: the development report links itself to it.
+    // Transitioning the copy read before that is rejected by the registry, one revision behind.
+    phase = await this.requirePhase(phaseId);
+    const deliveredRevision = await this.hooks.deliveredRevision?.(phase.id);
     let delivery = phaseTickets.find(
       (ticket): ticket is WorkTicket =>
         ticket.phaseId === phase.id && ticket.type === 'story' && ticket.workKind === 'delivery',
@@ -638,12 +717,40 @@ export class ProjectController {
       (ticket): ticket is WorkTicket => ticket.id === phase.epicTicketId && ticket.type === 'epic',
     );
     if (!delivery || !epic) throw new Error(`Phase ${phase.name} delivery Ticket graph is incomplete`);
-    delivery = (await this.registration.routeAndAssign(delivery.id)).ticket as WorkTicket;
-    await this.saveTicketTransitionPath(delivery, ['in_progress', 'resolved', 'closed']);
-    epic = (await this.registration.routeAndAssign(epic.id)).ticket as WorkTicket;
-    await this.saveTicketTransitionPath(epic, ['in_progress', 'resolved', 'closed']);
-    phase = await this.savePhaseTransition(phase, 'delivered');
-    await this.savePhaseTransition(phase, 'closed');
+    // A delivery interrupted after closing these, and before the Phase, resumes here: what is already
+    // closed stays closed, and only what remains is done.
+    if (delivery.state !== 'closed') {
+      delivery = (await this.registration.routeAndAssign(delivery.id)).ticket as WorkTicket;
+      await this.saveTicketTransitionPath(delivery, ['in_progress', 'resolved', 'closed']);
+    }
+    if (epic.state !== 'closed') {
+      epic = (await this.registration.routeAndAssign(epic.id)).ticket as WorkTicket;
+      await this.saveTicketTransitionPath(epic, ['in_progress', 'resolved', 'closed']);
+    }
+    phase = await this.savePhaseTransition(deliveredRevision ? { ...phase, deliveredRevision } : phase, 'delivered');
+    phase = await this.savePhaseTransition(phase, 'closed');
+    return this.advanceProjectPast(phase);
+  }
+
+  /**
+   * Finishes a delivery that was interrupted after the Phase was recorded as delivered.
+   *
+   * `delivered`, `closed` and the project's advance are separate writes. A run that died between them
+   * left a Phase no later run would finish, because delivery only begins from `in_progress`. The gate
+   * passed and the release stands at the recorded revision, so only what remains is done: the delivery
+   * is never assembled, judged or recorded a second time.
+   */
+  async finishInterruptedDelivery(
+    phaseId: ObjectId,
+  ): Promise<{ nextPhaseId?: ObjectId; projectDelivered: boolean } | undefined> {
+    let phase = await this.requirePhase(phaseId);
+    if (phase.state !== 'delivered' && phase.state !== 'closed') return undefined;
+    if (phase.state === 'delivered') phase = await this.savePhaseTransition(phase, 'closed');
+    return this.advanceProjectPast(phase);
+  }
+
+  /** Moves the project on from a closed Phase; each step is skipped when an earlier run already took it. */
+  private async advanceProjectPast(phase: Phase): Promise<{ nextPhaseId?: ObjectId; projectDelivered: boolean }> {
     let project = await this.requireProject(phase.projectId);
     const phases = await Promise.all(project.phaseIds.map((id) => this.requirePhase(id)));
     const next = phases.find((candidate) =>
@@ -653,13 +760,14 @@ export class ProjectController {
       ),
     );
     if (next) {
-      await this.state.selectCurrentPhase(project, next);
+      if (project.currentPhaseId !== next.id) await this.state.selectCurrentPhase(project, next);
       return { nextPhaseId: next.id, projectDelivered: false };
     }
-    if (project.state !== 'in_progress') {
+    if (project.state === 'closed') return { projectDelivered: true };
+    if (project.state === 'in_progress') project = await this.saveProjectTransition(project, 'delivered');
+    if (project.state !== 'delivered') {
       throw new Error(`Project ${project.name} is not in progress at final Phase completion`);
     }
-    project = await this.saveProjectTransition(project, 'delivered');
     await this.saveProjectTransition(project, 'closed');
     return { projectDelivered: true };
   }

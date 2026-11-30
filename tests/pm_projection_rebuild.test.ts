@@ -2,7 +2,8 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { compileProjectGraph } from '../src/domain/planning/compiler.js';
+import type { ObjectId } from '../src/domain/identity/object_id.js';
+import { materializeProjectGraph } from '../src/application/planning/project_graph_persistence_service.js';
 import { ProjectGraphPersistenceService } from '../src/application/planning/project_graph_persistence_service.js';
 import { ProjectStatusProjectionService } from '../src/application/project_management/project_projection.js';
 import {
@@ -11,7 +12,7 @@ import {
 } from '../src/infrastructure/projections/file_project_projection.js';
 import { DomainObjectRepository } from '../src/infrastructure/repository/domain_object_repository.js';
 import { Workspace } from '../src/workspace/workspace.js';
-import { PLAN_VERSION, type Plan } from '../src/core/plan.js';
+import { PLAN_VERSION, type Plan } from '../src/domain/planning/execution_plan.js';
 import { STEP_TYPES } from '../src/domain/steps/step.js';
 
 /**
@@ -68,11 +69,11 @@ function withoutTimestamp(
 async function fixture(): Promise<{
   workspace: Workspace;
   repository: DomainObjectRepository;
-  projectId: string;
+  projectId: ObjectId;
 }> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-pm-projection-'));
   const workspace = new Workspace(root);
-  const graph = compileProjectGraph({
+  const graph = materializeProjectGraph({
     draft: samplePlan(),
     topic: 'Build a TypeScript reporting application.',
     projectName: 'report',

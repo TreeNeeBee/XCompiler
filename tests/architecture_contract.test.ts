@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeArchitectureDemand, missingArchitectureDocumentTokens } from '../src/core/architecture.js';
-import { lintPlan } from '../src/core/lint.js';
-import { PLAN_VERSION, PlanSchema, type ArchitectureModule, type Plan, type Step } from '../src/core/plan.js';
-import { renderPlanMarkdown } from '../src/core/render.js';
+import { analyzeArchitectureDemand, missingArchitectureDocumentTokens } from '../src/domain/planning/architecture_policy.js';
+import { lintPlan } from '../src/domain/planning/plan_lint.js';
+import { PLAN_VERSION, PlanSchema, type ArchitectureModule, type Plan, type Step } from '../src/domain/planning/execution_plan.js';
+import { renderPlanMarkdown } from '../src/application/planning/plan_renderer.js';
+import { tFor } from '../src/i18n/index.js';
 
 const baseDeliveryDocs = ['README.md', 'docs/quickstart.md', 'docs/08-functional-test.md'];
 
@@ -23,7 +24,6 @@ function step(overrides: Partial<Step> & Pick<Step, 'id' | 'phase'>): Step {
     title: overrides.title ?? `${overrides.phase} ${overrides.id}`,
     description: overrides.description ?? 'Execute one bounded V-model responsibility.',
     systemPrompt: overrides.systemPrompt ?? 'Limit this Step to its declared inputs, outputs, acceptance and forbidden writes.',
-    role: overrides.role ?? 'Coder',
     tools: overrides.tools ?? [],
     inputs: overrides.inputs ?? [],
     outputs: overrides.outputs ?? [],
@@ -58,7 +58,6 @@ function complexPlan(): Plan {
   const moduleTestStep = step({
     id: 'S012',
     phase: 'MODULE_TEST',
-    role: 'Tester',
     outputs: ['docs/07-module-test.md'],
     inputs: [
       ...moduleSpecs.map((spec) => spec[3]),
@@ -70,6 +69,7 @@ function complexPlan(): Plan {
     version: PLAN_VERSION,
     language: 'python',
     intent: 'greenfield',
+    phaseId: 'P1',
     projectType: 'application',
     requirementDigest: 'Build an OpenAPI server with CLI import/export commands and SQLite persistence.',
     complexityAssessment: {
@@ -132,7 +132,6 @@ function complexPlan(): Plan {
       step({
         id: 'S001',
         phase: 'REQUIREMENT_ANALYSIS',
-        role: 'Planner',
         outputs: [
           'docs/01-requirement-analysis.md',
           'docs/tests/functional-test-plan.md',
@@ -142,7 +141,6 @@ function complexPlan(): Plan {
       step({
         id: 'S002',
         phase: 'HIGH_LEVEL_DESIGN',
-        role: 'Architect',
         outputs: [
           'docs/02-high-level-design.md',
           'docs/tests/module-test-plan.md',
@@ -153,7 +151,6 @@ function complexPlan(): Plan {
       step({
         id: 'S003',
         phase: 'DETAILED_DESIGN',
-        role: 'Architect',
         outputs: [
           'docs/03-detailed-design.md',
           'docs/tests/integration-test-plan.md',
@@ -165,7 +162,6 @@ function complexPlan(): Plan {
       step({
         id: 'S010',
         phase: 'UNIT_TEST',
-        role: 'Tester',
         inputs: ['tests/test_unit.py'],
         outputs: ['docs/05-unit-test.md'],
         dependsOn: codeSteps.map((item) => item.id),
@@ -173,7 +169,6 @@ function complexPlan(): Plan {
       step({
         id: 'S011',
         phase: 'INTEGRATION_TEST',
-        role: 'Tester',
         inputs: ['tests/test_integration.py'],
         outputs: ['docs/06-integration-test.md'],
         dependsOn: ['S010'],
@@ -191,6 +186,14 @@ function complexPlan(): Plan {
 }
 
 describe('V-model architecture contract', () => {
+  it.each(['en', 'zh'] as const)('reads the addenda of a %s topic under the heading XCompiler writes for them', (locale) => {
+    const M = tFor(locale).compile;
+    const topic = [M.topicSecRequirement, '', 'Print one greeting.', '', M.topicSecAddenda, '',
+      'Store each greeting in a SQLite database behind an HTTP endpoint.', ''].join('\n');
+    const demand = analyzeArchitectureDemand({ requirementDigest: 'Print one greeting.', rawRequirement: topic }, 'python');
+    expect(demand.surfaces).toEqual(expect.arrayContaining(['api', 'persistence']));
+  });
+
   it('scales Chinese multi-surface requirements beyond three modules', () => {
     const demand = analyzeArchitectureDemand(
       { requirementDigest: '构建带命令行、HTTP 接口、SQLite 持久化和 Excel 导出的完整系统' },

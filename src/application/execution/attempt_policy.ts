@@ -1,4 +1,5 @@
 import { isUnownedStepFailure } from '../../tools/types.js';
+import { isCoverageArgument, PYTHON_COVERAGE_ARGS } from '../../sandbox/test_args.js';
 import type { ExecutorRunResult } from '../../agents/executor.js';
 import {
   buildDebugBrief,
@@ -6,24 +7,25 @@ import {
   renderDebugBriefForPrompt,
   type DebugBrief,
   type DebugBriefInput,
-} from '../../core/debug_brief.js';
-import type { ArchitectureModule, Plan, Step } from '../../core/plan.js';
-import type { PairedSourceTestInspection } from '../../core/paired_test_contract.js';
-import type { StageQualityAssessment } from '../../core/quality_gate.js';
-import { defaultQualityGateForPhase } from '../../core/quality_gate.js';
+} from './debug_brief.js';
+import type { ArchitectureModule, Plan, Step } from '../../domain/planning/execution_plan.js';
+import type { PairedSourceTestInspection } from './paired_test_contract.js';
+import type { StageQualityAssessment } from '../../domain/quality/stage_quality.js';
+import { defaultQualityGateForPhase } from '../../domain/quality/stage_quality.js';
 import {
   developmentBaselineTestAssetPaths,
   pairedTestAssetPaths,
-} from '../../core/test_assets.js';
+  planInspectorPaths,
+} from '../../domain/quality/test_assets.js';
 import type { DomainLog } from '../../domain/observability/records.js';
-import type { AttemptFailure } from './failure_classification.js';
+import { failureMissingOutputs, type AttemptFailure } from './failure_classification.js';
 import { workStepId, type Ticket } from '../../domain/tickets/ticket.js';
 import {
   directCorrectionOrigin,
   type CorrectionOrigin,
 } from './correction_provenance.js';
 
-export type AttemptMode = 'normal' | 'debug' | 'enhancement' | 'change-request';
+export type AttemptMode = 'normal' | 'debug' | 'verification' | 'enhancement' | 'change-request';
 
 export function shouldPreserveExistingFiles(mode: AttemptMode): boolean {
   return mode !== 'normal';
@@ -47,7 +49,7 @@ export type BaselineGateExecution =
     }
   | {
       mode: 'defer';
-      reason: 'initial-pre-code' | 'pre-code-correction';
+      reason: 'initial-pre-code' | 'pre-code-correction' | 'contract-change' | 'source-delivery';
       originStepId?: string;
       originPhase?: Step['phase'];
     }
@@ -67,13 +69,7 @@ const DEVELOPMENT_PHASE_ORDER: Record<string, number> = {
   FUNCTIONAL_TEST: 7,
 };
 
-/**
- * Decide whether a left-side Step can execute its baseline tests.
- *
- * S1-S3 always author and statically validate their tests. Only the initial pre-CODE path defers
- * execution. A correction discovered by S4 or any right-side Step proves a product baseline exists,
- * so the routed source Step must execute its baseline gate before redelivering.
- */
+/** S1-S3 prove their own static delivery. S4 and verification Steps prove the product. */
 export function resolveBaselineGateExecution(
   plan: Plan,
   executionStep: Step,
@@ -92,21 +88,20 @@ export function resolveBaselineGateExecution(
     return { mode: 'execute', reason: 'code-step' };
   }
   const origin = chainOrigin ?? directCorrectionOrigin(plan, ticket);
+  if (ticket.type === 'change-request' && ticket.changeKind === 'contract-change') {
+    return {
+      mode: 'defer',
+      reason: 'contract-change',
+      ...(origin ? { originStepId: origin.id, originPhase: origin.phase } : {}),
+    };
+  }
   if (!origin) return { mode: 'defer', reason: 'initial-pre-code' };
-  const reachesCode = (DEVELOPMENT_PHASE_ORDER[origin.phase] ?? -1) >= DEVELOPMENT_PHASE_ORDER.CODE!;
-  return reachesCode
-    ? {
-        mode: 'execute',
-        reason: 'post-code-correction',
-        originStepId: origin.id,
-        originPhase: origin.phase,
-      }
-    : {
-        mode: 'defer',
-        reason: 'pre-code-correction',
-        originStepId: origin.id,
-        originPhase: origin.phase,
-      };
+  return {
+    mode: 'defer',
+    reason: (DEVELOPMENT_PHASE_ORDER[origin.phase] ?? -1) >= DEVELOPMENT_PHASE_ORDER.CODE! ? 'source-delivery' : 'pre-code-correction',
+    originStepId: origin.id,
+    originPhase: origin.phase,
+  };
 }
 
 export function resolveAttemptTestArgs(
@@ -114,12 +109,10 @@ export function resolveAttemptTestArgs(
   language: Plan['language'],
 ): string[] {
   const args = [...scope.testArgs];
-  if (
-    language === 'typescript' &&
-    scope.verificationPhase === 'UNIT_TEST' &&
-    !args.some((arg) => arg === '--coverage' || arg.startsWith('--coverage.'))
-  ) {
-    args.push('--coverage');
+  // The UNIT_TEST gate is measured on line and branch coverage, so Runtime collects it rather than
+  // leaving each Step to discover how; a Step left to it reached for tools nobody had installed.
+  if (scope.verificationPhase === 'UNIT_TEST' && !args.some(isCoverageArgument)) {
+    args.push(...(language === 'typescript' ? ['--coverage'] : PYTHON_COVERAGE_ARGS));
   }
   return args;
 }
@@ -146,19 +139,22 @@ export function reconcileMeasuredQualityAssessment(
   if (toolCalls.some((call) => isUnownedStepFailure(call.code))) {
     value = { ...value, gaps: [] };
   }
-  const summaries = toolCalls
-    .filter((call) => call.ok && call.tool === 'run_tests' && call.summary)
-    .map((call) => call.summary!);
-  const measured = [...summaries].reverse().map((summary) => ({
-    summary,
-    coverage: summary.match(
+  const runs = toolCalls.filter((call) => call.ok && call.tool === 'run_tests' && call.summary);
+  const measured = [...runs].reverse().map((call) => ({
+    summary: call.summary!,
+    // What the run measured itself (pytest-cov's report), ahead of what its output says.
+    measuredCoverage: measuredCoverageOf(call.data),
+    coverage: call.summary!.match(
       /coverage statements=(\d+(?:\.\d+)?)% branches=(\d+(?:\.\d+)?)% functions=(\d+(?:\.\d+)?)% lines=(\d+(?:\.\d+)?)%/u,
     ),
-    tests: summary.match(/Tests\s+(\d+)\s+passed\s+\((\d+)\)/u),
-  })).find((item) => item.coverage || item.tests);
+    tests: call.summary!.match(/Tests\s+(\d+)\s+passed\s+\((\d+)\)/u),
+  })).find((item) => item.measuredCoverage || item.coverage || item.tests);
   if (!measured && !verification) return value;
   const metrics = { ...value.metrics };
-  if (measured?.coverage) {
+  if (measured?.measuredCoverage) {
+    metrics.lineCoverage = measured.measuredCoverage.lines / 100;
+    if (measured.measuredCoverage.branches !== undefined) metrics.branchCoverage = measured.measuredCoverage.branches / 100;
+  } else if (measured?.coverage) {
     metrics.statementCoverage = Number(measured.coverage[1]) / 100;
     metrics.branchCoverage = Number(measured.coverage[2]) / 100;
     metrics.functionCoverage = Number(measured.coverage[3]) / 100;
@@ -184,6 +180,14 @@ export function reconcileMeasuredQualityAssessment(
       ...(measured ? [measured.summary] : []),
     ])],
   };
+}
+
+function measuredCoverageOf(data: unknown): { lines: number; branches?: number } | undefined {
+  const coverage = typeof data === 'object' && data !== null ? (data as { coverage?: unknown }).coverage : undefined;
+  if (typeof coverage !== 'object' || coverage === null) return undefined;
+  const { lines, branches } = coverage as { lines?: unknown; branches?: unknown };
+  if (typeof lines !== 'number') return undefined;
+  return { lines, ...(typeof branches === 'number' ? { branches } : {}) };
 }
 
 /**
@@ -346,6 +350,7 @@ export function briefForAttemptFailure(log: DomainLog, phase: Step['phase']): De
     phase,
     targetPhase: phase,
     typedFailure: structuredFailureEvidence(log.data.structuredFailure),
+    missingOutputs: failureMissingOutputs(log.data.structuredFailure),
   });
 }
 
@@ -359,6 +364,7 @@ export function renderAttemptRetryFeedback(log: DomainLog, phase: Step['phase'])
     phase,
     targetPhase: phase,
     typedFailure,
+    missingOutputs: failureMissingOutputs(log.data.structuredFailure),
     maxChars: 2600,
     maxLines: 36,
   });
@@ -443,6 +449,10 @@ function structuredFailureEvidence(value: unknown): DebugBriefInput['typedFailur
     category: record.category as NonNullable<DebugBriefInput['typedFailure']>['category'],
     code: record.code,
     ...(typeof record.statusCode === 'number' ? { statusCode: record.statusCode } : {}),
+    ...(record.details && typeof record.details === 'object' && !Array.isArray(record.details) &&
+      typeof (record.details as Record<string, unknown>).stallKind === 'string'
+      ? { stallKind: (record.details as Record<string, unknown>).stallKind as string }
+      : {}),
   };
 }
 
@@ -451,9 +461,10 @@ export function resolveAttemptVerificationScope(
   executionStep: Step,
   ticket: Ticket,
 ): AttemptVerificationScope {
+  const inspectors = planInspectorPaths(plan);
   const currentTestArgs = isVerificationPhase(executionStep.phase)
-    ? pairedTestAssetPaths(plan.steps, executionStep, plan.language)
-    : developmentBaselineTestAssetPaths(executionStep, plan.language);
+    ? pairedTestAssetPaths(plan.steps, executionStep, plan.language, inspectors)
+    : developmentBaselineTestAssetPaths(executionStep, plan.language, inspectors);
   const verificationStepId = ticket.type === 'bug'
     ? ticket.failure.verificationStepId
     : ticket.type === 'enhancement'
@@ -496,7 +507,7 @@ export function resolveAttemptVerificationScope(
   const verificationStep = plan.steps.find((step) => step.id === verificationStepId);
   if (!verificationStep) return { testArgs: currentTestArgs, inheritedFromTicket: false };
   return {
-    testArgs: pairedTestAssetPaths(plan.steps, verificationStep, plan.language),
+    testArgs: pairedTestAssetPaths(plan.steps, verificationStep, plan.language, inspectors),
     inheritedFromTicket: true,
     verificationStepId: verificationStep.id,
     verificationPhase: verificationStep.phase,

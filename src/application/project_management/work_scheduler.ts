@@ -1,11 +1,13 @@
 import type { ObjectId } from '../../domain/identity/object_id.js';
 import type { Phase } from '../../domain/phases/phase.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
+import type { ActorRegistration } from '../../domain/project_management/index.js';
 import { STEP_TYPE_ORDER, stepSatisfiesDependency, type Step } from '../../domain/steps/step.js';
-import { isActiveTicket, workStepId, type Ticket, type WorkTicket } from '../../domain/tickets/ticket.js';
+import { isActiveTicket, isCorrectiveTicket, isDiagnosisWithdrawn, workStepId, type ChangeRequestTicket, type Ticket, type WorkTicket } from '../../domain/tickets/ticket.js';
+import { TicketRegistrationService } from './ticket_registration_service.js';
 import { TicketWorkflow } from './ticket_workflow.js';
 
-export type WorkMode = 'normal' | 'debug' | 'enhancement' | 'change-request';
+export type WorkMode = 'normal' | 'debug' | 'verification' | 'enhancement' | 'change-request';
 
 export interface ScheduledWork {
   phase: Phase;
@@ -13,86 +15,118 @@ export interface ScheduledWork {
   ticket: Ticket;
 }
 
+export class QueueCapacityError extends Error {
+  constructor(readonly waiting: readonly string[]) {
+    super(`Work is waiting for Actor capacity: ${waiting.join('; ')}`);
+  }
+}
+
 export class WorkScheduler {
   private readonly tickets: TicketWorkflow;
+  private readonly registration: TicketRegistrationService;
 
   constructor(private readonly repository: DomainObjectRepositoryPort) {
     this.tickets = new TicketWorkflow(repository);
+    this.registration = new TicketRegistrationService(repository);
   }
 
   async next(phaseId: ObjectId): Promise<ScheduledWork | undefined> {
-    const phase = await this.requirePhase(phaseId);
-    const steps = await this.phaseSteps(phase);
-    const tickets = await this.tickets.list();
-    const resumed = await this.inProgressWork(phase, steps, tickets);
-    if (resumed) return resumed;
-    for (const step of steps) {
-      const corrective = await this.readyCorrectiveTicket(step, tickets);
-      if (corrective) {
-        return { phase, step, ticket: corrective };
-      }
-      // Closed Steps suppress their ordinary Story only. A queued corrective Ticket is allowed to
-      // reopen one, and was therefore considered above — and unready dependencies suppress it the
-      // same way, for the same reason. A corrective Ticket is matched against the Step it repairs,
-      // which is routinely upstream of where the defect was found, so gating it on that Step's
-      // dependencies hid every repair queued behind a reopened Step. A live Phase stopped with
-      // every actor idle and seven such repairs waiting, none of them blocked and none of them
-      // out of attempts.
-      if (step.state === 'closed') continue;
-      if (!(await this.stepDependenciesReady(step))) continue;
-      const story = tickets.find(
-        (ticket): ticket is WorkTicket =>
-          ticket.type === 'story' &&
-          ticket.workKind === 'v-model-step' &&
-          ticket.stepId === step.id,
-      );
-      if (
-        story &&
-        (story.state === 'created' || story.state === 'pending' ||
-          story.state === 'reopened' || story.state === 'in_progress') &&
-        story.blockedByTicketIds.length === 0 &&
-        await this.ticketDependenciesReady(story, tickets)
-      ) {
-        return { phase, step, ticket: story };
-      }
-    }
-    return undefined;
+    return this.selectWork(phaseId, false);
   }
 
   async resume(phaseId: ObjectId): Promise<ScheduledWork | undefined> {
+    return this.selectWork(phaseId, true);
+  }
+
+  private async selectWork(phaseId: ObjectId, resume: boolean): Promise<ScheduledWork | undefined> {
     const phase = await this.requirePhase(phaseId);
     const steps = await this.phaseSteps(phase);
-    const inProgress = steps.filter((step) => step.state === 'in_progress');
+    const inProgress = resume ? steps.filter((step) => step.state === 'in_progress') : [];
     if (inProgress.length > 1) {
       throw new Error(
         `Phase ${phase.name} has multiple in-progress Steps: ${inProgress.map((step) => step.name).join(', ')}`,
       );
     }
     const tickets = await this.tickets.list();
-    const resumed = await this.inProgressWork(phase, steps, tickets);
-    if (resumed) return resumed;
-    if (inProgress.length === 0) return this.next(phaseId);
-    const step = inProgress[0]!;
-    const active = await this.readyCorrectiveTicket(step, tickets) ?? tickets.find(
-      (ticket) => ticket.type === 'story' && ticket.stepId === step.id && ticket.state === 'in_progress',
-    );
-    if (!active) throw new Error(`In-progress Step ${step.name} has no active Ticket`);
-    return { phase, step, ticket: active };
+    const activeStep = inProgress[0];
+    const recheck = firstIncompleteRecheck(phase.id, steps, tickets);
+    const repairs = recheck ? recheckBlockerWork(recheck.ticket, tickets) : new Set<ObjectId>();
+    // Resume can expose only the active Step. Read waiting forward hops from the durable queue
+    // so a first-pass Story selected on the previous run can still finish after restart.
+    const prerequisites = new Map<ObjectId, { step: Step; ticket: Ticket }>();
+    const deferred = new Set<ObjectId>();
+    if (recheck) {
+      for (const ticket of tickets) {
+        if (ticket.type !== 'change-request' || !repairs.has(ticket.id) || ticket.blockedByTicketIds.length) continue;
+        const target = steps.find(step => step.id === ticket.targetStepId);
+        if (!target || (ticket.state !== 'in_progress' && !activeCorrectiveTickets(target, [ticket]).length) ||
+          !(await this.ticketDependenciesReady(ticket, tickets))) continue;
+        const source = steps.find(step => step.id === ticket.sourceStepId);
+        const missing = source && steps.find(step => step.id !== recheck.step.id &&
+          STEP_TYPE_ORDER[step.type] > STEP_TYPE_ORDER[source.type] &&
+          STEP_TYPE_ORDER[step.type] < STEP_TYPE_ORDER[target.type] && !stepSatisfiesDependency(step));
+        if (missing) {
+          deferred.add(ticket.id);
+          prerequisites.set(missing.id, { step: missing, ticket });
+        }
+      }
+    }
+    const waiting: { work: ScheduledWork; actors: ActorRegistration[] }[] = [];
+    const seen = new Set<ObjectId>();
+    for await (const work of this.orderedWork(phase, activeStep ? [activeStep] : steps, tickets, activeStep)) {
+      if (seen.has(work.ticket.id)) continue;
+      seen.add(work.ticket.id);
+      if (deferred.has(work.ticket.id)) continue;
+      if (!followsPhaseOrder(work, steps, recheck, repairs)) {
+        if (!prerequisites.has(work.step.id) || work.ticket.type !== 'story' || work.step.qualityAssessmentId ||
+          work.ticket.blockedByTicketIds.length || !(await this.stepDependenciesReady(work.step)) ||
+          !(await this.ticketDependenciesReady(work.ticket, tickets))) continue;
+      }
+      const actors = await this.registration.capacityBlockers(work.ticket, work.step);
+      if (actors.length === 0) return work;
+      waiting.push({ work, actors });
+    }
+    if (waiting.length > 0) {
+      throw new QueueCapacityError(await Promise.all(waiting.map(async ({ work, actors }) => {
+        const blockers = await Promise.all(actors.map(async (actor) => {
+          const holders = await Promise.all(actor.activeAssignmentIds.map(async (id) => {
+            const assignment = await this.repository.read(id);
+            if (assignment.objectType !== 'ticket-assignment') throw new Error(`Actor ${actor.name} has an invalid assignment`);
+            const ticket = await this.repository.read(assignment.ticketId);
+            if (ticket.objectType !== 'ticket') throw new Error(`Assignment ${id} has an invalid Ticket`);
+            return ticket.name;
+          }));
+          return `${actor.name} (${actor.activeAssignmentIds.length}/${actor.capacity}, held by ${holders.join(', ')})`;
+        }));
+        return `${work.ticket.name} → ${blockers.join(', ')}`;
+      })));
+    }
+    for (const { step, ticket } of prerequisites.values()) {
+      throw new Error(`Required correction ${ticket.name} for recheck ${recheck!.ticket.name} is waiting for intermediate Step ${step.name} (${step.state})`);
+    }
+    if (recheck) {
+      const status = recheck.ticket.state === 'closed' ? 'awaiting integration' : recheck.ticket.state;
+      throw new Error(`Required Step recheck ${recheck.step.name} through ${recheck.ticket.name} has no eligible work (${status})`);
+    }
+    if (activeStep) throw new Error(`In-progress Step ${activeStep.name} has no active Ticket`);
+    return undefined;
   }
 
   /**
-   * Resume owned work before dispatching anything new.
+   * Resume owned work before dispatching anything new, with reporter verification ahead of the
+   * same Step's ordinary Story. The durable Tickets are the queue.
    *
    * A corrective child parks its parent Ticket and Step. Closing the child restores the parent
    * Ticket to `in_progress`; the Step intentionally remains `pending` until `ProjectController`
    * starts that Ticket again. Looking only at Step state loses this hand-off and lets an earlier
    * created Ticket compete with the parent's already-reserved actor capacity.
    */
-  private async inProgressWork(
+  private async *orderedWork(
     phase: Phase,
     steps: readonly Step[],
     tickets: readonly Ticket[],
-  ): Promise<ScheduledWork | undefined> {
+    activeStep?: Step,
+  ): AsyncGenerator<ScheduledWork> {
     const stepById = new Map(steps.map((step) => [step.id, step]));
     const candidates = tickets
       .filter((ticket) => ticket.state === 'in_progress')
@@ -113,14 +147,33 @@ export class WorkScheduler {
         await this.stepDependenciesReady(candidate.step) &&
         await this.ticketDependenciesReady(candidate.ticket, tickets)
       ) {
-        return {
-          phase,
-          step: candidate.step,
-          ticket: candidate.ticket,
-        };
+        if (candidate.ticket.type === 'story') {
+          for (const ticket of activeCorrectiveTickets(candidate.step, tickets)) {
+            if (workModeFor(ticket) === 'verification' && await this.ticketDependenciesReady(ticket, tickets)) {
+              yield { phase, step: candidate.step, ticket };
+            }
+          }
+        }
+        yield { phase, ...candidate };
       }
     }
-    return undefined;
+    for (const step of steps) {
+      // Corrective work can reopen a finished Step. Its own ticket dependencies are separate
+      // from the Story dependencies, which can point at the work that its repair will unblock.
+      for (const ticket of activeCorrectiveTickets(step, tickets)) {
+        if (await this.ticketDependenciesReady(ticket, tickets)) yield { phase, step, ticket };
+      }
+      if (step.state === 'closed' || (!activeStep && !(await this.stepDependenciesReady(step)))) continue;
+      const story = tickets.find(
+        (ticket): ticket is WorkTicket =>
+          ticket.type === 'story' && ticket.workKind === 'v-model-step' && ticket.stepId === step.id,
+      );
+      if (!story) continue;
+      if (activeStep ? story.state === 'in_progress' : (
+        (story.state === 'created' || story.state === 'pending' || story.state === 'reopened' || story.state === 'in_progress') &&
+        story.blockedByTicketIds.length === 0 && await this.ticketDependenciesReady(story, tickets)
+      )) yield { phase, step, ticket: story };
+    }
   }
 
   async phaseSteps(phase: Phase): Promise<Step[]> {
@@ -142,18 +195,18 @@ export class WorkScheduler {
   private async ticketDependenciesReady(ticket: Ticket, tickets: readonly Ticket[]): Promise<boolean> {
     return ticket.dependencyTicketIds.every((dependencyId) => {
       const dependency = tickets.find((candidate) => candidate.id === dependencyId);
-      return !!dependency && (dependency.state === 'resolved' || dependency.state === 'closed');
+      if (dependency?.type === 'change-request' && dependency.changeKind === 'step-recheck') {
+        return stepRecheckIntegrated(dependency);
+      }
+      if (ticket.type === 'change-request' && ticket.changeKind === 'step-recheck' && dependency?.type === 'bug') {
+        return dependency.state === 'closed';
+      }
+      return !!dependency && (dependency.state === 'resolved' || dependency.state === 'closed' ||
+        // PM gate-batch predecessors serialize real corrective work. A proven misdiagnosis no
+        // longer consumes that ordering slot; source Bug acceptance has its own stricter rule.
+        (isCorrectiveTicket(ticket.type) && ticket.projectId === dependency.projectId &&
+          ticket.phaseId === dependency.phaseId && isDiagnosisWithdrawn(dependency)));
     });
-  }
-
-  private async readyCorrectiveTicket(
-    step: Step,
-    tickets: readonly Ticket[],
-  ): Promise<Ticket | undefined> {
-    for (const candidate of activeCorrectiveTickets(step, tickets)) {
-      if (await this.ticketDependenciesReady(candidate, tickets)) return candidate;
-    }
-    return undefined;
   }
 
   private async requirePhase(id: ObjectId): Promise<Phase> {
@@ -163,25 +216,96 @@ export class WorkScheduler {
   }
 }
 
+/** A passing stage delivery releases downstream work after integration has been reconciled. */
+function stepRecheckIntegrated(ticket: ChangeRequestTicket): boolean {
+  return ticket.state === 'closed' && ticket.propagationReview?.completedAt !== undefined;
+}
+
+function firstIncompleteRecheck(phaseId: ObjectId, steps: readonly Step[], tickets: readonly Ticket[]) {
+  for (const step of steps) {
+    const ticket = tickets.find((candidate) =>
+      candidate.type === 'change-request' && candidate.phaseId === phaseId &&
+      candidate.changeKind === 'step-recheck' && candidate.targetStepId === step.id && !stepRecheckIntegrated(candidate));
+    if (ticket) return { step, ticket };
+  }
+  return undefined;
+}
+
+function followsPhaseOrder(
+  { step, ticket }: ScheduledWork,
+  steps: readonly Step[],
+  recheck: { step: Step } | undefined,
+  repairs: ReadonlySet<ObjectId>,
+): boolean {
+  // A recheck must let its blocking repair finish, including that repair's forward CR hops.
+  if (repairs.has(ticket.id)) return true;
+  const targetOrder = STEP_TYPE_ORDER[step.type];
+  const sourceId = ticket.type === 'change-request' ? ticket.sourceStepId
+    : ticket.type === 'bug' && ticket.state !== 'deliver' ? ticket.failure.failedStepId
+    : undefined;
+  const source = steps.find(candidate => candidate.id === sourceId);
+  const sourceOrder = source && STEP_TYPE_ORDER[source.type];
+  // Backward repair can resolve work that an earlier recheck is waiting on.
+  if (sourceOrder !== undefined && sourceOrder > targetOrder) return true;
+  if (recheck && STEP_TYPE_ORDER[recheck.step.type] < targetOrder) return false;
+  if (ticket.type !== 'change-request' || sourceOrder === undefined || sourceOrder >= targetOrder) return true;
+  return steps.every(candidate => STEP_TYPE_ORDER[candidate.type] >= targetOrder || stepSatisfiesDependency(candidate));
+}
+
+function recheckBlockerWork(recheck: Ticket, tickets: readonly Ticket[]): Set<ObjectId> {
+  const byId = new Map(tickets.filter(ticket => ticket.projectId === recheck.projectId &&
+    ticket.phaseId === recheck.phaseId).map(ticket => [ticket.id, ticket]));
+  const children = new Map<ObjectId, ObjectId[]>();
+  for (const ticket of byId.values()) {
+    if (ticket.type !== 'change-request' || !ticket.parentChangeRequestId) continue;
+    const siblings = children.get(ticket.parentChangeRequestId) ?? [];
+    siblings.push(ticket.id);
+    children.set(ticket.parentChangeRequestId, siblings);
+  }
+  const required = new Set<ObjectId>();
+  const pending = [...recheck.blockedByTicketIds];
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (required.has(id)) continue;
+    const ticket = byId.get(id);
+    if (!ticket) continue;
+    required.add(id);
+    pending.push(...ticket.blockedByTicketIds, ...ticket.dependencyTicketIds);
+    if (ticket.type === 'bug' || ticket.type === 'enhancement') pending.push(...ticket.changeRequestTicketIds);
+    if (ticket.type === 'change-request') pending.push(...(children.get(ticket.id) ?? []));
+  }
+  return required;
+}
+
 function activeCorrectiveTickets(step: Step, tickets: readonly Ticket[]): Ticket[] {
+  // A Bug linked to a Change Request is carried by it — while that Change Request is still open. Once
+  // every one has closed, a Bug the delivery gate reopened has nothing carrying it: a live Phase
+  // reran its gate every five seconds, parking a new duplicate each time, because the reopened Bug
+  // still counted as the closed Change Request's work.
+  const openChangeRequests = new Set(tickets
+    .filter((ticket) => ticket.type === 'change-request' && isActiveTicket(ticket))
+    .map((ticket) => ticket.id));
   return tickets
     .filter((ticket) => isActiveTicket(ticket))
     // Resolved work is finished and waiting for a verdict, so it is not work to hand out. Offering
     // the Step again re-runs a repair that already landed and the Ticket comes straight back: a live
     // run spent three cycles there before anyone noticed it was the same repair each time.
-    .filter((ticket) => ticket.state !== 'resolved')
+    .filter((ticket) => ticket.state !== 'resolved' && ticket.state !== 'rejected')
+    .filter((ticket) => ticket.pendingReason !== 'change-request')
+    .filter((ticket) => ticket.type !== 'change-request' || ticket.state !== 'deliver')
     .filter((ticket) => ticket.duplicateOfTicketId === undefined)
     .filter((ticket) => ticket.blockedByTicketIds.length === 0)
     .filter((ticket) =>
-      // Bugs and Enhancements are repaired at the Step `workStepId` designates, which is the same
-      // rule PM routes them by. A Change Request is the exception: it spans several Steps, so it is
-      // matched against whichever of them still lacks an application.
+      // Bugs and Enhancements use the same work Step as PM routing. Each CR has one target and an
+      // old application does not complete a candidate the reporter sent back for another attempt.
       ((ticket.type === 'bug' || ticket.type === 'enhancement') &&
         workStepId(ticket) === step.id &&
-        ticket.changeRequestTicketIds.length === 0) ||
+        (ticket.state === 'in_progress' || ticket.state === 'reopened' || !ticket.changeRequestTicketIds.some((id) => openChangeRequests.has(id)))) ||
       (ticket.type === 'change-request' &&
         ticket.targetStepId === step.id &&
-        !ticket.applications.some((application) => application.stepId === step.id)))
+        (ticket.state === 'reopened' ||
+          ticket.acceptanceRecords.some(record => record.requestId === ticket.deliveries.at(-1)?.requestId && record.verdict.decision !== 'accept') ||
+          !ticket.applications.some((application) => application.stepId === step.id))))
     .sort((left, right) =>
       correctionRank(right) - correctionRank(left) ||
       right.priority - left.priority ||
@@ -189,6 +313,7 @@ function activeCorrectiveTickets(step: Step, tickets: readonly Ticket[]): Ticket
 }
 
 function correctionRank(ticket: Ticket): number {
+  if (workModeFor(ticket) === 'verification') return 4;
   if (ticket.type === 'change-request') return 3;
   if (ticket.type === 'bug') return 2;
   if (ticket.type === 'enhancement') return 1;
@@ -203,7 +328,7 @@ function scheduledStepId(ticket: Ticket): ObjectId | undefined {
 }
 
 export function workModeFor(ticket: Ticket): WorkMode {
-  if (ticket.type === 'bug') return 'debug';
+  if (ticket.type === 'bug') return ticket.state === 'deliver' ? 'verification' : 'debug';
   if (ticket.type === 'enhancement') return 'enhancement';
   if (ticket.type === 'change-request') return 'change-request';
   return 'normal';

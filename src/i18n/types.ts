@@ -1,21 +1,34 @@
-import type { LanguageProfile } from '../core/language.js';
+import type { AcceptedContractChange } from '../application/execution/accepted_contract_changes.js';
+import type { PlanContract } from '../application/execution/plan_contract.js';
+import type { ClarificationParseContext } from '../application/planning/clarification_request.js';
+import type { CapabilityBlockerKind, ClarificationFeasibilityVerdict, ClarificationFinalReason } from '../agents/planning/clarification.js';
+import type { LanguageProfile } from '../application/execution/language_support.js';
+import type { ResponseRepairHint } from '../llm/errors.js';
+import type { RULE_LEVELS } from '../domain/rules/catalogue.js';
 
-/**
- * Locale code (ISO 639-1 lowercase). Currently only 'en' (default) and 'zh'.
- * The CLI flag uses ISO 3166-1 Alpha-2 country codes (EN / CN) but normalises
- * to the language code at the boundary — see `src/i18n/index.ts`.
- */
-export type Locale = 'en' | 'zh';
+import type { Locale } from '../domain/locale.js';
+
+/** A registered locale; the languages and their CLI aliases live in `src/domain/locale.ts`. */
+export type { Locale };
+
+/** What a permission request tells the user; its target and scope identify the capability and stay data. */
+export interface PermissionRequestText<Args extends unknown[] = []> {
+  reason: (...args: Args) => string;
+  risk: string;
+  denyBehavior: string;
+}
 
 export interface Messages {
   // ───────── shared LLM role guidance ─────────
   llm: {
-    coderDebuggerSameModel: (model: string, coderProvider: string, debuggerProvider: string) => string;
     invalidBaseUrl: (raw: string, fallback: string) => string;
     providerValidationFailed: (role: string, model: string) => string;
     providerValidationRetry: (role: string, model: string) => string;
-    providerValidationRepairPrompt: (error: string, rejectedOutput: string) => string;
+    providerValidationRepairPrompt: (error: string, rejectedOutput: string, hint?: ResponseRepairHint) => string;
+    /** What a model is told when its reply was cut off at the response length limit. */
+    responseTruncatedGuidance: string;
     providerCallFailed: (role: string, model: string) => string;
+    executionContextCompression: (provider: string, model: string, before: number, after: number, limit: number, fits: boolean) => string;
     scoreReadFailed: (path: string, message: string) => string;
     scoreChanged: (provider: string, score: string, previous: string) => string;
     scorePersistFailed: (message: string) => string;
@@ -26,9 +39,35 @@ export interface Messages {
     scoreFileSemantics: string;
   };
 
+  deliveryGateReport: {
+    title: (phase: string) => string;
+    evaluatedAt: string;
+    outcome: string;
+    passed: string;
+    failed: (errors: number) => string;
+    checks: string;
+    command: string;
+    exitCode: string;
+    timedOut: string;
+    stdout: string;
+    stderr: string;
+    inspection: string;
+    finding: string;
+    setAside: string;
+    setAsideNote: (directory: string) => string;
+    contractBases: string;
+    contractBasesNote: string;
+  };
   system: {
+    preflightNoProvider: (pools: string) => string;
+    preflightStillEmpty: (server: string, pools: string) => string;
+    workspaceLocked: (owner: { pid: number; host: string; command: string; startedAt: string }, file: string) => string;
     configEnvMissing: (names: string) => string;
     unhandledError: (message: string) => string;
+    permissionDeniedStop: (operation: string, target: string, consequence: string, reason?: string) => string;
+    permissionPromptRisk: (risk: string) => string;
+    permissionPromptScope: (scope: string) => string;
+    permissionDenialReasonPrompt: string;
     unsupportedSubprocessNetworkOff: string;
     dockerInsideContainerUnsupported: string;
     smokeHeader: (baseUrl: string) => string;
@@ -36,6 +75,21 @@ export interface Messages {
     smokeFail: (model: string, message: string) => string;
   };
 
+  // ───────── permission requests Runtime asks the user to decide ─────────
+  permissionRequest: {
+    fileWrite: PermissionRequestText<[step: string, tool: string]>;
+    addDependency: PermissionRequestText<[step: string]>;
+    installDeps: PermissionRequestText<[step: string]>;
+    runTests: PermissionRequestText<[step: string]>;
+    runProgram: PermissionRequestText<[step: string]>;
+    httpFetch: PermissionRequestText<[step: string]>;
+    sandboxSync: PermissionRequestText<[tool: string, manifest: string]>;
+    gitSnapshots: PermissionRequestText;
+    sandboxBuild: PermissionRequestText;
+    mergeChangeSet: PermissionRequestText;
+    projectAudit: PermissionRequestText;
+    liveScenarios: PermissionRequestText;
+  };
   plugins: {
     invalidId: (id: string) => string;
     duplicateId: (id: string) => string;
@@ -138,6 +192,11 @@ export interface Messages {
     optIntent: string;
     optBaselinePlan: string;
     optProjectFile: string;
+    optChangeRequest: string;
+    optRetryCrReview: string;
+    optPhaseGateCorrection: string;
+    optRecheckCrDiagnosis: string;
+    optRetryCrDiagnosis: string;
     optDebugWikiPath: string;
     optRecordReplay: string;
     optRecordReplayPath: string;
@@ -151,7 +210,7 @@ export interface Messages {
     optPromote: string;
     optCleanup: string;
     optDockerQualification: string;
-    invalidLocale: (value: string) => string;
+    invalidLocale: (value: string, supported: string) => string;
     invalidIntent: (value: string, allowed: string) => string;
     invalidPhase: (value: string, allowed: string) => string;
     invalidStepId: (value: string) => string;
@@ -232,10 +291,53 @@ export interface Messages {
     topicLoaded: (path: string) => string;
     requirementEmptyExit: string;
     requirementInputHint: string;
-    spinClarify: string;
-    clarifySucceed: (n: number) => string;
+    spinClarify: (questionId: string) => string;
+    clarifyAsked: (questionId: string) => string;
     clarifyFail: string;
     clarifyChoiceHint: (range: string) => string;
+    /** Shown before each question: settled dimensions, the feasibility verdict and the budget used. */
+    clarifyProgress: (settled: number, total: number, verdict: ClarificationFeasibilityVerdict, percent: number) => string;
+    resumeIntake: (answers: number) => string;
+    intakeDraftInvalid: string;
+    /** A credential-looking value was masked in an answer before it was kept anywhere. */
+    answerRedacted: string;
+    /** The user closed a prompt without answering; Build ends as cancelled. */
+    interactionDismissed: string;
+    /** The two questions code asks before the dynamic clarification; option texts are what the user picks. */
+    intakeLanguage: { question: string; why: string; options: { python: string; typescript: string } };
+    intakeDeliverable: { question: string; why: string; options: { application: string; library: string; mixed: string } };
+    intakeDecided: (subject: string, value: string, source: 'baseline' | 'requirement' | 'topic') => string;
+    intakeSubjects: { language: string; deliverable: string };
+    clarifyEnded: {
+      clear: (asked: number) => string; proceed: (asked: number) => string; narrowed: (asked: number) => string;
+    };
+    /** What the user sees, and what is recorded, when the model judges the requirement undeliverable. */
+    infeasible: {
+      spin: string;
+      header: (summary: string) => string;
+      blockerKinds: Record<CapabilityBlockerKind, string>;
+      scope: (scope: string) => string;
+      prompt: string;
+      choices: { narrow: string; revise: string; proceed: string; cancel: string };
+      /** The transcript question recorded when the user accepts the narrowed scope. */
+      narrowQuestion: (summary: string) => string;
+      narrowAnswer: (scope: string) => string;
+      reviseEditorMsg: string;
+      auditRevised: string;
+      cancelled: string;
+    };
+    /** The final assessment: the budget is used up or the answers stopped settling anything. */
+    final: {
+      spin: string;
+      header: (reason: ClarificationFinalReason, stallTurns: number) => string;
+      unresolved: (summary: string) => string;
+      choices: { continue: string; narrow: string; revise: string; proceed: string; cancel: string };
+      reviseCondensedMsg: string;
+      condensedConfirmed: string;
+      /** The summary of a final assessment intake built itself because the model gave no usable one. */
+      codeSummary: string;
+      codeBuilt: string;
+    };
     addendaConfirm: string;
     addendaEditorMsg: string;
     auditClarifyAnswer: (qid: string, q: string) => string;
@@ -274,11 +376,86 @@ export interface Messages {
     topicPreamble: string;
     topicSecRequirement: string;
     topicSecClarify: string;
+    topicSecDecisions: string;
+    topicSecOpen: string;
+    topicOpenNote: string;
+    topicSecAssumptions: string;
+    topicAssumptionsNote: string;
+    topicSecFeasibility: string;
+    topicFeasibility: {
+      verdict: (verdict: ClarificationFeasibilityVerdict) => string;
+      narrowed: (scope: string) => string;
+      proceeded: string;
+    };
     topicSecAddenda: string;
     topicSecBaseline: string;
   };
 
   // ───────── inspect (xcompiler ls / show) ─────────
+  /** Built-in tool descriptions and the hints tools return; read by the model in the prompt language. */
+  tools: {
+    readFile: { description: string };
+    writeFile: { description: string; chunkTooLarge: (size: number, limit: number) => string };
+    appendFile: { description: string; chunkTooLarge: (size: number, limit: number) => string };
+    listDir: { description: string };
+    replaceInFile: { description: string; noOpRefused: string; nearbyHint: string; firstLineMissing: string };
+    codeSearch: { description: string };
+    analyzeError: { description: string; missingModule: (name: string) => string; failedTests: (count: number) => string };
+    runProgram: {
+      description: string;
+      baselineExecutionDeferred: string;
+      expectExitCodeInvalid: (value: string) => string;
+      expectExitCodeForTestRunner: string;
+      expectedExitMismatch: (expected: number, actual: number) => string;
+      declareExpectedExit: (exitCode: number) => string;
+    };
+    runTests: {
+      description: string;
+      declaredTestsUnwritten: (files: string) => string;
+      coverageReportOutside: (report: string) => string;
+      refusedOptions: (options: string) => string;
+      scopeNotAllowed: (requested: string, gate: string) => string;
+      /** Why a pytest exit reached no verdict, by exit code. */
+      pytestWithoutVerdict: Readonly<Record<3 | 4 | 5, string>>;
+      importDepth: (specifier: string, testPath: string, directory: string, prefix: string) => string;
+    };
+    /** What a TypeScript runner's failure means when it is not the product failing. */
+    typescriptRunner: {
+      commandNotInstalled: string;
+      sourcesPending: string;
+      manifestMissing: (root: string, subject: 'tests' | 'program') => string;
+    };
+    installDeps: { description: string };
+    applyPatch: { description: string; noFileDiff: string };
+    /** Why a write to a test an earlier Phase delivered was refused, and what makes it acceptable. */
+    contractBasis: {
+      required: (paths: string, documents: string) => string;
+      malformed: (documents: string) => string;
+      documentNotCitable: (document: string, documents: string) => string;
+      quoteTooShort: (minimum: number) => string;
+      quoteNotFound: (document: string) => string;
+      changeRequestNotAccepted: (changeRequest: string) => string;
+      changeRequestNotCovering: (paths: string, documents: string) => string;
+      notSuperseded: (path: string, reason: string) => string;
+      refusedWithChange: (path: string, reason: string) => string;
+      evidenceTooLarge: (path: string, part: 'change' | 'test' | 'requirements') => string;
+      judgementUnavailable: string;
+      deliveredVersionUnreadable: (path: string) => string;
+      unregisteredChange: (paths: string) => string;
+    };
+    addDependency: { description: string };
+  };
+  /** Comments XCompiler writes into the generated project's own files: a deliverable, in the user's language. */
+  generated: {
+    pathBootstrap: string[];
+    conftest: string[];
+    fileManifest: { heading: string; intro: (scannedAt?: string) => string; count: (files: number) => string; path: string; type: string };
+  };
+  /** Prompt translation between the user's locale and the models' English. */
+  translation: {
+    /** A translation failed; the text went on as the user or the model wrote it. */
+    fallback: (texts: number) => string;
+  };
   inspect: {
     noPlanFound: string;
     digestLabel: string;
@@ -293,7 +470,7 @@ export interface Messages {
     planStatusSummary: (total: number, done: number, ready: number, blocked: number, running: number) => string;
     planReadFailed: (path: string, message: string) => string;
     stepHeader: (id: string, phase: string, title: string, state: string, attempts: number, maxAttempts: number) => string;
-    stepRoleTools: (role: string, tools: string) => string;
+    stepRoleTools: (type: string, tools: string) => string;
     stepDependsOn: (ids: string) => string;
     outputStatus: (exists: boolean, path: string) => string;
     auditEntry: (ts: string, kind: string, message: string) => string;
@@ -324,10 +501,66 @@ export interface Messages {
     auditTestFilesMissing: string;
     auditEntrypointOk: (command: string) => string;
     auditEntrypointFailed: (command: string) => string;
+    auditScenarioInputsMissing: (scenario: string, inputs: string) => string;
+    auditScenarioContractContradicts: (scenario: string, exitCode: number, declared: number) => string;
+    auditScenarioAddendumSuggestion: (scenario: string, exitCode: number, expected: string) => string;
+    auditScenarioUnverifiable: (scenario: string, exitCode: number) => string;
+    auditScenarioInspectSuggestion: (scenario: string, expected: string) => string;
+    auditScenarioInspectReviewSuggestion: (scenario: string) => string;
+    auditScenarioPlanConflict: (scenario: string) => string;
     auditPackageJsonMissing: string;
     auditScriptMissing: (name: string) => string;
     auditCommandOk: (name: string) => string;
     auditCommandFailed: (name: string, exitCode: number, timedOut: boolean) => string;
+    auditTestsFailedForOwner: (owner: string, count: number, total: number) => string;
+    userChangeRequestUnreadable: (path: string, detail: string) => string;
+    userChangeRequestMalformed: (detail: string) => string;
+    userChangeRequestPhaseNotOpen: (phase: string, state: string) => string;
+    userChangeRequestArtifactMissing: (paths: string) => string;
+    userChangeRequestArtifactNotOwned: (paths: string, step: string) => string;
+    userChangeRequestIdConflict: (id: string, ticket: string) => string;
+    userChangeRequestValid: (id: string, step: string) => string;
+    userChangeRequestAlreadyAccepted: (id: string, ticket: string) => string;
+    userChangeRequestAccepted: (id: string, ticket: string, step: string) => string;
+    phaseRecovered: (phase: string) => string;
+    iterationPrepared: (completed: string, next: string) => string;
+    ticketRouted: (creator: string, ticket: string, assignee: string) => string;
+  };
+
+  /** What a delivery released, printed when a Phase delivers and again for the whole project at the end. */
+  deliveryListing: {
+    phaseHeading: (phase: string) => string;
+    projectHeading: string;
+    release: (tag: string | undefined, revision: string) => string;
+    noRevision: string;
+    documents: string;
+    documentKind: { readme: string; quickstart: string; apiGuide: string; delivery: string; report: string };
+    gate: string;
+    files: (count: number) => string;
+    rootGroup: string;
+  };
+
+  // ───────── why a run stopped: records render these in English, the terminal in the user's language ─────────
+  runStop: {
+    gateWithoutRoutableFindings: () => string;
+    gateFindingsLeftNoWork: (codes: string) => string;
+    sandboxBuildFailed: (detail: string) => string;
+    pendingMergeIntegration: (status: string) => string;
+    mergeIntegration: (status: string) => string;
+    mergeGateFailed: () => string;
+    mergeConflict: (branch: string, files: string) => string;
+    mergeAuthorizationRequired: () => string;
+    noDownstreamVerification: (ticket: string) => string;
+    crDiagnosisReviewUnresolved: (ticket: string, detail: string) => string;
+    evidenceStorageFailed: (ticket: string, detail: string) => string;
+    frameworkExecutionFailed: (ticket: string, detail: string) => string;
+    permissionBlocked: (ticket: string, detail: string) => string;
+    infrastructureFailure: (ticket: string, detail: string) => string;
+    gateAuditPermissionDenied: () => string;
+    gateLiveScenarioPermissionDenied: () => string;
+    gateUnjudged: (detail: string) => string;
+    gateAuditFailed: (errors: number) => string;
+    unchangedRepairRecurred: (detail: { ticketName: string; targetStepName: string; failureCode: string; changelistName: string }) => string;
   };
 
   // ───────── engine ─────────
@@ -352,25 +585,9 @@ export interface Messages {
 
   // ───────── Agent system prompts (large blocks) ─────────
   prompts: {
-    plannerSystem: (profile: LanguageProfile) => string;
     plannerPhasePlanSystem: (profile: LanguageProfile) => string;
     plannerPhaseDecomposeSystem: (profile: LanguageProfile) => string;
-    plannerClarify: (
-      rawRequirement: string,
-      opts?: {
-        intent?: 'greenfield' | 'feature' | 'refactor' | 'self';
-        hasBaseline?: boolean;
-        complex?: boolean;
-        projectShapeAmbiguous?: boolean;
-        languageAmbiguous?: boolean;
-      },
-    ) => string;
-    plannerDecompose: (
-      rawRequirement: string,
-      qa: string,
-      addenda: string,
-      opts?: { intent?: 'greenfield' | 'feature' | 'refactor' | 'self'; baseline?: string },
-    ) => string;
+    plannerClarifyTurn: (context: ClarificationParseContext) => string;
     plannerPhasePlan: (
       rawRequirement: string,
       qa: string,
@@ -389,20 +606,69 @@ export interface Messages {
       },
     ) => string;
     plannerClarifySystem: string;
+    /** The correction appended after a planner reply fails its plan contract. */
+    plannerValidationFeedback: (message: string) => string;
+    /** Labels of a clarification transcript handed to planning. */
+    clarificationTranscript: { options: string; why: string };
     plannerSelfMode: string;
     executorSystem: (profile: LanguageProfile) => string;
     executorDebugBlock: (reason: string, suggestions?: string) => string;
     executorGlobalBlock: (globalPrompt: string) => string;
+    executorPlanContractBlock: (contract: PlanContract) => string;
+    executorAcceptedContractChangesBlock: (changes: readonly AcceptedContractChange[]) => string;
     executorContextBlock: (context: string) => string;
-    executorRoleBlock: (identity: {
-      rolePrompt: string;
-      capabilityPrompt: string;
-      prohibitions: readonly string[];
-    }) => string;
     executorStepBlock: (stepSystemPrompt: string) => string;
     executorSkillBlock: (hints: string[]) => string;
     executorUserPromptOutro: string;
+    /** Earlier Phases' tests this Step inherited, rendered beside its writable paths. */
+    executorInheritedTests: (paths: string, documents: string) => string;
     executorFeedbackHeader: string;
+    executorFeedbackProtocolRejected: (diagnostic: string) => string;
+    /** What the executor tells the model after a turn, beyond the fixed lines above. */
+    executorFeedbackText: {
+      crOwnedArtifactsUnproven: (artifacts: string) => string;
+      missingOutputsDoneWithoutActions: (missing: string) => string;
+      crConvergence: string;
+      outputProgressStalled: (rounds: number, missing: string) => string;
+      directRepairTarget: (missing: string) => string;
+      noProgressCreateFirst: (first: string) => string;
+      noProgressComplete: string;
+      validationContractRepair: string;
+      deferredDispositionMissing: string;
+      deferredArtifactsOwned: (artifacts: string) => string;
+      deferredArtifactsUninspected: (artifacts: string) => string;
+      invalidBugNoopHandoff: (detail: string) => string;
+      crAllArtifactsOwned: (category: string, artifacts: string) => string;
+      crOwnedArtifactInScope: (category: string, artifacts: string) => string;
+      crVerificationRequired: (category: string, artifacts: string) => string;
+      crDispositionMissing: string;
+      qualityGateIncomplete: (missing: string) => string;
+      validationDefectRejected: string;
+      permissionAdaptation: (capabilities: string) => string;
+      pathArgumentMissing: string;
+      unresolvedFailures: (failures: string) => string;
+      replaceCountRecovery: string;
+      contentArgumentInvalid: string;
+      addDependencyArgs: string;
+      commandAliasCorrection: string;
+      deferredVerificationCompletion: (phase: string, stepId: string) => string;
+      invalidCompletionUnresolved: string;
+      verificationSkippedAfterFailedChange: (tool: string) => string;
+      providerOutputRejected: (error: string) => string;
+    };
+    /** The development delivery gate's guidance for a Step whose paired baseline does not run yet. */
+    executorBaselineGate: {
+      validateDeliverables: string;
+      preCodeCorrection: string;
+      contractChange: string;
+      sourceDelivery: string;
+      initialPass: string;
+      keepTestsExecutable: string;
+      onlyExecutionDeferred: string;
+      blockedByNotGaps: string;
+    };
+    /** Files under a verification supplement root that are not executable tests. */
+    invalidSupplementRepair: (root: string, files: readonly string[], language: 'python' | 'typescript') => string;
     executorFeedbackVerifyOk: string;
     executorFeedbackVerifyMissing: (paths: string) => string;
     executorFeedbackReadOnlyLoopWarning: (rounds: number, targets: string) => string;
@@ -417,6 +683,66 @@ export interface Messages {
   };
 
   // ───────── doctor (xcompiler doctor / startup env-check) ─────────
+  // ───────── Rule block (prefix of every business and Rule-selection request) ─────────
+  ruleBlock: {
+    /** Framework lines before the Rule groups; Rule text never redefines them. */
+    declaration: string;
+    /** Each level with its binding strength, appended to every rendered Rule (revision 6.1, 6.3). */
+    levels: Record<(typeof RULE_LEVELS)[number], string>;
+  };
+
+  ruleCli: {
+    description: string;
+    lsDescription: string;
+    showDescription: string;
+    addDescription: string;
+    updateDescription: string;
+    rmDescription: string;
+    rmDisabled: string;
+    createListDescription: string;
+    discardDescription: string;
+    checkDescription: string;
+    renderDescription: string;
+    exportDescription: string;
+    promoteDescription: string;
+    argList: string;
+    argRule: string;
+    argReference: string;
+    optName: string;
+    optLevel: string;
+    optText: (field: string, locale: string) => string;
+    optFile: string;
+    optSlot: string;
+    optRole: string;
+    optWork: string;
+    optStepWork: string;
+    optLanguage: string;
+    optBaselineDeferred: string;
+    optLocale: string;
+    optOutputLanguage: string;
+    optScope: (dimensions: string) => string;
+    optClearScope: string;
+    optIntent: string;
+    optProjectType: string;
+    optTool: string;
+    optWritablePath: string;
+    optFailureCategory: string;
+    optOutput: string;
+    written: (location: string) => string;
+    removed: (listId: string) => string;
+    added: (reference: string, version: string) => string;
+    created: (listId: string) => string;
+    checkSummary: (lists: number, rules: number) => string;
+    overlayApplied: (listId: string) => string;
+    overlayPending: (listId: string, reason: string) => string;
+    overlayInvalid: (id: string, reason: string, location: string) => string;
+    bindingProblem: (reason: string, slot: string, key?: string) => string;
+    descriptionStyle: (reference: string, locales: string) => string;
+    similarRules: (first: string, second: string, similarity: number) => string;
+    promoted: (files: string) => string;
+    promoteRebuild: string;
+    nothingToPromote: string;
+  };
   doctor: {
     cliDescription: string;
     optStrict: string;

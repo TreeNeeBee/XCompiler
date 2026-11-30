@@ -1,12 +1,14 @@
 import { computeRetryDelayMs, DEFAULT_PROVIDER_RETRY, type ProviderRetryPolicy } from './retry.js';
+import { randomUUID } from 'node:crypto';
 import type { XCompilerConfig } from '../config/config.js';
-import type { Role } from '../core/plan.js';
-import type { AuditLogger } from '../audit/audit.js';
+import type { AuditKind, AuditLogger } from '../audit/audit.js';
+import type { AuditWriteLocation } from '../audit/scoped_persistence.js';
+import { AuditPersistenceError } from '../audit/errors.js';
 import { OllamaClient } from './ollama.js';
 import { OpenAIClient } from './openai.js';
 import type { ScoreStore } from './scores.js';
-import type { ChatMessage, ChatOptions, LLMClient } from './types.js';
-import { t } from '../i18n/index.js';
+import { ModelPoolBindingSchema, type ChatMessage, type ChatOptions, type LLMClient, type ModelPoolBinding } from './types.js';
+import { getPromptLocale, t, tFor } from '../i18n/index.js';
 import type { PluginHost } from '../plugins/host.js';
 import {
   isOllamaProvider,
@@ -17,15 +19,40 @@ import {
   type LLMProbeResult,
 } from './health.js';
 import {
+  estimateMessageTokens,
   normalizeContextWindowTokens,
   resolveSkillOperationWindow,
 } from './window.js';
-import { isLLMRequestError, LLMRequestError } from './errors.js';
+import {
+  isLLMRequestError, LLMRequestError, ProviderCapacityExhausted, ProviderCapacityShortfall, ResponseValidationRejection,
+  type ProviderCapacityFacts,
+} from './errors.js';
 import type { RecordReplayController } from '../application/record_replay/controller.js';
-import { isCancellationError } from '../core/cancellation.js';
+import { isCancellationError } from '../util/cancellation.js';
+import { z } from 'zod';
+import { RecordReplayError } from '../application/record_replay/types.js';
+import { RuleRequestAuditBindingSchema, RuleRequestBindingError } from '../application/rules/rule_request_binding.js';
+import {
+  ProtocolCorrectionAuditBindingSchema, ProtocolCorrectionBindingError,
+  type LLMRequestAuditBinding,
+} from './request_binding.js';
+import { assessResponseCompletion } from './completion_eligibility.js';
+import {
+  captureResponseEvidence,
+  recordedResponseEvidenceDigest,
+  ProviderResponseEvidenceSchema,
+  RoutedResponseEvidenceSchema,
+  type ProviderResponseEvidence,
+  type RoutedResponseEvidence,
+} from './response_evidence.js';
 
 
 type ProviderConfig = XCompilerConfig['llm']['providers'][string];
+interface RequestAuditScope {
+  readonly location: AuditWriteLocation;
+  readonly logicalRequestId: string;
+  readonly providerAttemptId: string;
+}
 
 /** 可用性检查注入点（测试用）；默认走 health.probeLLMProviderAvailability。 */
 export type ProviderAvailabilityProbe = (
@@ -33,11 +60,8 @@ export type ProviderAvailabilityProbe = (
   provider: ProviderConfig,
 ) => Promise<LLMProbeResult>;
 
-export type TicketScoreOutcome =
-  | 'quality-gap'
-  | 'finding-validated'
-  | 'repair-verified'
-  | 'change-verified';
+export type { TicketScoreOutcome } from '../domain/tickets/model_feedback.js';
+import type { TicketScoreOutcome, TicketModelFeedback } from '../domain/tickets/model_feedback.js';
 
 /** 探测结果缓存时长：同一 provider 短时间内多次切换/重试不重复发起探测。 */
 const PROBE_CACHE_TTL_MS = 15_000;
@@ -90,9 +114,9 @@ export class LLMRouter {
   }
 
   /**
-   * 返回某角色的 LLM 客户端：自动包含按评分排序的候选链。
+   * 返回某模型池的 LLM 客户端：自动包含按评分排序的候选链。
    *
-   * 候选集合：roles[role] (数组) ∪ role_fallbacks[role] ∪ fallbacks，去重。
+   * 默认池的候选集合：pools[pool] ∪ fallbacks；显式 Actor 覆盖池只使用池内候选。
    * 模型选择必须在配置中手动指定；不再存在隐式的 default provider。
    * 排序：按 ScoreStore 的评分降序；评分 = 0 的 provider 直接剔除。
    * 链中第一个调用成功即返回；失败 → 自动降评分并尝试下一个。
@@ -108,9 +132,10 @@ export class LLMRouter {
    * a new connection, and a new connection can succeed while the socket the request is blocked on
    * stays black-holed. A healthy verdict here narrows the cause; it does not clear the request.
    */
-  private async diagnoseStall(info: { silentForMs: number; provider?: string; model?: string }): Promise<string | undefined> {
+  private async diagnoseStall(info: { silentForMs: number; provider?: string; model?: string },
+    scope?: RequestAuditScope): Promise<string | undefined> {
     try {
-      const { runDoctor } = await import('../core/doctor.js');
+      const { runDoctor } = await import('../application/diagnostics/doctor.js');
       const report = await runDoctor({ configPath: this.configPath, probeTimeoutMs: 10_000 });
       const bad = report.sections
         .flatMap((section) => section.items
@@ -128,25 +153,28 @@ export class LLMRouter {
         silentForMs: info.silentForMs,
         fails: report.fails,
         warns: report.warns,
-      });
+        ...(scope ? { logicalRequestId: scope.logicalRequestId, providerAttemptId: scope.providerAttemptId } : {}),
+      }, scope ? { persistence: 'required', location: scope.location } : undefined);
       return `after ${silentFor} of silence — ${summary}`;
-    } catch {
+    } catch (cause) {
+      if (scope && cause instanceof AuditPersistenceError) throw cause;
       // A diagnosis that fails must not become the failure. The request's own error still stands.
       return undefined;
     }
   }
 
-  for(role: Role, options: { providerPool?: readonly string[] } = {}): LLMClient {
-    const candidates = this.resolveChain(role, options.providerPool);
-    if (candidates.length === 0) {
-      throw new LLMRequestError(`LLM provider not configured for role: ${role}`, {
-        code: 'provider_not_configured', mode: 'router', retryable: false, switchProvider: false,
-      });
-    }
+  /**
+   * The client for a named model pool. `label` names the caller in audit and Plugin hooks — normally
+   * the role id of the actor speaking — and defaults to the pool name.
+   */
+  forPool(pool: string | ModelPoolBinding, options: { label?: string } = {}): LLMClient {
+    const binding = this.poolBinding(pool);
+    const role = options.label ?? binding.modelPool;
+    const candidates = binding.allowedProviders;
     const ranked = this.rankByScore(candidates);
     if (ranked.length === 0) {
       throw new LLMRequestError(
-        `No usable LLM provider for role ${role}: candidates [${candidates.join(', ')}] ` +
+        `No usable LLM provider for pool ${binding.modelPool} (${role}): candidates [${candidates.join(', ')}] ` +
           `are disabled or unreachable in this run. Run preflight or restore at least one provider in config.`,
         { code: 'provider_unavailable', mode: 'router', retryable: true, switchProvider: true },
       );
@@ -160,7 +188,7 @@ export class LLMRouter {
       }))
       .filter((x): x is ChainEntry => !!x.client);
     if (clients.length === 0) {
-      throw new LLMRequestError(`No usable LLM provider in chain for role ${role}: [${ranked.join(', ')}]`, {
+      throw new LLMRequestError(`No usable LLM provider in chain for pool ${binding.modelPool} (${role}): [${ranked.join(', ')}]`, {
         code: 'provider_unavailable', mode: 'router', retryable: true, switchProvider: true,
       });
     }
@@ -170,7 +198,7 @@ export class LLMRouter {
       String(role),
       this.scores,
       (name, maxAgeMs) => this.availability(name, maxAgeMs),
-      (info) => this.diagnoseStall(info),
+      (info, scope) => this.diagnoseStall(info, scope),
     );
     const observable = this.audit
       ? wrapWithAudit(composite, String(role), this.audit)
@@ -180,9 +208,66 @@ export class LLMRouter {
       : observable;
   }
 
-  /** 返回某角色按当前评分/可用性解析后的首选 provider 与模型，供启动诊断使用。 */
-  primarySelection(role: Role): { provider: string; model: string } | undefined {
-    const ranked = this.rankByScore(this.resolveChain(role));
+  /** Internal protocol-correction transport. The owning coordinator must persist its allowance before calling it. */
+  forProtocolCorrection(original: RoutedResponseEvidence): LLMClient {
+    const parsed = RoutedResponseEvidenceSchema.safeParse(original);
+    if (!parsed.success) throw new LLMRequestError('Protocol correction requires valid original response evidence', {
+      code: 'invalid_response', mode: 'router', retryable: false, switchProvider: false,
+      details: { stage: 'protocol-correction-producer' },
+    }, { cause: parsed.error });
+    const source = parsed.data;
+    const completion = assessResponseCompletion(source);
+    if (!completion.eligibleForProtocolCalibration || source.capture.status !== 'recorded') {
+      throw new LLMRequestError('Original response is not eligible for protocol correction', {
+        code: 'invalid_response', mode: 'router', retryable: false, switchProvider: false,
+        provider: source.provider, model: source.model, details: { completion },
+      });
+    }
+    const configured = this.cfg.llm.providers[source.provider];
+    if (!configured) throw new LLMRequestError('Original protocol-correction provider is not configured', {
+      code: 'provider_not_configured', mode: 'router', retryable: false, switchProvider: false,
+      provider: source.provider,
+    });
+    const protocol = source.capture.response.protocol;
+    if ((protocol === 'openai' && !isOpenAICompatibleProvider(configured))
+      || (protocol === 'ollama' && !isOllamaProvider(configured))) {
+      throw new LLMRequestError('Original provider protocol no longer matches its configuration', {
+        code: 'invalid_response', mode: 'router', retryable: false, switchProvider: false,
+        provider: source.provider, details: { recordedProtocol: protocol, configuredProtocol: configured.type },
+      });
+    }
+    if (!this.audit) throw new ProtocolCorrectionBindingError('audit_unavailable', {
+      logicalRequestId: source.logicalRequestId, provider: source.provider,
+    });
+    // The reported producer may be a revision behind the configured alias. Never replace the
+    // business client's alias, rank by score, or substitute another configured provider here.
+    const actualModel = source.capture.response.reportedModels[0]!;
+    const rawClient = createClient(source.provider, { ...configured, model: actualModel }, this.cfg.llm.stall_diagnosis_after_ms)!;
+    const client = this.recordReplay?.enabled('llm')
+      ? recordReplayClient(source.provider, rawClient, this.recordReplay) : rawClient;
+    const fixed = new FallbackClient([{
+      name: source.provider, client,
+      contextWindowTokens: normalizeContextWindowTokens(configured.context_window),
+      retry: configured.retry ?? DEFAULT_PROVIDER_RETRY,
+    }], this.audit, 'protocol-correction', undefined, undefined,
+    (info, scope) => this.diagnoseStall(info, scope), {
+      logicalRequestId: source.logicalRequestId, providerAttemptId: source.providerAttemptId,
+    });
+    const observable = wrapWithAudit(fixed, 'protocol-correction', this.audit);
+    const wrapped = this.plugins && this.plugins.size > 0
+      ? this.plugins.wrapLLM(observable, 'protocol-correction') : observable;
+    return {
+      name: wrapped.name,
+      chat: async (messages, options) => {
+        validateProtocolCorrectionOptions(options);
+        return wrapped.chat(messages, { ...options, scoreSuccess: false });
+      },
+    };
+  }
+
+  /** 返回某模型池按当前评分/可用性解析后的首选 provider 与模型，供启动诊断使用。 */
+  primarySelection(pool: string | ModelPoolBinding): { provider: string; model: string } | undefined {
+    const ranked = this.rankByScore(this.poolBinding(pool).allowedProviders);
     for (const provider of ranked) {
       const config = this.cfg.llm.providers[provider];
       if (config && this.clients.has(provider)) return { provider, model: config.model };
@@ -191,8 +276,8 @@ export class LLMRouter {
   }
 
   /** Context window for the currently ranked primary provider. */
-  primaryContextWindow(role: Role): number {
-    const ranked = this.rankByScore(this.resolveChain(role));
+  primaryContextWindow(pool: string | ModelPoolBinding): number {
+    const ranked = this.rankByScore(this.poolBinding(pool).allowedProviders);
     const provider = ranked.find((name) => this.clients.has(name));
     return normalizeContextWindowTokens(provider ? this.cfg.llm.providers[provider]?.context_window : undefined);
   }
@@ -202,12 +287,18 @@ export class LLMRouter {
    * Enhance findings penalize the attributed author; verified Bug/CR work
    * rewards the models that produced the accepted repair or change.
    */
-  recordTicketOutcome(
+  async recordTicketOutcome(
     providers: readonly string[],
     outcome: TicketScoreOutcome,
     ticketId: string,
-  ): void {
+    event?: { id: string; feedback: TicketModelFeedback },
+  ): Promise<void> {
     if (!this.scores) return;
+    if (event) {
+      const known = [...new Set(providers)].filter(provider => Object.hasOwn(this.cfg.llm.providers, provider));
+      await this.scores.applyTicketOutcome(event.id, ticketId, event.feedback, known);
+      return;
+    }
     for (const provider of [...new Set(providers)]) {
       if (!this.cfg.llm.providers[provider]) continue;
       const reason = `${outcome} from ${ticketId}`;
@@ -219,31 +310,41 @@ export class LLMRouter {
     }
   }
 
-  private resolveChain(role: Role, providerPool?: readonly string[]): string[] {
-    const out: string[] = [];
-    const push = (n: string | undefined) => {
-      if (n && !out.includes(n)) out.push(n);
-    };
-    // An actor bound to specific providers is authoritative and does not inherit the global
-    // fallback chain: binding a model to one of several parallel actors is meaningless if the run
-    // may silently substitute a different one.
-    if (providerPool && providerPool.length > 0) {
-      for (const n of providerPool) push(n);
-      return out;
+  /** Capture once; a retained request must never resolve its pool against later configuration. */
+  resolvePool(pool: string, options: { inheritFallbacks?: boolean } = {}): ModelPoolBinding {
+    const declared = this.cfg.llm.pools?.[pool];
+    const reason = !Object.hasOwn(this.cfg.llm.pools ?? {}, pool) ? 'unknown_pool'
+      : !Array.isArray(declared) || declared.length === 0 ? 'empty_pool' : undefined;
+    if (reason) throw new LLMRequestError(`LLM provider not configured for model pool: ${pool}`, {
+      code: 'provider_not_configured', mode: 'router', retryable: false, switchProvider: false,
+      details: { stage: 'model-pool', reason, pool },
+    });
+    const inheritFallbacks = options.inheritFallbacks ?? true;
+    const allowedProviders = [...new Set([
+      ...declared!, ...(inheritFallbacks ? this.cfg.llm.fallbacks ?? [] : []),
+    ])];
+    return this.poolBinding({ modelPool: pool, inheritFallbacks, allowedProviders });
+  }
+
+  private poolBinding(pool: string | ModelPoolBinding): ModelPoolBinding {
+    if (typeof pool === 'string') return this.resolvePool(pool);
+    const parsed = ModelPoolBindingSchema.safeParse(pool);
+    if (!parsed.success) throw new LLMRequestError('Invalid captured model pool binding', {
+      code: 'provider_not_configured', mode: 'router', retryable: false, switchProvider: false,
+      details: { stage: 'model-pool', reason: 'invalid_pool_binding' },
+    }, { cause: parsed.error });
+    for (const provider of parsed.data.allowedProviders) {
+      if (!Object.hasOwn(this.cfg.llm.providers, provider)) throw new LLMRequestError(
+        `Captured model pool ${parsed.data.modelPool} references unconfigured provider: ${provider}`, {
+          code: 'provider_not_configured', mode: 'router', retryable: false, switchProvider: false,
+          provider, details: { stage: 'model-pool', reason: 'unknown_provider', pool: parsed.data.modelPool },
+        });
     }
-    const explicit = this.cfg.llm.role_fallbacks?.[role];
-    if (explicit && explicit.length > 0) {
-      for (const n of explicit) push(n);
-      return out;
-    }
-    // roles[role] 现已是数组形式（schema transform 强制）
-    for (const n of this.cfg.llm.roles?.[role] ?? []) push(n);
-    for (const f of this.cfg.llm.fallbacks ?? []) push(f);
-    return out;
+    return Object.freeze({ ...parsed.data, allowedProviders: Object.freeze(parsed.data.allowedProviders) });
   }
 
   /** 按评分降序排序；评分 = 0 的剔除；并列保持声明顺序（稳定排序）。 */
-  private rankByScore(names: string[]): string[] {
+  private rankByScore(names: readonly string[]): string[] {
     if (!this.scores) return names.filter((name) => !this.unavailable.has(name));
     const scored = names.map((n, i) => ({ n, i, s: this.scores!.get(n) }));
     return scored
@@ -280,7 +381,9 @@ class FallbackClient implements LLMClient {
     private readonly scores?: ScoreStore,
     private readonly availability?: (name: string, maxAgeMs?: number) => Promise<LLMProbeResult | undefined>,
     /** Explains total provider silence. Supplied by the router, which may import the checks. */
-    private readonly diagnoseStall?: (info: { silentForMs: number; provider?: string; model?: string }) => Promise<string | undefined>,
+    private readonly diagnoseStall?: (info: { silentForMs: number; provider?: string; model?: string },
+      scope?: RequestAuditScope) => Promise<string | undefined>,
+    private readonly protocolCorrection?: Pick<RoutedResponseEvidence, 'logicalRequestId' | 'providerAttemptId'>,
   ) {
     this.name = chain.length === 1
       ? chain[0]!.client.name
@@ -297,14 +400,53 @@ class FallbackClient implements LLMClient {
    *     先探测确认端点在线再重试一次（流式错误降级为非流式）；端点不可达 → 立即切换。
    */
   async chat(messages: ChatMessage[], options?: ChatOptions): Promise<string> {
+    const requiredAuditLocation = options?.requiredAuditLocation
+      ? Object.freeze({ ...options.requiredAuditLocation }) : undefined;
+    if (this.protocolCorrection) {
+      validateProtocolCorrectionOptions(options);
+      options = { ...options, scoreSuccess: false };
+    }
+    const logicalRequestId = options?.logicalRequestId === undefined ? randomUUID() : z.uuid().parse(options.logicalRequestId);
+    const responseValidator = options?.validateResponse;
+    if (responseValidator !== undefined) {
+      const unsupported = ['validate', 'streamStopWhen'].filter((key) => options?.[key as keyof ChatOptions] !== undefined);
+      if (typeof responseValidator !== 'function' || unsupported.length || !this.audit) {
+        throw new LLMRequestError('Response validation requires one validator and raw audit authority', {
+          code: 'request_failed', mode: 'router', retryable: false, switchProvider: false,
+          details: { stage: 'response-validation-options', unsupported, missingAudit: !this.audit,
+            invalidValidator: typeof responseValidator !== 'function' },
+        });
+      }
+      options?.signal?.throwIfAborted();
+    }
+    if (options?.prepareProviderRequest && (!responseValidator || !requiredAuditLocation
+      || typeof options.beforeProviderRequest !== 'function')) {
+      throw new RuleRequestBindingError('invalid', { logicalRequestId, stage: 'execution-projection-options' });
+    }
+    if (requiredAuditLocation && !this.audit) throw new RuleRequestBindingError('audit_unavailable', {
+      logicalRequestId, stage: 'required-audit-location',
+    });
+    const auditEvent = async (kind: AuditKind, message: string, data: Record<string, unknown>,
+      preceding?: { error: unknown; required?: true }): Promise<void> => {
+      try {
+        await this.audit?.event(kind, message, requiredAuditLocation ? { ...data, logicalRequestId } : data,
+          requiredAuditLocation ? { persistence: 'required', location: requiredAuditLocation }
+            : preceding?.required ? { persistence: 'required' } : undefined);
+      } catch (cause) {
+        throw (requiredAuditLocation || responseValidator) && preceding ? preserveAuditFailure(preceding.error, cause) : cause;
+      }
+    };
     let lastErr: unknown;
     const failures: string[] = [];
     // Whether each recorded failure was the provider itself failing, or the model's content being
     // refused by the caller's own contract. A run must not stop because every provider returned a
     // turn the contract rejected: that is a round the Step can still be told to correct, and it
     // reached the orchestrator as an infrastructure failure that aborted the whole run.
-    const failureKinds: ('content' | 'transport')[] = [];
+    const failureKinds: ('content' | 'transport' | 'capacity')[] = [];
+    // Providers whose window cannot hold the required request; only these, never trimmed content.
+    const capacityShortfalls: ProviderCapacityFacts[] = [];
     for (let i = 0; i < this.chain.length; i++) {
+      if (responseValidator) options?.signal?.throwIfAborted();
       const c = this.chain[i]!;
       // 冷启动 / 切换时的可用性检查（规则 1 / 2）。
       const isSwitch = i > 0;
@@ -313,7 +455,7 @@ class FallbackClient implements LLMClient {
         isSwitch ? PROBE_CACHE_TTL_MS : FallbackClient.COLD_START_PROBE_MAX_AGE_MS,
       );
       if (health && !health.ok) {
-        await this.audit?.event(
+        await auditEvent(
           'note',
           `${this.role} availability check failed for ${c.client.name}: ${health.detail}`,
           {
@@ -339,6 +481,8 @@ class FallbackClient implements LLMClient {
         1 + c.retry.max_retries,
       );
       for (let providerAttempt = 1; providerAttempt <= maxProviderAttempts; providerAttempt++) {
+        const providerAttemptId = randomUUID();
+        const observations: ProviderResponseEvidence[] = [];
         let out: string;
         try {
           options?.onProviderStart?.(c.name, c.client.name, {
@@ -346,16 +490,39 @@ class FallbackClient implements LLMClient {
             switched: isSwitch,
           });
         } catch { /* display only */ }
-        const operationWindow = resolveSkillOperationWindow({
+        let projectedMessages = providerMessages;
+        let projectedMaxTokens: number | undefined;
+        let projectedWindow: ReturnType<typeof resolveSkillOperationWindow> | undefined;
+        let reportCompression: (() => Promise<void>) | undefined;
+        if (options?.prepareProviderRequest) {
+          options.signal?.throwIfAborted();
+          const projected = options.prepareProviderRequest({
+            logicalRequestId, providerAttemptId, provider: c.name, model: c.client.name,
+            messages: Object.freeze(providerMessages.map(message => Object.freeze({ ...message }))),
+            contextWindowTokens: c.contextWindowTokens,
+          });
+          if (!Number.isInteger(projected.maxTokens) || projected.maxTokens <= 0
+            || projected.maxTokens !== projected.window.responseTokenBudget
+            || projected.window.contextWindowTokens !== c.contextWindowTokens) {
+            throw new RuleRequestBindingError('invalid', { logicalRequestId, providerAttemptId, stage: 'execution-window-projection' });
+          }
+          projectedWindow = { ...projected.window };
+          projectedMessages = projected.messages.map(message => ({ ...message }));
+          projectedMaxTokens = projected.maxTokens;
+          reportCompression = projected.reportCompression;
+          options.signal?.throwIfAborted();
+        }
+        const operationWindow = projectedWindow ?? resolveSkillOperationWindow({
           contextWindowTokens: c.contextWindowTokens,
-          promptChars: messages.reduce((sum, message) => sum + message.content.length, 0),
+          promptTokens: estimateMessageTokens(projectedMessages),
         });
         if (providerAttempt === 1) {
-          await this.audit?.event(
+          await auditEvent(
             'note',
             `${this.role} operation window updated for ${c.name}: context=${operationWindow.contextWindowTokens} tokens`,
             {
               messageId: 'llm.operation_window_updated',
+              ...(requiredAuditLocation ? { providerAttemptId } : {}),
               provider: c.name,
               model: c.client.name,
               switched: isSwitch,
@@ -371,36 +538,136 @@ class FallbackClient implements LLMClient {
         const providerOptions: ChatOptions = {
           ...attemptOptions,
           maxTokens:
-            typeof attemptOptions?.maxTokens === 'number'
-              ? Math.min(attemptOptions.maxTokens, operationWindow.responseTokenBudget)
-              : operationWindow.responseTokenBudget,
+            typeof projectedMaxTokens === 'number' ? projectedMaxTokens
+              : typeof attemptOptions?.maxTokens === 'number'
+                ? Math.min(attemptOptions.maxTokens, operationWindow.responseTokenBudget)
+                : operationWindow.responseTokenBudget,
           // The caller supplies the explanation because the transport may not import it. A caller
           // that already wants its own stall handling keeps it.
-          onStall: attemptOptions?.onStall ?? this.diagnoseStall,
+          onStall: attemptOptions?.onStall ?? (requiredAuditLocation && this.diagnoseStall
+            ? (info) => this.diagnoseStall!(info, { location: requiredAuditLocation, logicalRequestId, providerAttemptId })
+            : this.diagnoseStall),
+          // Each transport attempt gets a fresh collector, including retries and fallback. Caller
+          // callbacks cannot replace the evidence used for this attempt's required audit.
+          onProviderResponse: (response) => { observations.push(response); },
         };
+        delete providerOptions.requiredAuditLocation;
+        delete providerOptions.prepareProviderRequest;
+        delete providerOptions.validateResponse;
+        if (responseValidator) {
+          // Callback ownership stays in Router even if caller options change while awaiting a probe.
+          delete providerOptions.validate;
+          delete providerOptions.streamStopWhen;
+        }
+        const attemptMessages = projectedMessages.map((message) => Object.freeze({ ...message }));
+        Object.freeze(attemptMessages);
+        // Guard failures are request/evidence failures, outside all provider retry and score paths.
+        // A window too small for the required request is the one exception: the same request may fit
+        // the next provider of the pool. It is not provider quality and is never retried on this one.
+        // Protocol correction is pinned to its original producer and must not move.
+        let rawBinding: unknown;
         try {
-          out = await c.client.chat(providerMessages, providerOptions);
+          await reportCompression?.();
+          rawBinding = await options?.beforeProviderRequest?.({
+            logicalRequestId, providerAttemptId, provider: c.name, model: c.client.name,
+            messages: attemptMessages, contextWindowTokens: c.contextWindowTokens, maxTokens: providerOptions.maxTokens!,
+          });
+        } catch (error) {
+          if (!(error instanceof ProviderCapacityShortfall) || this.protocolCorrection) throw error;
+          capacityShortfalls.push(error.facts);
+          failures.push(`${c.name}/${c.client.name}: ${error.message}`);
+          failureKinds.push('capacity');
+          lastErr = error;
+          await auditEvent('note', `${this.role} skipped ${c.client.name}: the request exceeds its context window`, {
+            messageId: 'llm.provider_capacity_skipped', ...error.facts, switched: isSwitch,
+          });
+          break;
+        }
+        let requestBinding: LLMRequestAuditBinding | undefined;
+        if (this.protocolCorrection) {
+          const binding = ProtocolCorrectionAuditBindingSchema.safeParse(rawBinding);
+          if (!binding.success) throw new ProtocolCorrectionBindingError('invalid', {
+            logicalRequestId, providerAttemptId, stage: 'final-send-binding',
+          }, { cause: binding.error });
+          if (binding.data.logicalRequestId.toLowerCase() !== this.protocolCorrection.logicalRequestId.toLowerCase()
+            || binding.data.originalProviderAttemptId.toLowerCase() !== this.protocolCorrection.providerAttemptId.toLowerCase()
+            || binding.data.correctionRequestId.toLowerCase() !== logicalRequestId.toLowerCase()
+            || binding.data.logicalRequestId.toLowerCase() === logicalRequestId.toLowerCase()) {
+            throw new ProtocolCorrectionBindingError('invalid', {
+              logicalRequestId, providerAttemptId, stage: 'final-send-identity',
+            });
+          }
+          requestBinding = binding.data;
+          if (!this.audit) throw new ProtocolCorrectionBindingError('audit_unavailable', {
+            logicalRequestId, providerAttemptId, provider: c.name, model: c.client.name,
+          });
+        } else {
+          const binding = RuleRequestAuditBindingSchema.optional().safeParse(rawBinding);
+          if (!binding.success) throw new RuleRequestBindingError('invalid', {
+            logicalRequestId, providerAttemptId, stage: 'final-send-binding',
+          }, { cause: binding.error });
+          requestBinding = binding.data;
+          if (requestBinding?.kind === 'business-input'
+            && (!requiredAuditLocation || requestBinding.logicalRequestId.toLowerCase() !== logicalRequestId.toLowerCase())) {
+            throw new RuleRequestBindingError('invalid', {
+              logicalRequestId, providerAttemptId, stage: 'business-input-identity',
+            });
+          }
+          if (requestBinding && !this.audit) throw new RuleRequestBindingError('audit_unavailable', {
+            logicalRequestId, providerAttemptId, provider: c.name, model: c.client.name,
+            requestKind: requestBinding.kind,
+          });
+        }
+        if (requiredAuditLocation) {
+          await this.audit!.assertWriteLocation(requiredAuditLocation, logicalRequestId, providerAttemptId);
+          options?.signal?.throwIfAborted();
+        }
+        if (responseValidator) options?.signal?.throwIfAborted();
+        try {
+          out = await c.client.chat(attemptMessages, providerOptions);
         } catch (err) {
           // Host/user cancellation is control flow, not provider quality. It must never consume a
           // fallback, trigger a retry, or alter the provider's score.
           if (isCancellationError(err, options?.signal)) throw err;
+          if (err instanceof AuditPersistenceError) throw err;
+          if (err instanceof RecordReplayError) {
+            // This is the compiler's recorded model response, not a generated-project fixture.
+            // Preserve corruption as unavailable required evidence through Executor and PM.
+            if (err.code === 'record_corrupt') throw new AuditPersistenceError({
+              operation: 'validate-recording',
+              target: typeof err.details.target === 'string' ? err.details.target : `llm:${c.name}`,
+              eventKind: 'llm.response',
+              messageId: 'llm.recording_invalid',
+              logicalRequestId,
+              providerAttemptId,
+              systemCode: err.code,
+            }, { cause: err });
+            throw err;
+          }
           lastErr = err;
-          const rateLimited = isRateLimitedLLMError(err);
+          const fixedFailure = this.protocolCorrection && isLLMRequestError(err) ? err.failure : undefined;
+          const rateLimited = this.protocolCorrection
+            ? fixedFailure?.code === 'rate_limited' && fixedFailure.retryable
+            : isRateLimitedLLMError(err);
           const attemptCap = rateLimited
             ? 1 + c.retry.max_retries
             : FallbackClient.MAX_TRANSIENT_PROVIDER_ATTEMPTS;
           const retryDelayMs = rateLimited
-            ? computeRetryDelayMs(providerAttempt, c.retry, providerRetryAfterMs(err))
-            : retryDelayForLLMError(err);
+            ? computeRetryDelayMs(providerAttempt, c.retry, this.protocolCorrection ? undefined : providerRetryAfterMs(err))
+            : this.protocolCorrection ? 0 : retryDelayForLLMError(err);
           if (
             providerAttempt < attemptCap &&
-            (rateLimited || isRetryableLLMError(err))
+            (rateLimited || (this.protocolCorrection
+              ? fixedFailure?.retryable === true && fixedFailure.streamProgress !== 'no-bytes'
+              : isRetryableLLMError(err)))
           ) {
-            const retryWithoutStreaming = shouldRetryWithoutStreaming(err, attemptOptions);
+            const retryWithoutStreaming = this.protocolCorrection
+              ? !!attemptOptions?.onToken && fixedFailure?.streamProgress !== undefined && fixedFailure.streamProgress !== 'no-bytes'
+              : shouldRetryWithoutStreaming(err, attemptOptions);
             if (retryWithoutStreaming) {
               attemptOptions = withoutStreamingOptions(attemptOptions);
             }
-            await this.audit?.event(
+            await auditEvent(
               'note',
               rateLimited
                 // The wait is the whole story here, so it is stated: a reader watching a silent run
@@ -413,6 +680,7 @@ class FallbackClient implements LLMClient {
                 messageId: rateLimited
                   ? 'llm.provider_retry_rate_limited'
                   : retryWithoutStreaming ? 'llm.provider_retry_non_stream' : 'llm.provider_retry',
+                ...(requiredAuditLocation ? { providerAttemptId } : {}),
                 provider: c.name,
                 attempt: i + 1,
                 providerAttempt,
@@ -420,6 +688,7 @@ class FallbackClient implements LLMClient {
                 error: errorMessage(err),
                 retryDelayMs,
               },
+              { error: err },
             );
             if (retryDelayMs > 0) {
               await delay(retryDelayMs);
@@ -430,65 +699,118 @@ class FallbackClient implements LLMClient {
           // 用可用性检查门控一次重试：端点确认在线才重试（流式降级为非流式），
           // 端点不可达则立即故障转移。
           if (
-            providerAttempt < FallbackClient.MAX_TRANSIENT_PROVIDER_ATTEMPTS &&
+            !this.protocolCorrection && providerAttempt < FallbackClient.MAX_TRANSIENT_PROVIDER_ATTEMPTS &&
             isTransientConnectivityLLMError(err)
           ) {
             const gate = await this.availability?.(c.name, FallbackClient.RETRY_GATE_PROBE_MAX_AGE_MS);
             if (gate?.ok) {
               attemptOptions = withoutStreamingOptions(attemptOptions);
-              await this.audit?.event(
+              await auditEvent(
                 'note',
                 `${this.role} availability check confirmed ${c.client.name} is reachable; retrying without streaming after transient connectivity failure`,
                 {
                   messageId: 'llm.provider_probe_retry',
+                  ...(requiredAuditLocation ? { providerAttemptId } : {}),
                   provider: c.name,
                   attempt: i + 1,
                   providerAttempt,
                   probeLatencyMs: gate.latencyMs,
                   error: errorMessage(err),
                 },
+                { error: err },
               );
               continue;
             }
           }
-          this.scores?.decay(c.name, `chat threw in role ${this.role}: ${errorMessage(err).slice(0, 120)}`);
+          if (!requiredAuditLocation) this.scores?.decay(c.name, `chat threw in role ${this.role}: ${errorMessage(err).slice(0, 120)}`);
           failures.push(formatProviderFailure(c.name, c.client.name, err));
           failureKinds.push('transport');
-          await this.audit?.event(
+          await auditEvent(
             'llm.error',
             t().llm.providerCallFailed(this.role, c.client.name),
             {
               messageId: 'llm.provider_call_failed',
+              ...(requiredAuditLocation ? { providerAttemptId } : {}),
               provider: c.name,
               attempt: i + 1,
               providerAttempt,
               remaining: this.chain.length - i - 1,
               error: errorMessage(err),
             },
+            { error: err },
           );
+          if (requiredAuditLocation) this.scores?.decay(c.name, `chat threw in role ${this.role}: ${errorMessage(err).slice(0, 120)}`);
           break;
         }
-        if (options?.validate) {
+        const responseEvidence: RoutedResponseEvidence = Object.freeze({
+          logicalRequestId,
+          providerAttemptId,
+          provider: c.name,
+          model: c.client.name,
+          output: out,
+          capture: captureResponseEvidence(observations, out),
+        });
+        const responseEvidenceDigest = recordedResponseEvidenceDigest(responseEvidence);
+        if (responseValidator || options?.validate) {
           try {
-            options.validate(out);
-          } catch (vErr) {
+            if (responseValidator) {
+              options?.signal?.throwIfAborted();
+              await responseValidator(responseEvidence);
+              options?.signal?.throwIfAborted();
+            } else {
+              options!.validate!(out);
+            }
+          } catch (caughtValidationError) {
+            const vErr = responseValidator && options?.signal?.aborted
+              ? options.signal.reason : caughtValidationError;
+            if (responseValidator && (isCancellationError(vErr, options?.signal) || !(vErr instanceof ResponseValidationRejection))) {
+              // A consumer failure must retain this candidate, but never adopt it or score/retry it.
+              try {
+                await this.audit!.event('llm.error', 'Response validator failed outside candidate rejection', {
+                  messageId: 'llm.provider_validation_error', logicalRequestId, providerAttemptId,
+                  role: this.role, provider: c.name, model: c.client.name, stage: 'response-validation',
+                  error: errorMessage(vErr), validationError: responseValidationErrorEvidence(vErr),
+                  output: out, responseEvidence, ...(responseEvidenceDigest ? { responseEvidenceDigest } : {}),
+                  ...(requestBinding ? { requestBinding } : {}), requestMessages: attemptMessages,
+                }, { persistence: 'required', ...(requiredAuditLocation ? { location: requiredAuditLocation } : {}) });
+              } catch (cause) {
+                throw preserveAuditFailure(vErr, cause);
+              }
+              throw vErr;
+            }
             const validationError = errorMessage(vErr);
-            await this.audit?.event(
+            const validationDetails = responseValidator && vErr instanceof ResponseValidationRejection
+              ? { validationKind: vErr.kind, validationError: responseValidationErrorEvidence(vErr) } : {};
+            await auditEvent(
               'llm.error',
               t().llm.providerValidationFailed(this.role, c.client.name),
               {
                 messageId: 'llm.provider_validation_failed',
+                logicalRequestId,
+                providerAttemptId,
+                role: this.role,
                 provider: c.name,
+                model: c.client.name,
                 attempt: i + 1,
                 providerAttempt,
                 remaining: this.chain.length - i - 1,
                 error: validationError,
+                ...validationDetails,
+                // Feedback may be bounded, but the rejected candidate and its actual prompt must
+                // remain available in the raw audit before the next provider attempt starts.
+                output: out,
+                responseEvidence,
+                ...(responseEvidenceDigest ? { responseEvidenceDigest } : {}),
+                ...(requestBinding ? { requestBinding } : {}),
+                requestMessages: attemptMessages,
                 output_preview: out.slice(0, 400),
                 output_tail: out.slice(-400),
                 output_chars: out.length,
                 output_has_done: /"done"\s*:/u.test(out),
               },
+              { error: vErr, required: true },
             );
+            if (responseValidator) options?.signal?.throwIfAborted();
             if (providerAttempt < FallbackClient.MAX_TRANSIENT_PROVIDER_ATTEMPTS) {
               const rejectedOutput = validationOutputForRetry(
                 out,
@@ -498,37 +820,75 @@ class FallbackClient implements LLMClient {
                 ...messages,
                 {
                   role: 'user',
-                  content: t().llm.providerValidationRepairPrompt(validationError, rejectedOutput),
+                  // Sent to the model, so in the language models read rather than the user's.
+                  content: tFor(getPromptLocale()).llm.providerValidationRepairPrompt(validationError, rejectedOutput,
+                    vErr instanceof ResponseValidationRejection ? vErr.repairHint : undefined),
                 },
               ];
-              await this.audit?.event(
+              await auditEvent(
                 'note',
                 t().llm.providerValidationRetry(this.role, c.client.name),
                 {
                   messageId: 'llm.provider_validation_retry',
+                  logicalRequestId,
+                  providerAttemptId,
                   provider: c.name,
                   attempt: i + 1,
                   providerAttempt,
                   remaining: this.chain.length - i - 1,
                   error: validationError,
+                  ...validationDetails,
                 },
+                { error: vErr },
               );
+              if (responseValidator) options?.signal?.throwIfAborted();
               lastErr = vErr;
               continue;
             }
-            this.scores?.decay(c.name, `validate failed in role ${this.role}`);
+            this.scores?.decay(c.name, responseValidator && vErr instanceof ResponseValidationRejection
+              ? `${vErr.kind} validation failed in role ${this.role}` : `validate failed in role ${this.role}`);
             lastErr = vErr;
             failures.push(formatProviderFailure(c.name, c.client.name, vErr));
             failureKinds.push('content');
             break;
           }
         }
+        await this.audit?.event('llm.response', `${this.role} response from ${c.client.name}`, {
+          messageId: 'llm.provider_response',
+          logicalRequestId,
+          providerAttemptId,
+          role: this.role,
+          provider: c.name,
+          model: c.client.name,
+          output: out,
+          requestMessages: attemptMessages,
+          responseEvidence,
+          ...(responseEvidenceDigest ? { responseEvidenceDigest } : {}),
+          ...(requestBinding ? { requestBinding } : {}),
+        }, { persistence: 'required', ...(requiredAuditLocation ? { location: requiredAuditLocation } : {}) });
+        if (requiredAuditLocation) await this.audit!.llmResponse(this.role, this.name, out, { logicalRequestId }, {
+          persistence: 'required', location: requiredAuditLocation,
+        });
+        // This is outside the transport/validation catches: an evidence consumer failure cannot
+        // request another response, reset an allowance, or count as provider quality.
+        if (responseValidator) options?.signal?.throwIfAborted();
+        options?.onResponse?.(responseEvidence);
+        if (responseValidator) options?.signal?.throwIfAborted();
         if (options?.scoreSuccess !== false) {
           this.scores?.boost(c.name, `success in role ${this.role}`);
         }
         try { options?.onProvider?.(c.name); } catch { /* observability must not fail the call */ }
         return out;
       }
+    }
+    if (this.protocolCorrection && lastErr !== undefined) {
+      throw new LLMRequestError(errorMessage(lastErr), isLLMRequestError(lastErr)
+        ? { ...lastErr.failure, switchProvider: false }
+        : { code: 'request_failed', mode: 'router', retryable: false, switchProvider: false,
+          provider: this.chain[0]!.name, model: this.chain[0]!.client.name }, { cause: lastErr });
+    }
+    if (failureKinds.length > 0 && failureKinds.every((kind) => kind === 'capacity')) {
+      throw new ProviderCapacityExhausted(capacityShortfalls, { cause: lastErr });
     }
     if (failures.length > 0) {
       throw new LLMRequestError(
@@ -551,8 +911,29 @@ class FallbackClient implements LLMClient {
   }
 }
 
+function validateProtocolCorrectionOptions(options?: ChatOptions): void {
+  const unsupported = ['validate', 'validateResponse', 'streamStopWhen', 'prepareProviderRequest'].filter((key) => options?.[key as keyof ChatOptions] !== undefined);
+  if (unsupported.length || typeof options?.beforeProviderRequest !== 'function') {
+    throw new ProtocolCorrectionBindingError('invalid', {
+      stage: 'correction-options', unsupported, missingFinalSendGuard: typeof options?.beforeProviderRequest !== 'function',
+    });
+  }
+}
+
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Error properties are non-enumerable; retain causes and typed diagnostics in the raw event. */
+function responseValidationErrorEvidence(error: unknown, seen = new WeakSet<object>()): unknown {
+  if (!(error instanceof Error)) return error;
+  if (seen.has(error)) return { name: error.name, message: error.message, cycle: true };
+  seen.add(error);
+  return {
+    ...error, name: error.name, message: error.message, stack: error.stack,
+    ...(Object.hasOwn(error, 'cause') ? { cause: responseValidationErrorEvidence(error.cause, seen) } : {}),
+    ...(error instanceof AggregateError ? { errors: Array.from(error.errors, (cause) => responseValidationErrorEvidence(cause, seen)) } : {}),
+  };
 }
 
 function formatProviderFailure(provider: string, model: string, err: unknown): string {
@@ -688,17 +1069,37 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function preserveAuditFailure(original: unknown, failure: unknown): unknown {
+  if (!(failure instanceof AuditPersistenceError)) return failure;
+  return new AuditPersistenceError(failure.failure, {
+    cause: new AggregateError([original, failure], 'Request failure and required failure-audit persistence both failed'),
+    record: failure.record,
+  });
+}
+
 function wrapWithAudit(inner: LLMClient, role: string, audit: AuditLogger): LLMClient {
   return {
     name: inner.name,
     async chat(messages: ChatMessage[], options?: ChatOptions): Promise<string> {
-      await audit.llmRequest(role, inner.name, messages, options);
+      const requiredAuditLocation = options?.requiredAuditLocation
+        ? Object.freeze({ ...options.requiredAuditLocation }) : undefined;
+      if (requiredAuditLocation) {
+        options = { ...options, requiredAuditLocation };
+        await audit.assertWriteLocation(requiredAuditLocation, options.logicalRequestId);
+        options.signal?.throwIfAborted();
+      }
+      const auditOptions = requiredAuditLocation
+        ? { persistence: 'required' as const, location: requiredAuditLocation } : undefined;
+      await audit.llmRequest(role, inner.name, messages, options, auditOptions);
       try {
         const out = await inner.chat(messages, options);
-        await audit.llmResponse(role, inner.name, out);
+        if (!requiredAuditLocation) await audit.llmResponse(role, inner.name, out);
         return out;
       } catch (err) {
-        await audit.llmError(role, inner.name, err);
+        // Retrying the failed audit here could replace the original storage failure.
+        if (err instanceof AuditPersistenceError) throw err;
+        try { await audit.llmError(role, inner.name, err, auditOptions, options?.logicalRequestId); }
+        catch (cause) { throw requiredAuditLocation ? preserveAuditFailure(err, cause) : cause; }
         throw err;
       }
     },
@@ -748,7 +1149,8 @@ function recordReplayClient(
   return {
     name: inner.name,
     async chat(messages: ChatMessage[], options?: ChatOptions): Promise<string> {
-      return controller.execute({
+      let executedLive = false;
+      const result: unknown = await controller.execute({
         channel: 'llm',
         operation: 'chat',
         request: {
@@ -761,7 +1163,31 @@ function recordReplayClient(
             responseFormat: options?.responseFormat,
           },
         },
-      }, () => inner.chat(messages, options));
+      }, async () => {
+        executedLive = true;
+        const observations: ProviderResponseEvidence[] = [];
+        const output = await inner.chat(messages, {
+          ...options,
+          onProviderResponse: (response) => { observations.push(response); },
+        });
+        return { format: 'xcompiler.llm-response/1' as const, output, observations };
+      });
+      // Existing text-only recordings have no completion facts. Preserve their text, explicitly
+      // leaving the Router capture unavailable; never synthesize a stop signal from fixture text.
+      if (typeof result === 'string') return result;
+      const envelope = RecordedResponseSchema.safeParse(result);
+      if (!envelope.success) throw new RecordReplayError('record_corrupt',
+        'Recorded LLM response evidence has an invalid structure', { provider, model: inner.name });
+      for (const response of envelope.data.observations) {
+        options?.onProviderResponse?.({ ...response, source: executedLive ? 'live' : 'replay' });
+      }
+      return envelope.data.output;
     },
   };
 }
+
+const RecordedResponseSchema = z.object({
+  format: z.literal('xcompiler.llm-response/1'),
+  output: z.string(),
+  observations: z.array(ProviderResponseEvidenceSchema),
+}).strict();

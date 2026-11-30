@@ -8,8 +8,8 @@ import {
   type PlanIntent,
   type ProjectType,
   type Step,
-} from '../../core/plan.js';
-import { analyzeArchitectureDemand } from '../../core/architecture.js';
+} from '../../domain/planning/execution_plan.js';
+import { analyzeArchitectureDemand } from '../../domain/planning/architecture_policy.js';
 import { phaseDeliveryGate } from '../../domain/quality/delivery_gate.js';
 
 export function parseComplexityAssessment(value: unknown): ComplexityAssessment | undefined {
@@ -22,11 +22,35 @@ export function parseImplementationPhases(value: unknown): ImplementationPhase[]
   return result.success ? result.data : undefined;
 }
 
+/**
+ * What makes `implementationPhases` invalid, by field path, for the Planner's retry.
+ *
+ * The contract feedback used to say only that the current phase must be explicit, whatever the schema had
+ * refused, so a model that got one nested field wrong was told to fix something it had not broken and
+ * failed the same way on every retry.
+ */
+export function implementationPhaseIssues(value: unknown): string | undefined {
+  if (!Array.isArray(value)) return 'implementationPhases must be an array';
+  if (value.length === 0) return 'implementationPhases must not be empty';
+  const result = ImplementationPhaseSchema.array().safeParse(value);
+  if (result.success) return undefined;
+  return result.error.issues.slice(0, 5).map((issue) => {
+    const at = issue.path.reduce<string>((path, key) =>
+      typeof key === 'number' ? `${path}[${key}]` : `${path}.${String(key)}`, 'implementationPhases');
+    return `${at}: ${issue.message}`;
+  }).join('; ');
+}
+
 export function validateImplementationPhaseDraft(
   phases: ImplementationPhase[],
   assessment: ComplexityAssessment,
   context: { language: Language; expectedCurrentPhaseId?: string },
 ): string | undefined {
+  const phaseIds = new Set<string>();
+  for (const phase of phases) {
+    if (phaseIds.has(phase.id)) return `duplicate implementation phase id ${phase.id}`;
+    phaseIds.add(phase.id);
+  }
   const expectedCurrentPhaseId = context.expectedCurrentPhaseId ?? 'P1';
   const requiredCount = requiredImplementationPhaseCount(assessment);
   const executable = phases.filter((phase) => phase.status !== 'deferred');
@@ -75,6 +99,12 @@ export function validateImplementationPhaseDraft(
       if (executionIssue) {
         return `${phase.id} deliveryGate scenario ${scenario.name} ${executionIssue}`;
       }
+      for (const inspection of scenario.inspect ?? []) {
+        const inspectionIssue = validateDeliveryExecution(inspection, context.language);
+        if (inspectionIssue) {
+          return `${phase.id} deliveryGate scenario ${scenario.name} inspect ${inspectionIssue}`;
+        }
+      }
     }
   }
   return undefined;
@@ -101,6 +131,41 @@ export function validateCurrentPhaseDeliveryEntrypoints(
     if (missing.length > 0) {
       return `${phase.id} deliveryGate scenario ${scenario.name} references entry file(s) not delivered by ` +
         `the current phase CODE Step: ${missing.join(', ')}`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Phases whose Steps may provide a delivery scenario's inputs: those that run before CODE, and the
+ * functional test, which may obtain real data at test time. CODE never does — the acceptance a
+ * product is checked against is not the product's to supply.
+ */
+const SCENARIO_INPUT_OWNER_PHASES: ReadonlySet<Step['phase']> = new Set([
+  'REQUIREMENT_ANALYSIS', 'HIGH_LEVEL_DESIGN', 'DETAILED_DESIGN', 'FUNCTIONAL_TEST',
+]);
+
+/**
+ * Every declared scenario input has a Step that delivers it. A live delivery gate ran its scenario
+ * on three sample files no Step had been asked to produce, and judged a run that read nothing.
+ */
+export function validateCurrentPhaseScenarioInputs(
+  phase: ImplementationPhase,
+  steps: Step[],
+): string | undefined {
+  for (const scenario of phase.deliveryGate?.scenarios ?? []) {
+    for (const input of scenario.inputs ?? []) {
+      const path = normalizePlanPath(input);
+      const owners = steps.filter((step) => step.outputs.map(normalizePlanPath).includes(path));
+      if (owners.length === 0) {
+        return `${phase.id} deliveryGate scenario ${scenario.name} input ${input} is not a declared output of any Step; ` +
+          'declare it as an output of REQUIREMENT_ANALYSIS, HIGH_LEVEL_DESIGN, DETAILED_DESIGN or FUNCTIONAL_TEST';
+      }
+      if (!owners.some((step) => SCENARIO_INPUT_OWNER_PHASES.has(step.phase))) {
+        return `${phase.id} deliveryGate scenario ${scenario.name} input ${input} is provided by ` +
+          `${owners.map((step) => `${step.id} ${step.phase}`).join(', ')}; scenario inputs come before coding ` +
+          '(REQUIREMENT_ANALYSIS, HIGH_LEVEL_DESIGN, DETAILED_DESIGN) or from FUNCTIONAL_TEST, never from CODE';
+      }
     }
   }
   return undefined;

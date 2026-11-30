@@ -9,6 +9,7 @@ import {
   type BugVerificationContract,
   type FailureIdentity,
 } from '../../domain/tickets/ticket.js';
+import { testSelectorPath } from '../../domain/tickets/failure_identity.js';
 
 export function buildBugFailureContracts(input: {
   failedStep: Step;
@@ -19,6 +20,8 @@ export function buildBugFailureContracts(input: {
   exitCode?: number;
   statusCode?: number;
   testOutcomes?: readonly TestOutcome[];
+  /** Verified routing may carry selectors from the immutable original gate. */
+  verificationSelectors?: readonly string[];
   artifactTargets?: readonly string[];
 }): { identity: FailureIdentity; verificationContract: BugVerificationContract } {
   const failedOutcomes = (input.testOutcomes ?? []).filter((outcome) =>
@@ -31,9 +34,9 @@ export function buildBugFailureContracts(input: {
   // can actually be executed again.
   const replayableFailedTests = exactFailedTests.filter(hasExecutableTestPath);
   const testSelectors = canonicalStrings(
-    replayableFailedTests.length > 0
+    input.verificationSelectors ?? (replayableFailedTests.length > 0
       ? replayableFailedTests
-      : failedOutcomes.flatMap((outcome) => outcome.args.filter((arg) => !arg.startsWith('-'))),
+      : failedOutcomes.flatMap((outcome) => outcome.args.filter((arg) => !arg.startsWith('-')))),
     normalizeSelector,
   );
   const artifactTargets = canonicalStrings(input.artifactTargets ?? [], normalizePath);
@@ -62,6 +65,10 @@ export function buildBugFailureContracts(input: {
   return { identity, verificationContract };
 }
 
+export function isPhaseDeliveryGateBug(bug: BugTicket): boolean {
+  return bug.source.kind === 'pm-intake' && bug.failure.details?.reportOrigin === 'phase-delivery-gate';
+}
+
 /** Verifies the original failed scope, not merely that some later CR gate happened to pass. */
 export function bugVerificationSatisfied(
   bug: BugTicket,
@@ -71,16 +78,66 @@ export function bugVerificationSatisfied(
   const contract = bug.verificationContract;
   if (contract.verificationStepId !== step.id || contract.verificationStepType !== step.type) return false;
   if (contract.kind === 'quality-gate' && contract.testSelectors.length === 0) return true;
-  const passed = outcomes.filter((outcome) => outcome.status === 'passed' && outcome.stepType === step.type);
+  const relevant = outcomes.filter(outcome => outcome.stepType === step.type &&
+    ['passed', 'failed', 'timed_out'].includes(outcome.status));
+  const passed = relevant.filter((outcome) => outcome.status === 'passed');
   if (passed.length === 0) return false;
   const requiredSelectors = replayableTestSelectors(contract.testSelectors);
-  if (requiredSelectors.length === 0) return true;
-  const executed = canonicalStrings(
-    passed.flatMap((outcome) => outcome.args.filter((arg) => !arg.startsWith('-'))),
-    normalizeSelector,
-  );
-  return requiredSelectors.every((selector) =>
-    executed.some((candidate) => selectorCoveredBy(candidate, selector)));
+  if (requiredSelectors.length === 0) return passed.some(outcome =>
+    !(outcome.caseEvidenceRequested || outcome.passedCaseSelectors !== undefined) ||
+    (outcome.passedCaseSelectors ?? []).some(hasExecutableTestPath));
+  return requiredSelectors.every(selector => {
+    let proven = false;
+    for (const outcome of relevant) {
+      const executed = outcome.args.filter(arg => !arg.startsWith('-')).map(normalizeSelector);
+      if (outcome.status === 'passed') {
+        const coversScope = executed.some(candidate => selectorCoveredBy(candidate, selector));
+        const observed = outcome.caseEvidenceRequested || outcome.passedCaseSelectors !== undefined
+          ? coversScope && (outcome.passedCaseSelectors ?? [])
+            .some(candidate => selectorCoveredBy(selector, normalizeSelector(candidate)))
+          : coversScope;
+        if (observed) proven = true;
+      } else if (executed.some(candidate => selectorCoveredBy(candidate, selector) || selectorCoveredBy(selector, candidate))) {
+        proven = false;
+      }
+    }
+    return proven;
+  });
+}
+
+/** Compare observed case verdicts with the original contract. Missing verdicts prove nothing. */
+export function partitionBugReplayFailure(
+  bug: BugTicket,
+  step: Step,
+  failure: Pick<AttemptFailure, 'code' | 'category'>,
+  outcomes: readonly TestOutcome[],
+): { repeated: string[]; independent: string[]; passedOriginal: string[] } | undefined {
+  const required = replayableTestSelectors(bug.verificationContract.testSelectors).map(normalizeSelector);
+  if (bug.verificationContract.verificationStepId !== step.id || required.length === 0 ||
+    !required.every(hasExecutableTestPath)) return undefined;
+  const verdicts = new Map<string, 'passed' | 'failed'>();
+  for (const outcome of outcomes) {
+    if (outcome.stepType !== step.type || !['passed', 'failed'].includes(outcome.status)) continue;
+    for (const selector of outcome.passedCaseSelectors ?? []) verdicts.set(normalizeSelector(selector), 'passed');
+    for (const selector of outcome.failedCaseSelectors ?? []) verdicts.set(normalizeSelector(selector), 'failed');
+  }
+  const coversOriginal = (selector: string) => required.some(original => selectorCoveredBy(original, selector));
+  const repeated: string[] = [];
+  const independent: string[] = [];
+  const passedOriginal: string[] = [];
+  for (const [selector, verdict] of verdicts) {
+    if (!hasExecutableTestPath(selector)) continue;
+    if (verdict === 'passed') {
+      if (coversOriginal(selector)) passedOriginal.push(selector);
+    } else if (!coversOriginal(selector)) {
+      independent.push(selector);
+    } else {
+      if (bug.failure.category !== failure.category || bug.failure.code !== failure.code) return undefined;
+      repeated.push(selector);
+    }
+  }
+  if (repeated.length === 0 && independent.length === 0) return undefined;
+  return { repeated: repeated.sort(), independent: independent.sort(), passedOriginal: passedOriginal.sort() };
 }
 
 /** Accepts either this execution's exact replay or an earlier append-only proof from the same CR chain. */
@@ -98,28 +155,27 @@ export function passedTestSelectors(step: Step, outcomes: readonly TestOutcome[]
   return canonicalStrings(
     outcomes
       .filter((outcome) => outcome.status === 'passed' && outcome.stepType === step.type)
-      .flatMap((outcome) => outcome.args.filter((arg) => !arg.startsWith('-'))),
+      .flatMap(outcome => outcome.caseEvidenceRequested || outcome.passedCaseSelectors !== undefined
+        ? outcome.passedCaseSelectors ?? []
+        : outcome.args.filter(arg => !arg.startsWith('-'))),
     normalizeSelector,
   );
 }
 
 function selectorCoveredBy(executed: string, required: string): boolean {
-  const executionPath = selectorPath(executed);
-  const requiredPath = selectorPath(required);
+  // A file-level run proves every selected case in that file, so this compares the file portion.
+  const executionPath = testSelectorPath(executed);
+  const requiredPath = testSelectorPath(required);
+  if (executed !== executionPath) {
+    return executed === required || required.startsWith(`${executed}::`) ||
+      required.startsWith(`${executed} > `) || required.startsWith(`${executed}[`);
+  }
   return executionPath === requiredPath ||
     requiredPath.startsWith(`${executionPath.replace(/\/$/u, '')}/`);
 }
 
-function selectorPath(value: string): string {
-  const normalized = normalizePath(value);
-  // Pytest renders `file::suite::case`; Vitest/Jest render `file > suite > case`.
-  // A successful file-level invocation proves every selected case in that file, so comparison is
-  // performed on the runner-independent file portion rather than on presentation syntax.
-  return normalized.split('::', 1)[0]!.split(/\s+>\s+/u, 1)[0]!;
-}
-
 function hasExecutableTestPath(selector: string): boolean {
-  return /\.(?:py|[cm]?[jt]sx?)$/iu.test(selectorPath(selector));
+  return /\.(?:py|[cm]?[jt]sx?)$/iu.test(testSelectorPath(selector));
 }
 
 function replayableTestSelectors(selectors: readonly string[]): string[] {
@@ -128,6 +184,11 @@ function replayableTestSelectors(selectors: readonly string[]): string[] {
   // broader executable scope safely. Mixed contracts are different: their file-qualified entries
   // carry the same cases in a replayable form, while suite-only labels are duplicate presentation.
   return replayable.length > 0 ? replayable : [...selectors];
+}
+
+/** File-qualified scopes are executable. Older contracts may also carry a runner token. */
+export function originalBugTestSelectors(bug: BugTicket): string[] {
+  return bug.verificationContract.testSelectors.filter(hasExecutableTestPath);
 }
 
 function canonicalStrings(

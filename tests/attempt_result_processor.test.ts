@@ -3,41 +3,44 @@ import type { AttemptResult } from '../src/application/execution/attempt_runner.
 import {
   AttemptResultProcessor,
   correctiveAffectedArtifacts,
-  correctivePropagationStepIds,
   isAgentExecutionStall,
   renderFindingMessage,
 } from '../src/application/project_management/attempt_result_processor.js';
 import type { Step } from '../src/domain/steps/step.js';
 
-describe('correctivePropagationStepIds shortcut reachability', () => {
-  const step = (id: string, type: string, state: string, pairedStepId?: string) =>
-    ({ id, name: id, type, state, pairedStepId, projectId: 'p', phaseId: 'ph', outputs: [] } as unknown as Step);
-
-  // Every Step between the source and its paired verification, since MODULE_TEST sits above all of
-  // them: the delta may only skip a Step that has already delivered.
-  const steps = (between: string) => [
-    step('s2', 'HIGH_LEVEL_DESIGN', 'in_progress', 's7'),
-    step('s3', 'DETAILED_DESIGN', between),
-    step('s4', 'CODE', between),
-    step('s5', 'UNIT_TEST', between),
-    step('s6', 'INTEGRATION_TEST', between),
-    step('s7', 'MODULE_TEST', 'created'),
-  ];
-
-  it('walks the ordinary path while the Steps before the paired one are unfinished', () => {
-    // MODULE_TEST cannot verify a module that CODE has not written. A live run sent the delta there
-    // anyway, the gate failed for the absence of src/, and the Bug it raised convinced the baseline
-    // policy that product code existed.
-    const all = steps('created');
-    expect(correctivePropagationStepIds(all, all[0]!, ['tests/modules/a.test.ts'], 'typescript'))
-      .toEqual(['s3', 's4', 's5', 's6', 's7']);
-  });
-
-  it('reaches the paired Step directly once the path to it is clear', () => {
-    const all = steps('delivered');
-    expect(correctivePropagationStepIds(all, all[0]!, ['tests/modules/a.test.ts'], 'typescript'))
-      .toEqual(['s7']);
-  });
+describe('development failures stay on the original work', () => {
+  it.each(['REQUIREMENT_ANALYSIS', 'HIGH_LEVEL_DESIGN', 'DETAILED_DESIGN', 'CODE'] as const)(
+    '%s does not manufacture a child Bug for a failed test or entrypoint', async (type) => {
+      const routed: string[] = [];
+      const audit: unknown[] = [];
+      // A processor boundary fixture: all unrelated controller operations are intentionally absent.
+      const processor = new AttemptResultProcessor({
+        controller: {
+          routeFailure: async () => { routed.push('bug'); throw new Error('unexpected Bug'); },
+          routeQualityGap: async () => { routed.push('enhancement'); throw new Error('unexpected Enhancement'); },
+        },
+        audit: { event: async (_kind: string, _text: string, data: unknown) => { audit.push(data); } },
+      } as unknown as ConstructorParameters<typeof AttemptResultProcessor>[0]);
+      for (const ticketType of ['story', 'change-request', 'bug'] as const) {
+        const failure = {
+          kind: 'execution' as const, category: 'test' as const,
+          code: type === 'CODE' ? 'entrypoint_launch_failed' : 'test_command_failed',
+          message: 'captured failure', retryable: true, switchProvider: false,
+          details: { exitCode: 1, originalEvidence: 'immutable evidence reference' },
+        };
+        const step = { id: 'step', type, projectId: 'project', name: type } as Step;
+        const disposition = await processor.process({
+          phase: { id: 'phase' },
+          work: { step, ticket: { id: 'original', type: ticketType, name: 'original' } },
+          steps: [step],
+          result: { ok: false, failure, changedFiles: ['owned-output'], wikiEntryIds: [], testOutcomes: [] },
+        } as unknown as Parameters<AttemptResultProcessor['process']>[0]);
+        expect(disposition).toEqual({ action: 'continue' });
+        expect(audit.at(-1)).toMatchObject({ ticketId: 'original', failure });
+      }
+      expect(routed).toEqual([]);
+    },
+  );
 });
 
 describe('correctiveAffectedArtifacts', () => {
@@ -50,8 +53,8 @@ describe('correctiveAffectedArtifacts', () => {
       type: 'CODE',
       outputs: ['src/cli.ts', 'src/reporter.ts'],
     } as Step;
-    const result = {
-      changedFiles: [],
+    const result: AttemptResult = {
+      ok: false, changedFiles: [], wikiEntryIds: [], testOutcomes: [],
       solutionPlan: 'The executable entry in src/cli.ts must be implemented by CODE.',
       bugResolutionDisposition: {
         outcome: 'deferred',
@@ -60,7 +63,7 @@ describe('correctiveAffectedArtifacts', () => {
         affectedArtifacts: ['src/cli.ts'],
         evidence: ['src/cli.ts was inspected from the current workspace'],
       },
-    } as AttemptResult;
+    };
 
     expect(correctiveAffectedArtifacts([requirement, code], requirement, result)).toEqual([
       'src/cli.ts',
@@ -72,14 +75,14 @@ describe('correctiveAffectedArtifacts', () => {
       type: 'REQUIREMENT_ANALYSIS',
       outputs: ['docs/01-requirement-analysis.md'],
     } as Step;
-    const result = { changedFiles: [] } as AttemptResult;
+    const result: AttemptResult = { ok: false, changedFiles: [], wikiEntryIds: [], testOutcomes: [] };
 
     expect(correctiveAffectedArtifacts([requirement], requirement, result)).toEqual([
       'docs/01-requirement-analysis.md',
     ]);
   });
 
-  it('uses the baseline-test-only scope at the production propagation call site', async () => {
+  it.each(['created', 'closed'])('sends a baseline-only repair through the next Step when intermediate Steps are %s', async state => {
     const propagated: Array<Record<string, unknown>> = [];
     const requirement = {
       id: 'requirement-step',
@@ -90,14 +93,12 @@ describe('correctiveAffectedArtifacts', () => {
       outputs: ['docs/01-requirements.md', 'tests/functional/baseline.test.ts'],
       pairedStepId: 'functional-step',
     } as Step;
-    // Delivered, because the shortcut only skips a Step that has already done its work: sending the
-    // delta past one that has not schedules a gate with nothing to verify.
     const design = {
-      id: 'design-step', name: 'P1-S002', type: 'HIGH_LEVEL_DESIGN', state: 'delivered',
+      id: 'design-step', name: 'P1-S002', type: 'HIGH_LEVEL_DESIGN', state,
       projectId: 'project-id', phaseId: 'phase-id', outputs: ['docs/02-design.md'],
     } as Step;
     const code = {
-      id: 'code-step', name: 'P1-S004', type: 'CODE', state: 'delivered',
+      id: 'code-step', name: 'P1-S004', type: 'CODE', state,
       projectId: 'project-id', phaseId: 'phase-id', outputs: ['src/main.ts'],
     } as Step;
     const functional = {
@@ -106,10 +107,7 @@ describe('correctiveAffectedArtifacts', () => {
     } as Step;
     const processor = new AttemptResultProcessor({
       repository: {
-        // The propagation scope is language-dependent, so the call site reads the Project.
-        read: async (id: string) => id === 'project-id'
-          ? { objectType: 'project', id, language: 'typescript' }
-          : undefined,
+        read: async () => undefined,
         list: async () => [],
         commit: async () => {},
       },
@@ -151,12 +149,12 @@ describe('correctiveAffectedArtifacts', () => {
     });
 
     expect(propagated).toHaveLength(1);
-    expect(propagated[0]?.affectedStepIds).toEqual(['functional-step']);
+    expect(propagated[0]?.affectedStepIds).toEqual(['design-step', 'code-step', 'functional-step']);
   });
 });
 
 describe('Change Request verification completion', () => {
-  it('does not deliver or merge a passing-quality attempt that did not replay its source Bug', async () => {
+  it('does not merge a passing target delivery rejected by its reporter', async () => {
     const auditEvents: Array<Record<string, unknown>> = [];
     const transitions: Array<Record<string, unknown>> = [];
     const recordedFailures: Array<Record<string, unknown>> = [];
@@ -164,7 +162,7 @@ describe('Change Request verification completion', () => {
       repository: { read: async () => undefined, list: async () => [], commit: async () => {} },
       controller: {
         completeChangeRequestStep: async () => ({
-          status: 'awaiting-verification',
+          status: 'rejected',
           closed: false,
           unprovenBugTicketIds: ['bug-id'],
         }),
@@ -179,7 +177,7 @@ describe('Change Request verification completion', () => {
           auditEvents.push(data);
         },
       },
-      onTransition: async (event) => { transitions.push(event as unknown as Record<string, unknown>); },
+      onTransition: async (event: unknown) => { transitions.push(event as Record<string, unknown>); },
     } as never);
     const step = {
       id: 'integration-step', name: 'P1-S006', type: 'INTEGRATION_TEST',
@@ -207,10 +205,8 @@ describe('Change Request verification completion', () => {
     });
 
     expect(disposition).toEqual({ action: 'continue', integrate: false });
-    expect(recordedFailures).toHaveLength(1);
-    expect(auditEvents.map((event) => event.messageId)).toEqual([
-      'domain.change_request_verification_incomplete',
-    ]);
+    expect(recordedFailures).toHaveLength(0);
+    expect(auditEvents).toEqual([]);
     expect(transitions).toEqual([]);
   });
 });
@@ -234,7 +230,7 @@ describe('renderFindingMessage', () => {
 });
 
 describe('corrective routing evidence', () => {
-  it('carries the preserved workspace and exact finding artifacts into an Enhancement', async () => {
+  it('keeps an owned development quality gap on the original Ticket', async () => {
     const { AttemptResultProcessor } = await import(
       '../src/application/project_management/attempt_result_processor.js');
     const routed: Array<Record<string, unknown>> = [];
@@ -311,11 +307,7 @@ describe('corrective routing evidence', () => {
       },
     });
 
-    expect(routed).toHaveLength(1);
-    expect(routed[0]).toMatchObject({
-      affectedArtifacts: ['tests/modules/domain.test.ts'],
-      workspaceBinding: binding,
-    });
+    expect(routed).toEqual([]);
   });
 
   it('keeps findings with different machine codes as independent routed Tickets', async () => {
@@ -351,7 +343,7 @@ describe('corrective routing evidence', () => {
       onTransition: async () => {},
     } as never);
     const step = {
-      id: 'step-id', name: 'P1-S004', type: 'CODE', projectId: 'project-id', phaseId: 'phase-id',
+      id: 'step-id', name: 'P1-S005', type: 'UNIT_TEST', projectId: 'project-id', phaseId: 'phase-id',
     } as Step;
     const finding = {
       category: 'product-defect' as const,
@@ -398,6 +390,41 @@ describe('corrective routing evidence', () => {
     expect(registered).toEqual([['bug-1', 'bug-2']]);
   });
 
+  // The table every router reads: a target naming a verification level used to fall through to CODE.
+  it.each([
+    ['unit-test', 'UNIT_TEST'],
+    ['integration-test', 'INTEGRATION_TEST'],
+  ] as const)('routes a %s finding to the %s Step', async (target, type) => {
+    const { AttemptResultProcessor } = await import(
+      '../src/application/project_management/attempt_result_processor.js');
+    const routed: Array<Record<string, unknown>> = [];
+    const processor = new AttemptResultProcessor({
+      repository: { read: async () => undefined, list: async () => [], commit: async () => {} },
+      controller: {
+        routeWorkCorrection: async (input: Record<string, unknown>) => {
+          routed.push(input);
+          return { id: 'request-id', type: 'change-request', source: { correlationId: 'correlation-id' } };
+        },
+      },
+      tickets: { ownerActorId: async () => 'actor-id', registerGateBatch: async () => [] },
+      audit: { event: async () => {} },
+      onTransition: async () => {},
+    } as never);
+    const code = { id: 'code-id', name: 'P2-S004', type: 'CODE', projectId: 'project-id' } as Step;
+    const owner = { id: 'owner-id', name: 'P2-S00X', type, projectId: 'project-id' } as Step;
+    await processor.process({
+      phase: { id: 'phase-id' } as never,
+      work: { step: code, ticket: { id: 'bug-id', name: 'BUG-P2-004', type: 'bug', source: { correlationId: 'correlation-id' } } } as never,
+      steps: [code, owner],
+      result: { ok: false, changedFiles: [], wikiEntryIds: [], testOutcomes: [], gateFindings: [{
+        category: 'test-incomplete', code: 'p1_supplement_assertion_stale', summary: 'A P1 supplement still expects sixteen columns.',
+        evidence: ['assert 19 == 16'], target, affectedArtifacts: [], dependencyPackages: [],
+      }] },
+    });
+    expect(routed).toHaveLength(1);
+    expect(routed[0]).toMatchObject({ targetStepId: owner.id });
+  });
+
   it('routes an upstream manifest gap found during Bug repair and links it back to that Bug', async () => {
     const { AttemptResultProcessor } = await import(
       '../src/application/project_management/attempt_result_processor.js');
@@ -406,11 +433,11 @@ describe('corrective routing evidence', () => {
     const processor = new AttemptResultProcessor({
       repository: { read: async () => undefined, list: async () => [], commit: async () => {} },
       controller: {
-        routeQualityGap: async (input: Record<string, unknown>) => {
+        routeWorkCorrection: async (input: Record<string, unknown>) => {
           routed.push(input);
           return {
-            id: 'enhancement-id',
-            type: 'enhancement',
+            id: 'request-id',
+            type: 'change-request',
             source: { correlationId: 'correlation-id' },
           };
         },
@@ -461,12 +488,12 @@ describe('corrective routing evidence', () => {
 
     expect(routed).toHaveLength(1);
     expect(routed[0]).toMatchObject({
-      sourceStepId: requirement.id,
+      reportingStepId: requirement.id,
       targetStepId: design.id,
-      sourceBugTicketId: 'bug-id',
-      affectedArtifacts: ['package.json'],
+      requestingTicketId: 'bug-id',
+      finding: { code: 'language_test_entrypoint_contract_invalid', affectedArtifacts: ['package.json'] },
     });
-    expect(registered).toEqual([['enhancement-id']]);
+    expect(registered).toEqual([['request-id']]);
   });
 
   it('keeps a current-Step quality finding on its existing Change Request', async () => {

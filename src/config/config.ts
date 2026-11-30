@@ -1,12 +1,19 @@
+import { LocaleSchema } from '../domain/locale.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import { z } from 'zod';
 import 'dotenv/config';
 import { xcEnv } from './env.js';
-import { ROLES } from '../core/plan.js';
+import { RuleEmbeddingBaseUrlSchema, RuleIdentityStringSchema } from './rule_embedding.js';
+import { DEFAULT_MODEL_POOLS } from '../domain/workflow/role.js';
+import {
+  CONFIGURABLE_RULE_SELECTION_STRATEGIES, RULE_SELECTION_STRATEGIES, RuleRetrievalProfileSchema,
+  type RunnableRuleSelectionStrategy,
+} from '../domain/rules/selection.js';
 import { DEFAULT_CONTEXT_WINDOW_TOKENS } from '../llm/window.js';
 import { DEFAULT_PROVIDER_RETRY } from '../llm/retry.js';
+import { XCOMPILER_VERSION } from '../version.js';
 
 const ProviderStringScalarSchema = z.union([z.string(), z.number(), z.boolean()]);
 const OptionalProviderStringSchema = ProviderStringScalarSchema.nullish().transform((v) =>
@@ -129,8 +136,9 @@ const ProviderSchema = z.object({
   think: z.boolean().optional(),
 });
 
-const LocaleSchema = z.enum(['en', 'zh']);
-const SandboxModeSchema = z.enum(['subprocess', 'docker']);
+export const SANDBOX_MODES = ['subprocess', 'docker'] as const;
+export const SANDBOX_NETWORK_POLICIES = ['off', 'download-only', 'full'] as const;
+const SandboxModeSchema = z.enum(SANDBOX_MODES);
 
 const SandboxLimitsSchema = z
   .object({
@@ -144,7 +152,7 @@ const SandboxLimitsSchema = z
      *  - `full`           — outbound + every port in `expose_ports` is published
      *                       to `127.0.0.1` so host-side tests can reach the app.
      */
-    network: z.enum(['off', 'download-only', 'full']).default('download-only'),
+    network: z.enum(SANDBOX_NETWORK_POLICIES).default('download-only'),
     /** Container ports to publish to 127.0.0.1 when `network=full`. */
     expose_ports: z.array(z.number().int().min(1).max(65535)).default([]),
   })
@@ -232,15 +240,14 @@ const SandboxesSchema = z
 const LlmSchema = z.object({
   providers: z.record(z.string(), ProviderSchema),
   /**
-   * 角色 → provider 数组的映射。
-   * 数组形式 `Coder: [ollama_code, openai]` 表示该角色的候选 LLM 池；
-   * 实际选择顺序由 ScoreStore 有效评分降序决定；有效评分为用户覆盖优先，否则使用动态评分。
+   * Named model pools: pool name -> ordered provider candidates. A role profile names its default
+   * pool and an actor may override it with another configured pool; the order inside a pool is
+   * re-ranked by ScoreStore at call time. Pools are not roles: several roles may share one.
    */
-  roles: z.record(z.string(), z.array(z.string())).default({}),
-  /** 全局 fallback 链：当主 provider 调用报错时依次尝试 */
+  pools: z.record(z.string().refine(value => value.trim().length > 0),
+    z.array(z.string().refine(value => value.trim().length > 0)).min(1)).default({}),
+  /** 默认角色池包含这些候选并按评分排序；Actor 显式覆盖池独立，不继承此列表。 */
   fallbacks: z.array(z.string()).default([]),
-  /** 可选：按角色指定 fallback 链（覆盖全局） */
-  role_fallbacks: z.record(z.string(), z.array(z.string())).default({}),
   /**
    * Providers tagged `cluster` (for example aggregated free routes) use this
    * narrower dynamic score range so they naturally remain backup choices.
@@ -257,18 +264,30 @@ const LlmSchema = z.object({
    */
   stall_diagnosis_after_ms: z.number().int().nonnegative().default(600_000),
 }).strict().superRefine((llm, ctx) => {
-  for (const role of ROLES) {
-    const explicit = llm.role_fallbacks[role] ?? [];
-    const pool = llm.roles[role] ?? [];
-    if (explicit.length === 0 && pool.length === 0) {
+  for (const pool of DEFAULT_MODEL_POOLS) {
+    if ((llm.pools[pool] ?? []).length === 0) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        path: ['roles', role],
+        path: ['pools', pool],
         message:
-          `llm.roles.${role} must list at least one provider: ` +
-          'model selection is manual (llm.default has been removed).',
+          `llm.pools.${pool} must list at least one provider: a built-in role uses it by default ` +
+          '(model selection is manual; llm.roles was replaced by llm.pools).',
       });
     }
+  }
+  for (const [pool, providers] of Object.entries(llm.pools)) {
+    for (const [index, provider] of providers.entries()) {
+      if (!Object.hasOwn(llm.providers, provider)) ctx.addIssue({
+        code: z.ZodIssueCode.custom, path: ['pools', pool, index],
+        message: `llm.pools.${pool} references an unconfigured provider: ${provider}`,
+      });
+    }
+  }
+  for (const [index, provider] of llm.fallbacks.entries()) {
+    if (!Object.hasOwn(llm.providers, provider)) ctx.addIssue({
+      code: z.ZodIssueCode.custom, path: ['fallbacks', index],
+      message: `llm.fallbacks references an unconfigured provider: ${provider}`,
+    });
   }
   const min = llm.cluster_score_min ?? 0.2;
   const max = llm.cluster_score_max ?? 0.5;
@@ -280,6 +299,51 @@ const LlmSchema = z.object({
     });
   }
 });
+
+/**
+ * Rule retrieval is deliberately configured outside `llm.providers`: an embedding endpoint is a
+ * separate capability and must not inherit chat-role fallback or scoring behavior.  The endpoint,
+ * model and embedding space version are all explicit so a changed vector space cannot silently
+ * reuse an old index.
+ */
+const RuleEmbeddingSchema = z.object({
+  provider: ProviderAccessTypeSchema,
+  api_key: OptionalProviderStringSchema,
+  base_url: RuleEmbeddingBaseUrlSchema,
+  model: RuleIdentityStringSchema,
+  space_version: RuleIdentityStringSchema,
+  dimensions: z.number().int().positive(),
+  request_timeout_ms: z.number().int().positive().default(120_000),
+}).strict();
+
+const RuleRetrievalConfigSchema = z.object({
+  threshold: RuleRetrievalProfileSchema.shape.threshold,
+  max_candidates: RuleRetrievalProfileSchema.shape.maxCandidates,
+}).strict().transform(({ threshold, max_candidates }) => ({
+  threshold,
+  maxCandidates: max_candidates,
+}));
+
+/**
+ * The default relevance-selection strategy (revision 11.2). Code may narrow it per work; this
+ * release runs only `bound-only`, so the other strategy names are refused rather than ignored.
+ */
+const RuleSelectionConfigSchema = z.object({
+  strategy: z.enum(RULE_SELECTION_STRATEGIES)
+    .refine((strategy) => (CONFIGURABLE_RULE_SELECTION_STRATEGIES as readonly string[]).includes(strategy), {
+      message: `Rule selection strategy is not available in this release; use ${CONFIGURABLE_RULE_SELECTION_STRATEGIES.join(' or ')}`,
+    })
+    .transform((strategy) => strategy as RunnableRuleSelectionStrategy)
+    .default('bound-only'),
+}).strict();
+
+const RulesSchema = z.object({
+  selection: RuleSelectionConfigSchema.prefault({}),
+  /** Required only when a new selection has applicable optional Rules to encode. */
+  embedding: RuleEmbeddingSchema.optional(),
+  /** Initial Q4 profile, normalized to the Application selector's camel-case fields. */
+  retrieval: RuleRetrievalConfigSchema.prefault({}),
+}).strict().prefault({});
 
 const AgentSchema = z.object({
     max_rounds_per_step: z.number().int().positive().default(6),
@@ -308,16 +372,42 @@ const PermissionsSchema = z.object({
   timeout_ms: z.number().int().nonnegative().default(0),
 }).strict().default({ mode: 'request', timeout_ms: 0 });
 
+/**
+ * Build intake. Clarification asks one question at a time until the model judges the requirement
+ * clear, or until a final assessment, which the context budget or a run of unproductive answers
+ * triggers.
+ */
+const PlanningSchema = z.object({
+  clarification: z.object({
+    /**
+     * Share of the context the clarification prompt may fill before the final assessment. The
+     * window is the smaller of the clarifying and planning models', less the safety margin and
+     * reply room; the rest is left for the final assessment and planning's own prompt.
+     */
+    context_ratio: z.number().min(0.2).max(0.9).default(0.7),
+    /** Answered questions in a row that change no dimension's coverage before the final assessment. */
+    stall_turns: z.number().int().min(2).max(20).default(4),
+  }).strict().prefault({}),
+}).strict().prefault({});
+
 const ConfigSchema = z.object({
-  /** CLI / prompt locale. Accepts 'en' (default) or 'zh'. */
+  /** The user's language: CLI output, interactive prompts and every text shown to the user. */
   locale: LocaleSchema.default('en'),
+  /**
+   * `on`: models read English prompts and Rules, and text crossing between the user and a model is
+   * translated (locale <-> English) when the locale is not English. `off`: models read the locale.
+   */
+  prompt_translate: z.enum(['off', 'on']).default('off'),
   llm: LlmSchema,
+  rules: RulesSchema,
   agent: AgentSchema,
   record_replay: RecordReplaySchema,
   permissions: PermissionsSchema,
+  planning: PlanningSchema,
 }).strict();
 
 export type XCompilerConfig = z.infer<typeof ConfigSchema>;
+export type XCompilerRuleConfig = XCompilerConfig['rules'];
 
 type NormalizedSandboxLimits = z.infer<typeof SandboxLimitsSchema>;
 type NormalizedLanguageSandbox = z.infer<typeof LanguageSandboxSchema>;
@@ -446,7 +536,7 @@ export async function loadConfigWithPath(explicitPath?: string): Promise<LoadedC
  * out the ones 0.3 removed on purpose, and points at the template to rebuild from.
  */
 function describeConfigFailure(configPath: string, error: z.ZodError): string {
-  const lines = [`Config file is not valid for XCompiler 0.3: ${configPath}`, ''];
+  const lines = [`Config file is not valid for XCompiler ${XCOMPILER_VERSION}: ${configPath}`, ''];
   let hasUnknownKeys = false;
   for (const issue of error.issues) {
     const at = issue.path.length > 0 ? issue.path.join('.') : '(root)';

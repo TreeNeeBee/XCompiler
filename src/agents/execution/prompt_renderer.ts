@@ -1,15 +1,16 @@
-import type { Step } from '../../core/plan.js';
-import { resolveQualityGate } from '../../core/quality_gate.js';
+import type { Step } from '../../domain/planning/execution_plan.js';
+import { resolveQualityGate } from '../../domain/quality/stage_quality.js';
 import { VALIDATION_CONTRACT_DEFECT_CODE } from '../../domain/tickets/ticket.js';
-import { t } from '../../i18n/index.js';
-import type { ExecutorRunInput } from '../executor.js';
+import { getPromptLocale, tFor, type Locale } from '../../i18n/index.js';
+import type { ExecutionPromptContext } from '../../application/execution/execution_turn_request.js';
 
 export function renderExecutionUserPrompt(
-  input: ExecutorRunInput,
+  input: ExecutionPromptContext,
   toolDocs: string,
   initialMissingOutputs: string[] = [],
+  locale: Locale = getPromptLocale(),
 ): string {
-  const role = input.executionRole ?? input.step.role;
+  const work = input.work;
   const compactContext = !!input.debugContext;
   const snippets = input.contextSnippets ?? [];
   const debugRepairSnippetCount = Math.max(
@@ -26,7 +27,18 @@ export function renderExecutionUserPrompt(
   const snippetLimit = compactContext ? 900 : 2200;
   const architectureLimit = compactContext ? 3000 : 8000;
   const failureLogLimit = compactContext ? 2200 : 4000;
-  const contextBlock = snippets
+  const adaptive = input.runtimeEvidence === 'adaptive-v1';
+  const runtimeSnippets = snippets.filter((snippet) => snippet.source === 'runtime');
+  const runtimeBlock = runtimeSnippets.length > 0
+    ? [
+        '## inline runtime evidence',
+        'The identifiers below label captured Runtime evidence, not files in the workspace. Use the included content directly; do not read or write these identifiers with file tools. A truncation marker does not imply a readable file exists.',
+        ...runtimeSnippets.map((snippet) =>
+          `### evidence identifier: ${snippet.path}\n\`\`\`\n${adaptive ? snippet.content : truncate(snippet.content, architectureLimit)}\n\`\`\``),
+        '',
+      ].join('\n\n')
+    : '';
+  const contextBlock = snippets.filter((snippet) => snippet.source !== 'runtime')
     .map((snippet) =>
       `### ${snippet.path}\n\`\`\`\n${truncate(
         snippet.content,
@@ -128,6 +140,12 @@ export function renderExecutionUserPrompt(
         '',
       ].join('\n')
     : '';
+  const changeRequest = input.changeRequest;
+  const repeatedDelta = adaptive && changeRequest?.description === changeRequest?.contractDelta.summary;
+  const acceptedOutcomes = changeRequest && (adaptive
+    ? [...new Set(changeRequest.contractDelta.after)].filter(item =>
+      item !== changeRequest.description && item !== changeRequest.contractDelta.summary)
+    : changeRequest.contractDelta.after);
   const changeRequestBlock = input.changeRequest
     ? [
         '## active change-request ticket',
@@ -136,14 +154,18 @@ export function renderExecutionUserPrompt(
         `state: ${input.changeRequest.state}`,
         `source tickets: ${input.changeRequest.sourceTicketIds.join(', ')}`,
         `objective: ${input.changeRequest.description}`,
-        `contract delta: ${input.changeRequest.contractDelta.summary}`,
+        ...(repeatedDelta ? ['contract delta: see objective above.'] : [`contract delta: ${input.changeRequest.contractDelta.summary}`]),
         input.changeRequest.originFailures.length > 0
           ? `original failed gates:\n${renderOriginFailures(input.changeRequest.originFailures)}`
           : 'original failed gate: not recorded (dependency or quality CR)',
         'failing baseline / before:',
         truncate(input.changeRequest.contractDelta.before.join('\n'), 2600),
         'accepted outcome / after:',
-        input.changeRequest.contractDelta.after.map((item) => `- ${item}`).join('\n'),
+        [...(acceptedOutcomes ?? []).map(item => `- ${item}`),
+          ...(adaptive && (acceptedOutcomes?.length ?? 0) < input.changeRequest.contractDelta.after.length &&
+            input.changeRequest.contractDelta.after.some(item => item === changeRequest?.description || item === changeRequest?.contractDelta.summary)
+            ? ['- The matching objective or contract delta above is also an accepted outcome.'] : []),
+        ].join('\n'),
         'affected artifacts:',
         ...input.changeRequest.contractDelta.affectedArtifacts.map((path) => `- ${path}`),
         'This CR carries an accepted upstream contract change. It is not an enhancement finding.',
@@ -152,7 +174,7 @@ export function renderExecutionUserPrompt(
         'If an affected artifact is owned by this Step, file or symbol existence alone is not completion. Compare the failing invocation and expected behavior with the actual artifact behavior, then either apply the minimal semantic delta or submit an explicit not-applicable decision.',
         'Classify the CR result structurally. Use reasonCategory="contract-applied" only with outcome="applied". For outcome="not-applicable", use exactly one of: "already-aligned", "outside-step-scope", "downstream-owned", or "diagnosis-contradicted".',
         'Ownership constrains that classification: if this Step owns every declared affected artifact, "downstream-owned" is invalid; if it owns any affected artifact, "outside-step-scope" is invalid. For a CR with an immutable original failed gate, "already-aligned" cannot close owned work without a successful executable verification of that failure.',
-        'Use "diagnosis-contradicted" when current files or executable evidence disprove the CR diagnosis or reveal that the original test/contract is defective. Runtime will make the discovering role create a Bug and PM will route it using the immutable original failed-gate snapshot. Never hide a disproved CR premise in blockedBy.',
+        'Use "diagnosis-contradicted" when evidence disproves the CR diagnosis or reveals that the original test/contract is defective. Supply a tool receipt from the original test scope or scenario. For a recorded Phase inspection failure, a read receipt for the failing inspector can support the submission. PM holds the CR and sends a frozen replay to the original verification Actor. Never hide a disproved CR premise in blockedBy.',
         'Every CR completion must include this exact top-level shape: changeRequestDisposition={outcome:"applied"|"not-applicable",reasonCategory:"contract-applied"|"already-aligned"|"outside-step-scope"|"downstream-owned"|"diagnosis-contradicted",rationale:"...",inspectedArtifacts:["path"],evidence:["fact"]}. All five fields are required; inspectedArtifacts and evidence must be JSON string arrays, never a single string. A not-applicable decision must inspect every affected artifact owned by this Step. Only outside-step-scope or downstream-owned delegates work and therefore must name that downstream work in qualityAssessment.blockedBy; blockedBy is also a JSON string array such as ["CODE owns src/main.ts"], never an array of objects. already-aligned and diagnosis-contradicted must not invent a blocker.',
         'The listed affected artifacts are where the change was recorded upstream, not the work assigned to you. Owning none of them settles nothing on its own: read them, then decide whether the change they carry requires a change in the artifacts this Step does own. An upstream decision to use a different external interface, data shape, or contract usually does. ' +
           `Read this concrete path first when available: ${input.changeRequest.contractDelta.affectedArtifacts[0] ?? '(no affected artifact was declared)'}. ` +
@@ -197,19 +219,24 @@ export function renderExecutionUserPrompt(
         '',
       ].join('\n')
     : '';
+  const baselineText = tFor(locale).prompts.executorBaselineGate;
   const baselineGateBlock = (['REQUIREMENT_ANALYSIS', 'HIGH_LEVEL_DESIGN', 'DETAILED_DESIGN', 'CODE'] as const)
     .includes(input.step.phase as never)
     ? input.baselineTestExecution === 'defer'
       ? [
           '## development delivery gate',
           ...(input.step.deliveryGate?.checks ?? []).map((check) => `- ${check}`),
-          'Validate all declared stage deliverables, upstream alignment, solution evidence, and paired baseline test assets.',
+          baselineText.validateDeliverables,
           input.baselineTestExecutionReason === 'pre-code-correction'
-            ? 'This correction still occurs before S4 has established product code: update and statically validate the exact baseline tests, but defer their executable run.'
-            : 'This is the initial pre-CODE pass: author and statically validate the baseline tests, but do not execute them because product code does not exist yet.',
-          'Keep planned product imports, calls, and behavioral assertions executable in the test source. Do not comment them out, replace them with expect(true)/assert True, or duplicate the planned product behavior inside the test. Missing product files are an expected pre-CODE condition; an inert test is not.',
-          'Only executable baseline execution is deferred; no deliverable, plan, contract, or test-asset check is skipped.',
-          'Do not report unavailable paired-test metrics as measured values. If completion=1 and the only remaining condition is product code owned by S4, put it only in blockedBy with gaps=[]; duplicating it in gaps is a contradictory quality report and Runtime will reject it before PM intake.',
+            ? baselineText.preCodeCorrection
+            : input.baselineTestExecutionReason === 'source-delivery'
+              ? baselineText.sourceDelivery
+            : input.baselineTestExecutionReason === 'contract-change'
+              ? baselineText.contractChange
+              : baselineText.initialPass,
+          baselineText.keepTestsExecutable,
+          baselineText.onlyExecutionDeferred,
+          baselineText.blockedByNotGaps,
           '',
         ].join('\n')
       : [
@@ -243,7 +270,7 @@ export function renderExecutionUserPrompt(
   return [
     `# Step ${input.step.id} — ${input.step.title}`,
     `phase: ${input.step.phase}`,
-    `role: ${role}`,
+    `work: ${work}`,
     `acceptance: ${input.step.acceptance}`,
     '',
     metricContract,
@@ -263,6 +290,9 @@ export function renderExecutionUserPrompt(
     '## writable paths (tool allowlist)',
     input.ctx.allowedWrites.map((output) => `- ${output}`).join('\n'),
     '',
+    input.ctx.inheritedTestAssets?.length
+      ? `${tFor(locale).prompts.executorInheritedTests(pathList(input.ctx.inheritedTestAssets), pathList(input.ctx.contractBasisDocuments ?? []))}\n`
+      : '',
     '## active model operation window',
     `context_window_tokens: ${input.ctx.contextWindowTokens ?? '(runtime default)'}`,
     `response_token_budget: ${input.ctx.responseTokenBudget ?? '(runtime default)'}`,
@@ -285,22 +315,13 @@ export function renderExecutionUserPrompt(
     phaseDeliveryVerification,
     validationContractDefect,
     bugNoopHandoffContract,
+    runtimeBlock,
     contextBlock
       ? `## context\nTreat these existing files as the current project truth. Extend or refactor them in place; do not replace the project with a tiny parallel implementation.\n\n${contextBlock}\n`
       : '',
     debugBlock,
-    t().prompts.executorUserPromptOutro,
+    tFor(locale).prompts.executorUserPromptOutro,
   ].filter(Boolean).join('\n');
-}
-
-export function compactExecutionMessages<
-  T extends { role: 'system' | 'user' | 'assistant'; content: string },
->(messages: T[], compact: boolean): T[] {
-  if (!compact || messages.length <= 6) return messages;
-  const system = messages[0];
-  const initialUser = messages[1];
-  if (!system || !initialUser) return messages;
-  return [system, initialUser, ...messages.slice(-4)];
 }
 
 function isDebugRepairSnippet(relativePath: string): boolean {
@@ -309,6 +330,10 @@ function isDebugRepairSnippet(relativePath: string): boolean {
     normalized.startsWith('tests/') ||
     /^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|requirements(?:-[^/]+)?\.txt|pyproject\.toml)$/u.test(normalized) ||
     /^(?:config|src\/config)\/.+\.(?:json|toml|ya?ml)$/u.test(normalized);
+}
+
+function pathList(paths: readonly string[]): string {
+  return paths.map((path) => `- ${path}`).join('\n');
 }
 
 function renderPhaseWriteBoundary(step: Step): string {
@@ -336,7 +361,7 @@ function renderStepSubTasks(tasks: NonNullable<Step['subTasks']>, depth: number)
 }
 
 function renderOriginFailures(
-  failures: NonNullable<ExecutorRunInput['changeRequest']>['originFailures'],
+  failures: NonNullable<ExecutionPromptContext['changeRequest']>['originFailures'],
 ): string {
   return truncate(failures.map((failure) => {
     const evidence = failure.rawEvidenceRef ? ` evidence=${failure.rawEvidenceRef}` : '';

@@ -2,7 +2,9 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { compileProjectGraph } from '../src/domain/planning/compiler.js';
+import type { DebugWikiRetrievalPort } from '../src/application/context/context_assembler.js';
+import type { DebugWikiEntry, DebugWikiMatch } from '../src/application/knowledge/debug_wiki.js';
+import { materializeProjectGraph } from '../src/application/planning/project_graph_persistence_service.js';
 import { ProjectGraphPersistenceService } from '../src/application/planning/project_graph_persistence_service.js';
 import { ContextService } from '../src/application/context/context_service.js';
 import {
@@ -16,7 +18,7 @@ import {
 } from '../src/domain/context/context_record.js';
 import { DomainObjectRepository } from '../src/infrastructure/repository/domain_object_repository.js';
 import { ProjectContainer } from '../src/workspace/project_container.js';
-import { PLAN_VERSION, type Plan } from '../src/core/plan.js';
+import { PLAN_VERSION, type Plan } from '../src/domain/planning/execution_plan.js';
 import { STEP_TYPES } from '../src/domain/steps/step.js';
 import { bindTicketWorkspace, type Ticket } from '../src/domain/tickets/ticket.js';
 import { TicketWorkflow } from '../src/application/project_management/ticket_workflow.js';
@@ -28,7 +30,7 @@ async function fixture() {
   const container = new ProjectContainer(root);
   const repository = new DomainObjectRepository(container.state);
   await repository.load();
-  const graph = compileProjectGraph({
+  const graph = materializeProjectGraph({
     draft: samplePlan(),
     topic: 'Build a TypeScript application.',
     projectName: 'fixture',
@@ -189,7 +191,7 @@ describe('context assembly', () => {
     const coding = graph.steps.find((step) => step.type === 'CODE')!;
     const unit = graph.steps.find((step) => step.type === 'UNIT_TEST')!;
     const enhancement = await new TicketWorkflow(repository).openEnhancement({
-      creatorActorId: graph.actors.find((actor) => actor.role === 'tester')!.id,
+      creatorActorId: graph.actors.find((actor) => actor.roleId === 'test-engineer')!.id,
       sourceStep: unit,
       targetStep: coding,
       verificationStep: unit,
@@ -310,11 +312,18 @@ function stubRepository(tickets: Record<string, unknown>) {
   } as never;
 }
 
-class RecordingWiki {
+/** A wiki returning one complete match, shaped as the real retrieval port returns it. */
+class RecordingWiki implements DebugWikiRetrievalPort {
   public searches = 0;
-  async search(): Promise<Array<{ entry: { id: string; solution: string } }>> {
+  async search(): Promise<DebugWikiMatch[]> {
     this.searches += 1;
-    return [{ entry: { id: 'WIKI-1', solution: 'restart the fixture between cases' } }];
+    const entry: DebugWikiEntry = {
+      id: 'WIKI-1', layer: 'project', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z',
+      status: 'active', category: 'test_failure', summary: 'A shared fixture leaked state between cases.',
+      primaryError: 'assertion failed', debugDemand: 'Isolate each case.', fingerprints: [], symptoms: [],
+      solution: 'restart the fixture between cases', evidence: [], stats: { uses: 0, successes: 0, failures: 0 }, feedback: [],
+    };
+    return [{ entry, score: 1, confidence: 1, reasons: ['fixture'] }];
   }
 }
 
@@ -327,7 +336,7 @@ async function openBugTicket(
   const coding = graph.steps.find((step) => step.type === 'CODE')!;
   const unit = graph.steps.find((step) => step.type === 'UNIT_TEST')!;
   return new TicketWorkflow(repository).openBug({
-    creatorActorId: graph.actors.find((actor) => actor.role === 'tester')!.id,
+    creatorActorId: graph.actors.find((actor) => actor.roleId === 'test-engineer')!.id,
     failedStep: unit,
     targetStep: coding,
     verificationStep: unit,

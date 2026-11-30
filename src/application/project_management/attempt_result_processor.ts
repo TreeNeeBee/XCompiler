@@ -3,18 +3,22 @@ import type { Phase } from '../../domain/phases/phase.js';
 import { STEP_TYPE_ORDER, type Step } from '../../domain/steps/step.js';
 import {
   VALIDATION_CONTRACT_DEFECT_CODE,
+  type BugTicket,
   type TicketSolution,
   type TicketWorkspaceBinding,
 } from '../../domain/tickets/ticket.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
-import type { AuditLogger } from '../../audit/audit.js';
+import { redactCredentialText, type AuditLogger } from '../../audit/audit.js';
 import { changelistEntries, type AttemptResult } from '../execution/attempt_runner.js';
+import { isEvidencePersistenceFailure } from '../execution/failure_classification.js';
 import type { ProjectController, ScheduledWork } from './project_controller.js';
 import { workModeFor } from './work_scheduler.js';
 import type { TicketRegistrationService } from './ticket_registration_service.js';
-import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
-import { isExecutableTestPath } from '../../core/test_assets.js';
-import type { Language } from '../../core/plan.js';
+import { findingTargetForStepType, FINDING_TARGET_STEP_TYPE, type DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
+import { recordedRunStop, type RunStop } from './run_stop.js';
+import { OriginalVerificationUnavailableError } from './corrective_workflow_service.js';
+import { TicketModelFeedbackService } from './ticket_model_feedback.js';
+import { partitionBugReplayFailure } from './bug_verification.js';
 
 export interface AttemptResultProcessorOptions {
   repository: DomainObjectRepositoryPort;
@@ -38,7 +42,8 @@ export interface AttemptTransitionEvent {
   creatorRole?: string;
   assigneeActorId?: ObjectId;
   assigneeRole?: string;
-  assigneeAgent?: string;
+  /** The work the routed Ticket asks for. */
+  work?: string;
   correlationId: ObjectId;
   causationId?: ObjectId;
   message: string;
@@ -46,7 +51,7 @@ export interface AttemptTransitionEvent {
 
 export type AttemptDisposition =
   | { action: 'continue'; integrate?: boolean }
-  | { action: 'stop'; reason: string };
+  | { action: 'stop'; reason: string; stop?: RunStop };
 
 export class AttemptResultProcessor {
   constructor(private readonly options: AttemptResultProcessorOptions) {}
@@ -58,41 +63,66 @@ export class AttemptResultProcessor {
     result: AttemptResult;
   }): Promise<AttemptDisposition> {
     const { phase, work, steps, result } = input;
+    await new TicketModelFeedbackService(this.options.repository).recordAttempt(work, result);
     const mode = workModeFor(work.ticket);
     if (!result.ok) return this.processFailure(phase, work, steps, result);
     if (!result.assessment) {
       return { action: 'stop', reason: 'Passing attempt has no Quality Assessment' };
     }
 
-    if (mode === 'normal') {
+    if (mode === 'verification') {
+      let closed: boolean;
+      try {
+        closed = await this.options.controller.verifyDeliveredBug({ work, qualityAssessmentId: result.assessment.id, testOutcomes: result.testOutcomes });
+      } catch (error) {
+        if (!(error instanceof OriginalVerificationUnavailableError)) throw error;
+        return stopFor(error.stop);
+      }
+      if (!closed) {
+        const current = await this.options.repository.read(work.ticket.id);
+        if (current.objectType === 'ticket' && (current.state === 'reopened' || current.blockedByTicketIds.length > 0)) return { action: 'continue', integrate: false };
+        return { action: 'stop', reason: `${work.ticket.name} has not passed its original reporter verification` };
+      }
+      await this.options.recordVerifiedBugResolution?.(work.ticket.id);
+    } else if (mode === 'normal') {
       await this.options.controller.deliverNormal(work, result.assessment.id);
     } else if (work.ticket.type === 'bug' || work.ticket.type === 'enhancement') {
-      const affectedArtifacts = correctiveAffectedArtifacts(steps, work.step, result);
-      const project = await this.options.repository.read(work.step.projectId);
-      if (project.objectType !== 'project') {
-        return { action: 'stop', reason: `Step ${work.step.name} has no Project` };
-      }
-      const affected = correctivePropagationStepIds(
-        steps, work.step, affectedArtifacts, project.language,
-      );
-      if (affected.length === 0) {
-        return {
-          action: 'stop',
-          reason: `${work.ticket.name} has no downstream verification path`,
-        };
-      }
+      const downstreamFindings = work.ticket.type === 'bug' && result.assessment.scope === 'source-delivery'
+        ? deduplicateGateFindings(result.gateFindings ?? [])
+        : [];
+      const affectedArtifacts = [...new Set([
+        ...correctiveAffectedArtifacts(steps, work.step, result),
+        ...downstreamFindings.flatMap(finding => finding.affectedArtifacts),
+      ])];
+      const affected = downstreamStepIds(steps, work.step);
       const solution = correctiveSolution(work, result.solutionPlan, result.changedFiles, result.commit);
+      // No downstream change hands the repair to its original reporter; same-Step repairs can
+      // also supply the original verification in this attempt.
+      const sourceChange = {
+        summary: result.solutionPlan ?? `Corrected ${work.ticket.name} in ${work.step.name}.`,
+        entries: result.changes ?? changelistEntries(result.changedFiles),
+        commit: result.commit,
+        verification: result.assessment.evidence,
+      };
+      if (affected.length === 0) {
+        const delivered = await this.options.controller.completeCorrectiveWithoutPropagation({
+          work, qualityAssessmentId: result.assessment.id, solution, sourceChange, testOutcomes: result.testOutcomes,
+          debugWikiCandidateEntryIds: result.wikiEntryIds,
+        });
+        if (!delivered) return stopFor({ code: 'no_downstream_verification', ticketName: work.ticket.name });
+      }
       const parentTicket = work.ticket.parentTicketId
         ? await this.options.repository.read(work.ticket.parentTicketId)
         : undefined;
-      const request = await this.options.controller.propagateCorrectiveChange({
+      const request = affected.length === 0 ? undefined : await this.options.controller.propagateCorrectiveChange({
         work,
         qualityAssessmentId: result.assessment.id,
         solution,
         affectedStepIds: affected,
         contractDelta: {
           summary: result.solutionPlan ?? `Apply verified correction from ${work.step.name}.`,
-          before: [work.ticket.description],
+          before: [work.ticket.description, ...downstreamFindings.map(finding =>
+            renderFindingMessage(`${finding.target} / ${finding.code}: ${finding.summary}`, finding.evidence))],
           after: work.ticket.acceptance,
           affectedArtifacts,
         },
@@ -106,16 +136,9 @@ export class AttemptResultProcessor {
         parentChangeRequestId: parentTicket?.objectType === 'ticket' && parentTicket.type === 'change-request'
           ? parentTicket.id
           : undefined,
-        sourceChange: {
-          summary: result.solutionPlan ?? `Corrected ${work.ticket.name} in ${work.step.name}.`,
-          entries: result.changes ?? changelistEntries(result.changedFiles),
-          commit: result.commit,
-          verification: result.assessment.evidence,
-        },
+        sourceChange,
       });
-      // No Change Request means the repair had nowhere to propagate: the Change Request it was
-      // raised inside re-applies that Step itself and carries the repair onward. The corrective
-      // Ticket closed in place, so there is nothing to route.
+      // Each CR is routed separately; a Bug without one remains deliver until its reporter verifies it.
       if (request) {
         await this.routeTicket(phase, work, request.id, request.type, request.source.correlationId);
       }
@@ -130,27 +153,7 @@ export class AttemptResultProcessor {
         application: result.changeRequestDisposition,
         testOutcomes: result.testOutcomes,
       });
-      if (completion.status === 'awaiting-verification') {
-        const reason = await this.options.controller.recordChangeRequestVerificationFailure({
-          work,
-          unprovenBugTicketIds: completion.unprovenBugTicketIds ?? [],
-          testOutcomes: result.testOutcomes,
-        });
-        await this.options.audit.event('note', `${work.step.name} Change Request verification incomplete`, {
-          messageId: 'domain.change_request_verification_incomplete',
-          projectId: work.step.projectId,
-          phaseId: phase.id,
-          stepId: work.step.id,
-          stepName: work.step.name,
-          ticketId: work.ticket.id,
-          reason,
-          unprovenBugTicketIds: completion.unprovenBugTicketIds ?? [],
-        });
-        // The candidate commit remains in its Ticket worktree for the next bounded attempt, but it
-        // is neither merged nor presented as a delivered Step until the immutable Bug contract is
-        // replayed successfully.
-        return { action: 'continue', integrate: false };
-      }
+      if (completion.status === 'rejected') return { action: 'continue', integrate: false };
       if (completion.closed) {
         for (const ticketId of completion.verifiedBugTicketIds ?? []) {
           await this.options.recordVerifiedBugResolution?.(ticketId);
@@ -195,6 +198,12 @@ export class AttemptResultProcessor {
     result: AttemptResult,
   ): Promise<AttemptDisposition> {
     const mode = workModeFor(work.ticket);
+    if (result.failureKind === 'infrastructure' && isEvidencePersistenceFailure(result.failure)) {
+      const reason = result.reason ?? result.failure!.message;
+      // Record the interruption in the registry before touching the already failed audit sink.
+      await this.options.controller.deferEvidencePersistenceFailure(work, reason);
+      return stopFor({ code: 'evidence_storage_failed', ticketName: work.ticket.name, detail: result.failureLog ?? reason });
+    }
     await this.options.audit.event('note', `${work.step.name} attempt rejected`, {
       messageId: 'domain.step_attempt_rejected',
       projectId: work.step.projectId,
@@ -206,6 +215,11 @@ export class AttemptResultProcessor {
       reason: result.reason,
       failureLog: result.failureLog,
     });
+    if (result.failure?.code === 'framework_execution_failed') {
+      const reason = result.failure.message;
+      await this.options.controller.deferFrameworkExecutionFailure(work, reason);
+      return stopFor({ code: 'framework_execution_failed', ticketName: work.ticket.name, detail: result.failureLog ?? reason });
+    }
     // Before anything else: a Step that needs a package it does not own has not produced a defect,
     // and opening a Bug against it would ask the wrong role to repair the wrong artifact. The need
     // goes back to the design that owns the manifest, and PM parks this Step until it answers.
@@ -238,12 +252,11 @@ export class AttemptResultProcessor {
         workMode: mode,
         reason,
       });
-      return {
-        action: 'stop',
-        reason: permissionBlocked
-          ? `Permission blocked; ${work.ticket.name} is pending without a defect Ticket: ${result.failureLog ?? reason}`
-          : `LLM infrastructure failure; ${work.ticket.name} is pending for retry: ${result.failureLog ?? reason}`,
-      };
+      return stopFor({
+        code: permissionBlocked ? 'permission_blocked' : 'infrastructure_failure',
+        ticketName: work.ticket.name,
+        detail: result.failureLog ?? reason,
+      });
     }
     if (isAgentExecutionStall(result)) {
       const reason = result.reason ?? 'Agent execution stalled without project defect evidence.';
@@ -266,10 +279,68 @@ export class AttemptResultProcessor {
       // hiccup into an operator action, and the Step's work was already complete on disk.
       return { action: 'continue' };
     }
+    if (mode === 'verification' && work.ticket.type === 'bug' && result.failure?.code === 'test_command_failed') {
+      return this.routeBugReplayFailure(phase, work, work.ticket, result, result.failure);
+    }
     const gateFindings = deduplicateGateFindings([
       ...(result.gateFindings ?? []),
       ...(result.assessment?.findings ?? []),
     ]);
+    const diagnosis = result.changeRequestDisposition;
+    if (work.ticket.type === 'change-request' && diagnosis?.outcome === 'not-applicable' &&
+      diagnosis.reasonCategory === 'diagnosis-contradicted') {
+      const source = work.ticket;
+      const verifierIds = new Set(source.originFailures.map(failure => failure.verificationStepId));
+      const verifier = verifierIds.size === 1 ? steps.find(step => verifierIds.has(step.id)) : undefined;
+      if (!verifier || STEP_TYPE_ORDER[verifier.type] < STEP_TYPE_ORDER.UNIT_TEST) {
+        return stopFor({ code: 'cr_diagnosis_review_unresolved', ticketName: source.name,
+          detail: 'The retained failure does not identify a single original verification Step.' });
+      }
+      const admitted = await this.options.controller.submitRejectedDiagnosis({
+        phaseId: phase.id, sourceTicketId: source.id, stepId: work.step.id,
+        candidateRevision: result.diagnosisRevision, diagnosisResponse: result.executor?.diagnosisResponse,
+        result,
+        report: { category: 'test-defect', code: VALIDATION_CONTRACT_DEFECT_CODE,
+          target: findingTargetForStepType(verifier.type), summary: redactCredentialText(diagnosis.rationale),
+          evidence: [
+            ...diagnosis.evidence,
+            JSON.stringify({ sourceRequest: source.id, contractDelta: source.contractDelta, inspectedArtifacts: diagnosis.inspectedArtifacts }),
+            JSON.stringify({ originFailures: source.originFailures, observedTests: result.testOutcomes }),
+          ].map(redactCredentialText), affectedArtifacts: [], dependencyPackages: [] },
+      });
+      if (admitted) return { action: 'continue', integrate: false };
+      return stopFor({ code: 'cr_diagnosis_review_unresolved', ticketName: source.name,
+        detail: 'The submitted contradiction requires new executable evidence on the retained candidate and a registered original verifier.' });
+    }
+    // Development work is not a verifier's defect report. The original Ticket already owns this
+    // failed attempt and its candidate; another Bug/Enhancement would block it behind itself.
+    if (STEP_TYPE_ORDER[work.step.type] <= STEP_TYPE_ORDER.CODE) {
+      const changes = gateFindings.filter((finding) => finding.category === 'change-request' &&
+        resolveFindingTarget(steps, work.step, finding).id !== work.step.id);
+      if (changes.length > 0) await this.routeGateFindings(phase, work, steps, result, changes);
+      const requests: ObjectId[] = [];
+      for (const finding of gateFindings.filter((finding) => finding.category !== 'change-request')) {
+        const target = resolveFindingTarget(steps, work.step, finding);
+        if (target.id === work.step.id) continue;
+        if (finding.category === 'dependency') {
+          await this.routeGateFindings(phase, work, steps, result, [finding]);
+          continue;
+        }
+        const request = await this.options.controller.routeWorkCorrection({
+          requestingTicketId: work.ticket.id, reportingStepId: work.step.id, targetStepId: target.id,
+          creatorActorId: await this.options.tickets.ownerActorId(work.ticket.id), finding,
+        });
+        requests.push(request.id);
+      }
+      if (requests.length > 0) await this.options.tickets.registerGateBatch(requests);
+      await this.options.audit.event('note', `${work.step.name} development failure retained on current Ticket`, {
+        messageId: 'domain.development_failure_retained',
+        projectId: work.step.projectId, phaseId: phase.id, stepId: work.step.id,
+        ticketId: work.ticket.id, workMode: mode,
+        failure: result.failure, findings: gateFindings,
+      });
+      return { action: 'continue' };
+    }
     // A corrective role can discover that an accepted artifact owned by another Step is deficient.
     // That is independent work, not another attempt at the current Bug. Route only cross-Step
     // quality gaps here; same-Step findings remain feedback for the current corrective Ticket, and
@@ -408,6 +479,7 @@ export class AttemptResultProcessor {
         finding: result.failure.message,
         affectedArtifacts: result.changedFiles,
         kind: 'test-incomplete',
+        modelFeedbackExcluded: true,
         correlationId: work.ticket.source.correlationId,
         causationId: work.ticket.id,
         parentChangeRequestId: mode === 'change-request' ? work.ticket.id : undefined,
@@ -434,7 +506,7 @@ export class AttemptResultProcessor {
       await this.routeTicket(phase, work, routed.id, routed.type, routed.source.correlationId);
       return { action: 'continue' };
     }
-    if (mode !== 'normal') return { action: 'continue' };
+    if (mode !== 'normal' && mode !== 'verification') return { action: 'continue' };
     const routed = await this.options.controller.routeFailure({
       creatorActorId: await this.options.tickets.ownerActorId(work.ticket.id),
       failedStepId: work.step.id,
@@ -450,6 +522,57 @@ export class AttemptResultProcessor {
     });
     await this.routeTicket(phase, work, routed.id, routed.type, routed.source.correlationId);
     return { action: 'continue' };
+  }
+
+  private async routeBugReplayFailure(
+    phase: Phase, work: ScheduledWork, bug: BugTicket, result: AttemptResult,
+    failure: NonNullable<AttemptResult['failure']>,
+  ): Promise<AttemptDisposition> {
+    const observed = partitionBugReplayFailure(bug, work.step, failure, result.testOutcomes);
+    if (!observed) return stopFor({
+      code: 'gate_unjudged',
+      detail: `${bug.name}: test results cannot distinguish an original failure from a new one. ${result.reason ?? failure.message}`,
+    });
+    const { repeated, independent, passedOriginal } = observed;
+    await this.options.audit.event('note', `${bug.name} reporter observed failed regression cases`, {
+      messageId: 'domain.bug_replay_failures', ticketId: bug.id, phaseId: phase.id, stepId: work.step.id,
+      repeated, independent, passedOriginal,
+    });
+    const common = {
+      creatorActorId: await this.options.tickets.ownerActorId(bug.id),
+      failedStepId: work.step.id,
+      message: result.failureLog ?? failure.message,
+      bugKind: 'test-failure' as const,
+      correlationId: bug.source.correlationId,
+      causationId: bug.id,
+      workspaceBinding: result.workspaceBinding,
+    };
+    if (independent.length > 0) {
+      // Persist the new defect, the observed cases and the old Bug's blocker together. If execution
+      // stops before recurrence routing, the original reporter judges the new candidate after repair.
+      const routed = await this.options.controller.routeFailure({
+        ...common,
+        summary: `Independent failure during ${bug.name} verification: ${independent.join(', ')}`,
+        failure: { ...failure, details: { ...failure.details, replayedBugId: bug.id,
+          passedOriginalSelectors: passedOriginal, repeatedOriginalSelectors: repeated } },
+        verificationSelectors: independent,
+        testOutcomes: result.testOutcomes.map(outcome => ({ ...outcome,
+          failedTests: (outcome.failedCaseSelectors ?? []).filter(selector => independent.includes(selector)),
+        })),
+        bugReplay: { ticketId: bug.id, verdict: 'independent' },
+      });
+      await this.routeTicket(phase, work, routed.id, routed.type, routed.source.correlationId);
+    }
+    if (repeated.length > 0) {
+      const routed = await this.options.controller.routeFailure({
+        ...common,
+        summary: `Original failure recurred during ${bug.name} verification: ${repeated.join(', ')}`,
+        failure,
+        bugReplay: { ticketId: bug.id, verdict: 'recurrence' },
+      });
+      await this.routeTicket(phase, work, routed.id, routed.type, routed.source.correlationId);
+    }
+    return { action: 'continue', integrate: false };
   }
 
   private async routeGateFindings(
@@ -583,18 +706,19 @@ export class AttemptResultProcessor {
     if (!work.step.pairedStepId) {
       return { action: 'stop', reason: input.reason };
     }
-    const routed = await this.options.controller.routeFailure({
-      failedStepId: work.step.id,
-      message: input.failureLog ?? input.reason,
-      summary: input.reason,
-      failure: fallbackExecutionFailure(input.reason),
-      correlationId: work.ticket.source.correlationId,
-      causationId: work.ticket.id,
-      creatorActorId: await this.options.tickets.ownerActorId(work.ticket.id),
+    const current = await this.options.repository.read(work.ticket.id);
+    if (current.objectType !== 'ticket') throw new Error('Merge rejection source must be a Ticket');
+    await this.options.controller.intakeProblems({
+      projectId: phase.projectId, phaseId: phase.id, origin: 'merge-gate',
+      correlationId: work.ticket.source.correlationId, sourceTicketId: work.ticket.id,
+      candidateIdentity: input.workspaceBinding?.revision ?? current.commits.at(-1)?.revision ?? current.id,
       workspaceBinding: input.workspaceBinding,
-      bugKind: 'quality-gate',
+      reports: [{
+        category: 'product-defect', code: 'merge_gate_failed', target: 'code',
+        summary: input.reason, evidence: [input.failureLog ?? input.reason, ...(input.workspaceBinding ? [JSON.stringify(input.workspaceBinding)] : [])],
+        affectedArtifacts: work.step.outputs, dependencyPackages: [],
+      }],
     });
-    await this.routeTicket(phase, work, routed.id, routed.type, routed.source.correlationId);
     return { action: 'continue' };
   }
 
@@ -643,41 +767,8 @@ function downstreamStepIds(steps: readonly Step[], source: Step): ObjectId[] {
   const sourceOrder = STEP_TYPE_ORDER[source.type];
   return steps
     .filter((step) => STEP_TYPE_ORDER[step.type] > sourceOrder)
+    .sort((left, right) => STEP_TYPE_ORDER[left.type] - STEP_TYPE_ORDER[right.type])
     .map((step) => step.id);
-}
-
-export function correctivePropagationStepIds(
-  steps: readonly Step[],
-  source: Step,
-  affectedArtifacts: readonly string[],
-  language: Language,
-): ObjectId[] {
-  const downstream = downstreamStepIds(steps, source);
-  const developmentSide = STEP_TYPE_ORDER[source.type] <= STEP_TYPE_ORDER.CODE;
-  // The Project's own language, not both of them: what counts as an executable test path is a
-  // language question, and guessing it means a fixture written in the other language reads as a
-  // test file here.
-  const baselineTestOnly = affectedArtifacts.length > 0 &&
-    affectedArtifacts.every((path) => isExecutableTestPath(path, language));
-  if (developmentSide && baselineTestOnly && source.pairedStepId) {
-    const paired = steps.find((step) => step.id === source.pairedStepId);
-    // Reaching the paired Step directly is only a shortcut if it can actually run. A verification
-    // Step has nothing to verify until the Steps it sits above have delivered, and sending the delta
-    // there first schedules a gate whose subject does not exist yet: a live run took a
-    // HIGH_LEVEL_DESIGN test-only repair straight to MODULE_TEST before CODE had run, the gate failed
-    // for the absence of `src/`, and the Bug it opened named MODULE_TEST as the discoverer — which
-    // told the baseline policy that a product baseline existed and left HIGH_LEVEL_DESIGN required to
-    // execute tests against code nobody had written. When the path is not clear, the delta walks it.
-    const reachable = paired && steps
-      .filter((step) =>
-        STEP_TYPE_ORDER[step.type] > STEP_TYPE_ORDER[source.type] &&
-        STEP_TYPE_ORDER[step.type] < STEP_TYPE_ORDER[paired.type])
-      .every((step) => step.state === 'delivered' || step.state === 'closed');
-    if (paired && reachable && STEP_TYPE_ORDER[paired.type] > STEP_TYPE_ORDER[source.type]) {
-      return [paired.id];
-    }
-  }
-  return downstream;
 }
 
 function bugKindForFailure(failure: AttemptResult['failure']):
@@ -703,13 +794,7 @@ function resolveFindingTarget(
     if (!paired) throw new Error(`Gate finding for ${current.name} requires a paired source Step`);
     return paired;
   }
-  const type = finding.target === 'requirement-analysis'
-    ? 'REQUIREMENT_ANALYSIS'
-    : finding.target === 'high-level-design'
-      ? 'HIGH_LEVEL_DESIGN'
-      : finding.target === 'detailed-design'
-        ? 'DETAILED_DESIGN'
-        : 'CODE';
+  const type = FINDING_TARGET_STEP_TYPE[finding.target];
   const target = steps.find((step) => step.type === type);
   if (!target) throw new Error(`Gate finding target ${type} is not materialized in this Phase`);
   return target;
@@ -768,10 +853,8 @@ export function correctiveAffectedArtifacts(
   source: Step,
   result: AttemptResult,
 ): string[] {
-  if (result.changedFiles.length > 0) return [...new Set(result.changedFiles)];
-  if (result.bugResolutionDisposition?.outcome === 'deferred') {
-    return [...new Set(result.bugResolutionDisposition.affectedArtifacts)];
-  }
+  const artifacts = [...result.changedFiles, ...(result.bugResolutionDisposition?.outcome === 'deferred' ? result.bugResolutionDisposition.affectedArtifacts : [])];
+  if (artifacts.length > 0) return [...new Set(artifacts)];
   return [...source.outputs];
 }
 
@@ -784,7 +867,7 @@ function correctiveSolution(
   return {
     status: 'proposed',
     approach: plan ?? `Repair ${work.ticket.description}`,
-    rationale: `The ${work.ticket.type} was reproduced and corrected in ${work.step.name}.`,
+    rationale: `Corrective work passed its own delivery gate in ${work.step.name}.`,
     changes: [...changedFiles, ...(commit ? [`commit:${commit}`] : [])],
     verification: [],
     updatedAt: new Date().toISOString(),
@@ -810,4 +893,9 @@ function fallbackExecutionFailure(reason?: string) {
     retryable: true,
     switchProvider: false,
   };
+}
+
+/** A stop for one of the processor's own reasons: the typed fact, with the English rendering records keep. */
+function stopFor(stop: RunStop): AttemptDisposition {
+  return { action: 'stop', reason: recordedRunStop(stop), stop };
 }

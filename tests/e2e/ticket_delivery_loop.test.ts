@@ -2,8 +2,9 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { withField } from '../support/domain_objects.js';
 import { simpleGit } from 'simple-git';
-import { compileProjectGraph } from '../../src/domain/planning/compiler.js';
+import { materializeProjectGraph } from '../../src/application/planning/project_graph_persistence_service.js';
 import { ProjectGraphPersistenceService } from '../../src/application/planning/project_graph_persistence_service.js';
 import { TicketChangeSetService } from '../../src/application/workspace/ticket_change_set_service.js';
 import { MergeIntegrationService } from '../../src/application/workspace/merge_integration_service.js';
@@ -14,14 +15,14 @@ import { TicketWorkflow } from '../../src/application/project_management/ticket_
 import { bugContracts } from '../helpers/ticket_fixtures.js';
 import { GitRepositoryService } from '../../src/infrastructure/git/git_repository_service.js';
 import { DomainObjectRepository } from '../../src/infrastructure/repository/domain_object_repository.js';
-import { DebugWiki } from '../../src/core/debug_wiki.js';
-import { buildDebugBrief } from '../../src/core/debug_brief.js';
+import { FileDebugWiki } from '../../src/infrastructure/knowledge/file_debug_wiki.js';
+import { buildDebugBrief } from '../../src/application/execution/debug_brief.js';
 import { ProjectContainer } from '../../src/workspace/project_container.js';
 import { createObjectId } from '../../src/domain/identity/object_id.js';
 import { TicketSchema, bindTicketWorkspace, type Ticket } from '../../src/domain/tickets/ticket.js';
 import type { GateCheckResult } from '../../src/domain/workspace/merge_request.js';
 import type { TicketChangeSet } from '../../src/domain/workspace/change_set.js';
-import { PLAN_VERSION, type Plan } from '../../src/core/plan.js';
+import { PLAN_VERSION, type Plan } from '../../src/domain/planning/execution_plan.js';
 import { STEP_TYPES } from '../../src/domain/steps/step.js';
 
 const FAILED_GATE: GateCheckResult[] = [
@@ -54,7 +55,7 @@ describe('ticket delivery loop', () => {
     const { repository, container, git, changeSets, gates, story } = world;
 
     // 1. A root Ticket gets its own branch and worktree.
-    const opened = await changeSets.ensureFor(story, world.coding);
+    const opened = withField(await changeSets.ensureFor(story, world.coding), 'changeSet');
     expect(opened.changeSet.sourceBranch).toBe(`xcompiler/ticket/${story.id}`);
 
     // 2. Work commits on that branch, never on the mainline.
@@ -92,7 +93,7 @@ describe('ticket delivery loop', () => {
       boundAt: new Date().toISOString(),
     });
     await repository.update(bug, bug.state);
-    const repairing = await changeSets.ensureFor(bug, world.coding);
+    const repairing = withField(await changeSets.ensureFor(bug, world.coding), 'changeSet');
     expect(repairing.changeSet.id).toBe(opened.changeSet.id);
     expect(repairing.root).toBe(failing.root);
     await expect(fs.stat(opened.root)).rejects.toThrow();
@@ -171,7 +172,7 @@ describe('ticket delivery loop', () => {
     expect(stepContext?.findings.some((finding) => finding.text.includes('Return the source field')))
       .toBe(true);
 
-    const freshWiki = new DebugWiki(world.installRoot, { projectPath: container.state.root });
+    const freshWiki = new FileDebugWiki(world.installRoot, { projectPath: container.state.root });
     await freshWiki.load();
     expect((await freshWiki.search(FAILURE_BRIEF, { language: 'typescript', limit: 3 })).length)
       .toBeGreaterThan(0);
@@ -186,7 +187,7 @@ describe('ticket delivery loop', () => {
     const world = await fixture();
     const { repository, git, changeSets, gates, story } = world;
 
-    const opened = await changeSets.ensureFor(story, world.coding);
+    const opened = withField(withField(await changeSets.ensureFor(story, world.coding), 'changeSet'), 'workspace');
     const revision = await commit(opened.root, 'src/parser.ts', 'export const parse = () => ({ ok: true });\n');
     await changeSets.recordRevision(opened.changeSet.id, revision);
 
@@ -240,7 +241,7 @@ describe('ticket delivery loop', () => {
       runChecks: async () => PASSED_GATE,
     });
 
-    const original = await changeSets.ensureFor(story, world.coding);
+    const original = withField(await changeSets.ensureFor(story, world.coding), 'changeSet');
     const firstRevision = await commit(
       original.root,
       'src/parser.ts',
@@ -250,7 +251,7 @@ describe('ticket delivery loop', () => {
     expect((await integration.integrateTicket(story.projectId, story.id)).status).toBe('merged');
 
     const bug = await openBug(world);
-    const repair = await changeSets.ensureFor(bug, world.coding);
+    const repair = withField(await changeSets.ensureFor(bug, world.coding), 'changeSet');
     expect(repair.changeSet.generation).toBe(2);
     expect(repair.changeSet.id).not.toBe(original.changeSet.id);
     const repairRevision = await commit(
@@ -270,6 +271,57 @@ describe('ticket delivery loop', () => {
     expect(changeSetObjects.map((object) =>
       object.objectType === 'ticket-change-set' ? [object.generation, object.state] : []))
       .toEqual([[1, 'merged'], [2, 'merged']]);
+  });
+
+  // a validation project P2: a Bug repaired a generation cut before another Ticket changed the same file on
+  // the mainline. simple-git reported the conflicted candidate merge as a success, the gate passed
+  // on the unmerged mainline, and only the squash failed — a stop no repair on that branch could
+  // ever clear, because every repair stayed on the stale branch.
+  it('abandons a generation that conflicts with the mainline and cuts its owner a fresh one', async () => {
+    const world = await fixture();
+    const { repository, git, changeSets, gates, story } = world;
+    const integration = new MergeIntegrationService({
+      repository,
+      gates,
+      git,
+      targetBranch: 'master',
+      mayMerge: true,
+      releaseChangeSet: async (changeSetId) => {
+        await changeSets.release(changeSetId);
+      },
+      runChecks: async () => PASSED_GATE,
+    });
+
+    const stale = withField(await changeSets.ensureFor(story, world.coding), 'changeSet');
+    await changeSets.recordRevision(
+      stale.changeSet.id,
+      await commit(stale.root, 'src/parser.ts', 'export const parse = () => ({ source: "branch" });\n'),
+    );
+    // The mainline moves under the generation and rewrites the same file.
+    const mainline = await commit(
+      world.canonical,
+      'src/parser.ts',
+      'export const parse = () => ({ source: "mainline" });\n',
+    );
+
+    const outcome = await integration.integrateTicket(story.projectId, story.id);
+
+    expect(outcome.status, outcome.reason).toBe('superseded');
+    expect(outcome.superseded?.map((report) => report.files)).toEqual([['src/parser.ts']]);
+    expect(await git.revision('master')).toBe(mainline);
+    expect(await fs.readFile(path.join(world.canonical, 'src/parser.ts'), 'utf8')).toContain('mainline');
+    expect((await requireChangeSet(repository, stale.changeSet.id)).state).toBe('abandoned');
+    // The branch stays as the record of what was tried; only its worktree goes.
+    expect(await git.branchExists(stale.changeSet.sourceBranch)).toBe(true);
+    expect(await fs.stat(stale.root).then(() => true, () => false)).toBe(false);
+    expect((await git.listWorktrees()).map((entry) => entry.branch ?? ''))
+      .not.toEqual(expect.arrayContaining([expect.stringContaining('xcompiler/gate/')]));
+
+    // The owner's next attempt starts from the mainline it has to land on, not the stale branch.
+    const fresh = withField(await changeSets.ensureFor(story, world.coding), 'changeSet');
+    expect(fresh.changeSet.generation).toBe(2);
+    expect(fresh.changeSet.baseRevision).toBe(mainline);
+    expect(await fs.readFile(path.join(fresh.root, 'src/parser.ts'), 'utf8')).toContain('mainline');
   });
 });
 
@@ -293,7 +345,7 @@ async function commit(root: string, file: string, content: string): Promise<stri
 async function openBug(world: Awaited<ReturnType<typeof fixture>>): Promise<Ticket> {
   const unit = world.graph.steps.find((step) => step.type === 'UNIT_TEST')!;
   return new TicketWorkflow(world.repository).openBug({
-    creatorActorId: world.graph.actors.find((actor) => actor.role === 'tester')!.id,
+    creatorActorId: world.graph.actors.find((actor) => actor.roleId === 'test-engineer')!.id,
     failedStep: unit,
     targetStep: world.coding,
     verificationStep: unit,
@@ -336,14 +388,14 @@ async function fixture() {
   const container = new ProjectContainer(root);
   const repository = new DomainObjectRepository(container.state);
   await repository.load();
-  const graph = compileProjectGraph({ draft: plan(), topic: 'loop', projectName: 'loop' });
+  const graph = materializeProjectGraph({ draft: plan(), topic: 'loop', projectName: 'loop' });
   await new ProjectGraphPersistenceService(repository).persistGraph(graph);
   const git = new GitRepositoryService(canonical);
   const coding = graph.steps.find((step) => step.type === 'CODE')!;
   const story = graph.tickets.find(
     (ticket) => ticket.stepId === coding.id && ticket.type === 'story',
   )!;
-  const wiki = new DebugWiki(installRoot, { projectPath: container.state.root });
+  const wiki = new FileDebugWiki(installRoot, { projectPath: container.state.root });
   await wiki.load();
 
   return {
@@ -388,7 +440,7 @@ function plan(): Plan {
     steps: STEP_TYPES.map((type, index) => ({
       id: `S${String(index + 1).padStart(3, '0')}`, iterationId: 'P1', phase: type,
       title: `${type} step`, description: `${type} work`, systemPrompt: `Do the ${type} work.`,
-      role: 'Coder' as const, tools: ['write_file'], inputs: [], outputs: [`docs/${type.toLowerCase()}.md`],
+      tools: ['write_file'], inputs: [], outputs: [`docs/${type.toLowerCase()}.md`],
       dependsOn: index === 0 ? [] : [`S${String(index).padStart(3, '0')}`],
       acceptance: `${type} accepted`, maxAttempts: 3,
     })),

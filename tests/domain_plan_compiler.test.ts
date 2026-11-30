@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { Phase as DraftStepType, Plan as DraftPlan, Role as DraftRole } from '../src/core/plan.js';
+import { PLAN_VERSION, type Phase as DraftStepType, type Plan as DraftPlan } from '../src/domain/planning/execution_plan.js';
 import { isObjectId } from '../src/domain/identity/object_id.js';
 import {
-  compileProjectExtension,
-  compileProjectGraph,
   rebaseDraftPlanPhases,
 } from '../src/domain/planning/compiler.js';
 import { ProjectSchema } from '../src/domain/projects/project.js';
@@ -14,10 +12,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { Workspace } from '../src/workspace/workspace.js';
 import { DomainObjectRepository } from '../src/infrastructure/repository/domain_object_repository.js';
-import { ProjectGraphPersistenceService } from '../src/application/planning/project_graph_persistence_service.js';
+import { ProjectGraphPersistenceService, materializeProjectGraph, materializeProjectExtension } from '../src/application/planning/project_graph_persistence_service.js';
 import { DomainAuditTrail } from '../src/application/observability/domain_audit_trail.js';
 import { createObjectId } from '../src/domain/identity/object_id.js';
-import { generateProjectDevelopmentReport } from '../src/core/project_report.js';
+import { generateProjectDevelopmentReport } from '../src/application/reporting/project_report.js';
 import { createObjectEnvelope, reviseObjectEnvelope } from '../src/domain/objects/object_envelope.js';
 import { PhaseSchema } from '../src/domain/phases/phase.js';
 import { StepSchema } from '../src/domain/steps/step.js';
@@ -26,7 +24,7 @@ import { TicketSchema, type WorkTicket } from '../src/domain/tickets/ticket.js';
 
 describe('domain plan compiler', () => {
   it('compiles readable Planner names into a globally identified Project graph', () => {
-    const graph = compileProjectGraph({
+    const graph = materializeProjectGraph({
       draft: samplePlan(),
       topic: 'Build a TypeScript reporting application.',
       topicSourceRef: 'examples/news/news_ts.md',
@@ -63,7 +61,7 @@ describe('domain plan compiler', () => {
     expect(graph.steps[2]?.deliveryGate?.checks.join(' ')).toContain('implementation solution');
     expect(graph.steps[3]?.deliveryGate?.checks.join(' ')).toContain('build/static checks');
     expect(graph.steps.slice(0, 3).every((step) =>
-      step.deliveryGate?.checks.some((check) => check.includes('initial pre-CODE pass'))
+      step.deliveryGate?.checks.some((check) => check.includes('validate the paired test assets statically'))
     )).toBe(true);
     expect(graph.steps[3]?.deliveryGate?.checks.some((check) =>
       check.includes('Execute the paired unit baseline tests')
@@ -92,7 +90,7 @@ describe('domain plan compiler', () => {
   });
 
   it('creates Epic, Story and two Task levels while leaving future Phases skeletal', () => {
-    const graph = compileProjectGraph({
+    const graph = materializeProjectGraph({
       draft: samplePlan(),
       topic: 'Build a TypeScript reporting application.',
       projectName: 'report',
@@ -150,7 +148,7 @@ describe('domain plan compiler', () => {
         }],
       },
     ];
-    const graph = compileProjectGraph({
+    const graph = materializeProjectGraph({
       draft,
       topic: 'Build a TypeScript reporting application.',
       projectName: 'report',
@@ -165,7 +163,7 @@ describe('domain plan compiler', () => {
   });
 
   it('pairs each development Step and Story with its verification side', () => {
-    const graph = compileProjectGraph({
+    const graph = materializeProjectGraph({
       draft: samplePlan(),
       topic: 'Build a TypeScript reporting application.',
       projectName: 'report',
@@ -184,7 +182,7 @@ describe('domain plan compiler', () => {
   it('persists the complete graph through the global object registry', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-domain-graph-'));
     const workspace = new Workspace(root);
-    const graph = compileProjectGraph({
+    const graph = materializeProjectGraph({
       draft: samplePlan(),
       topic: 'Build a TypeScript reporting application.',
       projectName: 'report',
@@ -193,9 +191,8 @@ describe('domain plan compiler', () => {
     await repository.load();
     await new ProjectGraphPersistenceService(repository).persistGraph(graph);
 
-    // Project + ProjectPlan + the PM management plan, plus every Role Definition, every registered
-    // actor, and the graph.
-    const expectedCount = 1 + 1 + 1 + graph.roleDefinitions.length + graph.actors.length +
+    // Project, plans, registered actors, and the canonical work graph share one registry.
+    const expectedCount = 1 + 1 + 1 + graph.actors.length +
       graph.phasePlans.length + graph.phases.length +
       graph.steps.length + graph.tickets.length + graph.kpis.length + graph.deliverables.length;
     expect(repository.registry.all()).toHaveLength(expectedCount);
@@ -247,7 +244,7 @@ describe('domain plan compiler', () => {
 
   it('does not declare final delivery while a later Phase is incomplete', async () => {
     const draft = samplePlan();
-    const graph = compileProjectGraph({ draft, topic: 'Build reports.', projectName: 'report' });
+    const graph = materializeProjectGraph({ draft, topic: 'Build reports.', projectName: 'report' });
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-project-report-'));
     const workspace = new Workspace(root);
     const repository = new DomainObjectRepository(workspace);
@@ -305,10 +302,66 @@ describe('domain plan compiler', () => {
     expect(content).toContain('Verdict: **NOT READY**');
   });
 
+  // Written inside delivery, so the release holds its own report: every Step is closed and the gate has
+  // passed, while the Phase and its delivery Ticket are about to close. The report states the delivery.
+  it.each([
+    [true, 'ITERATION PASSED', '| P1 | delivered |'],
+    [false, 'NOT READY', '| P1 | in_progress |'],
+  ] as const)('reports the Phase being delivered as delivered only while delivering (%s)', async (delivering, verdict, row) => {
+    const draft = samplePlan();
+    const graph = materializeProjectGraph({ draft, topic: 'Build reports.', projectName: 'report' });
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-project-report-'));
+    const workspace = new Workspace(root);
+    const repository = new DomainObjectRepository(workspace);
+    await repository.load();
+    await new ProjectGraphPersistenceService(repository).persistGraph(graph);
+    const p1 = graph.phases.find((phase) => phase.name === 'P1')!;
+    for (const step of graph.steps.filter((candidate) => candidate.phaseId === p1.id)) {
+      const assessment = QualityAssessmentSchema.parse({
+        ...createObjectEnvelope({ name: `${step.name}-quality`, objectType: 'quality-assessment', projectId: graph.project.id }),
+        subject: { id: step.id, objectType: 'step' },
+        observations: [], score: 1, passed: true, gaps: [], evidence: ['verified'],
+      });
+      await repository.commit([assessment, StepSchema.parse({ ...step, ...reviseObjectEnvelope(step), state: 'closed', qualityAssessmentId: assessment.id })]);
+    }
+    for (const ticket of graph.tickets.filter((candidate) => candidate.phaseId === p1.id &&
+      candidate.id !== p1.epicTicketId && !(candidate.type === 'story' && candidate.workKind === 'delivery'))) {
+      await repository.update(TicketSchema.parse({ ...ticket, ...reviseObjectEnvelope(ticket), state: 'closed' }), 'closed');
+    }
+    await repository.update(PhaseSchema.parse({ ...p1, ...reviseObjectEnvelope(p1), state: 'in_progress' }), 'in_progress');
+
+    const report = await generateProjectDevelopmentReport({
+      workspace, plan: draft, finalDelivery: false, delivering, repository,
+      projectAudit: { ok: true, warnings: 0, errors: 0, checks: [] },
+    });
+    const content = await workspace.readFile(report);
+    expect(content).toContain(`Verdict: **${verdict}**`);
+    expect(content).toContain(row);
+  });
+
+  // Codex XC-01, the same boundary for the report: it is committed into a release, so a link out of the
+  // project at its path is not written through.
+  it('refuses to write the report through a link that leaves the project', async () => {
+    const graph = materializeProjectGraph({ draft: samplePlan(), topic: 'Build reports.', projectName: 'report' });
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-project-report-'));
+    const outside = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-report-outside-')), 'outside.md');
+    await fs.writeFile(outside, 'OUTSIDE FILE\n');
+    const workspace = new Workspace(root);
+    const repository = new DomainObjectRepository(workspace);
+    await repository.load();
+    await new ProjectGraphPersistenceService(repository).persistGraph(graph);
+    await workspace.ensure('docs');
+    await fs.symlink(outside, workspace.abs('docs/project-development-report.P1.md'));
+
+    await expect(generateProjectDevelopmentReport({ workspace, plan: samplePlan(), finalDelivery: false, repository }))
+      .rejects.toThrow(/outside the project directory/u);
+    expect(await fs.readFile(outside, 'utf8')).toBe('OUTSIDE FILE\n');
+  });
+
   it('appends rebased Phases without replacing the canonical Project identity', async () => {
     const originalDraft = samplePlan();
     originalDraft.implementationPhases = [originalDraft.implementationPhases[0]!];
-    const original = compileProjectGraph({
+    const original = materializeProjectGraph({
       draft: originalDraft,
       topic: 'Build a TypeScript reporting application.',
       projectName: 'report',
@@ -342,7 +395,7 @@ describe('domain plan compiler', () => {
       { ...samplePlan(), intent: 'feature' },
       original.phases.map((phase) => phase.name),
     );
-    const extension = compileProjectExtension({
+    const extension = materializeProjectExtension({
       draft: extensionDraft,
       topic: 'Add personalized categories.',
       projectName: original.project.name,
@@ -356,6 +409,7 @@ describe('domain plan compiler', () => {
       managementPlan: original.managementPlan,
     });
 
+    expect(extension.actors).toEqual([]);
     expect(extension.project.id).toBe(original.project.id);
     expect(extension.project.projectPlanId).toBe(original.projectPlan.id);
     expect(extension.phases.map((phase) => phase.name)).toEqual(['P2', 'P3']);
@@ -375,18 +429,12 @@ describe('domain plan compiler', () => {
 });
 
 function samplePlan(): DraftPlan {
-  const phases: Array<[DraftStepType, DraftRole]> = [
-    ['REQUIREMENT_ANALYSIS', 'Planner'],
-    ['HIGH_LEVEL_DESIGN', 'Architect'],
-    ['DETAILED_DESIGN', 'Architect'],
-    ['CODE', 'Coder'],
-    ['UNIT_TEST', 'Tester'],
-    ['INTEGRATION_TEST', 'Tester'],
-    ['MODULE_TEST', 'Tester'],
-    ['FUNCTIONAL_TEST', 'Tester'],
+  const phases: DraftStepType[] = [
+    'REQUIREMENT_ANALYSIS', 'HIGH_LEVEL_DESIGN', 'DETAILED_DESIGN', 'CODE',
+    'UNIT_TEST', 'INTEGRATION_TEST', 'MODULE_TEST', 'FUNCTIONAL_TEST',
   ];
   return {
-    version: '1',
+    version: PLAN_VERSION,
     language: 'typescript',
     intent: 'greenfield',
     phaseId: 'P1',
@@ -433,14 +481,13 @@ function samplePlan(): DraftPlan {
     dependencies: ['vitest'],
     userAddenda: '',
     createdAt: '2026-08-01T00:00:00.000Z',
-    steps: phases.map(([phase, role], index) => ({
+    steps: phases.map((phase, index) => ({
       id: `S${String(index + 1).padStart(3, '0')}`,
       iterationId: 'P1',
       phase,
       title: phase,
       description: `Execute ${phase}.`,
       systemPrompt: `Complete only ${phase}.`,
-      role,
       tools: index === 3 ? ['write_file'] : ['read_file'],
       inputs: index === 0 ? [] : [`artifact-${index}`],
       outputs: [`artifact-${index + 1}`],

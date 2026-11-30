@@ -1,20 +1,30 @@
-import { renderExecutionPromptPolicy } from '../src/agents/prompt_policy.js';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { fixtureAcceptedContractSource } from './support/accepted_contract_fixture.js';
+import { executorBugTicketFixture, executorChangeRequestFixture } from './helpers/executor_ticket_fixtures.js';
+import { withFixtureExecutionRequest } from './support/execution_request_fixture.js';
+import { boundRuleBlock } from './support/compiler_rules.js';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
+import { setLocale, setPromptTranslation, tFor } from '../src/i18n/index.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { Workspace } from '../src/workspace/workspace.js';
-import { isCompleteTurnJson, StepExecutor, verifyOutputs } from '../src/agents/executor.js';
-import { rejectedExecutionTurnEnvelopeKey } from '../src/agents/execution/turn_parser.js';
+import { isCompleteTurnJson, StepExecutor, verifyOutputs, type ExecutorOptions } from '../src/agents/executor.js';
+import { renderExecutionFeedback } from '../src/agents/execution/feedback_renderer.js';
+import { ExecutionTurnProtocolError, rejectedExecutionTurnEnvelopeKey } from '../src/agents/execution/turn_parser.js';
 import type { ChatMessage, ChatOptions, LLMClient } from '../src/llm/types.js';
-import { LLMRequestError } from '../src/llm/errors.js';
-import type { Step } from '../src/core/plan.js';
-import { getLanguageProfile } from '../src/core/language.js';
-import type { Tool, ToolContext, ToolExecutionEvent } from '../src/tools/types.js';
+import { LLMRequestError, ResponseValidationRejection } from '../src/llm/errors.js';
+import { AuditPersistenceError } from '../src/audit/errors.js';
+import { AuditLogger } from '../src/audit/audit.js';
+import type { Step } from '../src/domain/planning/execution_plan.js';
+import { getLanguageProfile } from '../src/application/execution/language_support.js';
+import type { ContractBasisGate, ContractBasisProposal, Tool, ToolContext, ToolExecutionEvent, ToolFailureCode } from '../src/tools/types.js';
 import { readFileTool, writeFileTool } from '../src/tools/fs.js';
 import { replaceInFileTool } from '../src/tools/edit.js';
-import { runTestsTool } from '../src/tools/sandbox.js';
-import { seedRoleDefinition } from '../src/domain/workflow/role_definition.js';
+import { applyPatchTool } from '../src/tools/patch.js';
+import { runProgramTool, runTestsTool } from '../src/tools/sandbox.js';
+import {
+  ExecutionTurnContractViolation, ExecutionTurnRequestConfigurationError, type ExecutionTurnRequestPort,
+} from '../src/application/execution/execution_turn_request.js';
 
 class CapturingLLM implements LLMClient {
   readonly name = 'cap';
@@ -51,7 +61,6 @@ const baseStep: Step = {
   title: 't',
   description: 'd',
   systemPrompt: '本 Step 专属：仅生成 src/x.py，禁止触碰其它文件。',
-  role: 'Coder',
   tools: ['write_file'],
   inputs: [],
   outputs: ['src/x.py'],
@@ -60,12 +69,167 @@ const baseStep: Step = {
   maxAttempts: 3,
 };
 
+describe('StepExecutor Runtime request ownership', () => {
+  it('requires an explicit request port before invoking any bare client or Tool', async () => {
+    const chat = vi.fn(async () => { throw new Error('A bare client is not the execution boundary'); });
+    const permission = vi.fn(async () => ({ approved: true }));
+    // The removed `llm` option, as an untyped caller (JavaScript, an old plugin) could still pass it.
+    const legacy: ExecutorOptions & { llm: unknown } = { llm: { name: 'bare', chat }, maxRounds: 1 };
+    await expect(new StepExecutor(legacy).run({
+      step: baseStep, tools: [writeFileTool], ctx: { ...ctx, requestPermission: permission },
+    })).rejects.toBeInstanceOf(ExecutionTurnRequestConfigurationError);
+    expect(chat).not.toHaveBeenCalled();
+    expect(permission).not.toHaveBeenCalled();
+    await expect(fs.access(path.join(tmp, 'src/x.py'))).rejects.toThrow();
+  });
+
+  it('uses the explicit request port for the actual model turn and pins its original business context', async () => {
+    const chat = vi.fn(async () => { throw new Error('The legacy client must not be called'); });
+    const send = vi.fn(async (_input: Parameters<ExecutionTurnRequestPort['send']>[0]) => ({ provider: 'retained-model', text: JSON.stringify({ thoughts: 'Deliver through the port',
+      actions: [{ tool: 'write_file', args: { path: 'src/x.py', content: 'retained\r\n' } }], done: true }) }));
+    const legacy: ExecutorOptions & { llm: unknown } = { llm: { name: 'bare', chat }, request: { name: 'retained', send }, maxRounds: 1 };
+    const result = await new StepExecutor(legacy)
+      .run({ step: baseStep, tools: [writeFileTool], ctx, contextSnippets: [{
+        path: 'current evidence', source: 'runtime', content: `${'earlier facts '.repeat(800)}LATEST REQUIRED FACT`,
+      }] });
+    expect(result.success).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]![0]).toMatchObject({ payload: { kind: 'step-execution-turn', round: 1,
+      promptContext: { step: { id: baseStep.id, phase: 'CODE', systemPrompt: baseStep.systemPrompt } },
+      tools: [{ name: 'write_file', argsSchema: writeFileTool.argsSchema }] } });
+    expect(send.mock.calls[0]![0].messages[1]!.content).toContain('LATEST REQUIRED FACT');
+    expect(chat).not.toHaveBeenCalled();
+    expect(result.metrics.providers).toEqual(['retained-model']);
+    expect(await ws.readFile('src/x.py')).toBe('retained\r\n');
+  });
+
+  it('deduplicates current file evidence, retires stale bytes, and keeps raw Tool receipts in the audit', async () => {
+    const original = 'original-file-version-marker\n';
+    const revised = 'current-file-version-marker\n';
+    const contract = 'original-task-contract-marker\n';
+    const contextSnippets = [{ path: 'src/x.py', content: original },
+      { source: 'runtime' as const, path: 'src/x.py', content: 'Original failure fact, not a file preview' }];
+    await ws.writeFile('src/x.py', original);
+    await fs.symlink('x.py', ws.abs('src/alias.py'));
+    await ws.writeFile('docs/contract.md', contract);
+    const audit = new AuditLogger({ root: tmp, command: 'history-test' });
+    const read = (file: string) => ({ tool: 'read_file', args: { path: file } });
+    const write = (file: string) => ({ tool: 'write_file', args: { path: file, content: `# ${file}\n` } });
+    const turns = [
+      [read('src/x.py'), read('docs/contract.md')],
+      [read('src/x.py'), write('src/a.py')],
+      [{ tool: 'replace_in_file', args: { path: 'src/alias.py', find: original.trim(), replace: revised.trim(), expectedCount: 1 } },
+        read('src/x.py')],
+      [write('src/b.py')],
+      [],
+    ];
+    const send = vi.fn(async ({ payload }: Parameters<ExecutionTurnRequestPort['send']>[0]) => ({
+      provider: 'local',
+      text: JSON.stringify({ thoughts: `Round ${payload.round}`, actions: turns[payload.round - 1], done: payload.round === turns.length }),
+    }));
+    await new StepExecutor({ request: { name: 'local', send }, maxRounds: turns.length }).run({
+      step: { ...baseStep, inputs: ['docs/contract.md'] }, work: 'change.apply',
+      tools: [readFileTool, writeFileTool, replaceInFileTool], ctx: { ...ctx, audit }, contextSnippets,
+    });
+    const prompt = (round: number) => send.mock.calls[round - 1]![0].messages.map(message => message.content).join('\n');
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(prompt(2).split(original.trim())).toHaveLength(2);
+    expect(prompt(3).split(original.trim())).toHaveLength(2);
+    expect(prompt(4)).not.toContain(original.trim());
+    expect(prompt(4)).toContain(revised.trim());
+    expect(prompt(5)).toContain(contract.trim());
+    expect(prompt(5)).toContain('Original failure fact, not a file preview');
+    expect(contextSnippets[0]).toEqual({ path: 'src/x.py', content: original });
+    const receipts = (await ws.readFile('audit/audit.jsonl')).trim().split('\n').map(line => JSON.parse(line))
+      .filter(event => event.messageId === 'audit.tool_result' && event.data.tool === 'read_file');
+    expect(receipts.filter(event => event.data.result.content === original)).toHaveLength(2);
+    expect(receipts).toContainEqual(expect.objectContaining({ data: expect.objectContaining({
+      result: expect.objectContaining({ path: 'src/x.py', content: revised }),
+    }) }));
+  });
+
+  it('keeps a failed test scope in a compacted history until that scope passes', async () => {
+    const failure = 'scope-A-actionable-diagnostic';
+    const verify = (suite: string) => ({ tool: 'run_program', args: { args: ['-m', 'pytest', suite] } });
+    const write = (round: number) => ({ tool: 'write_file', args: { path: `src/round${round}.py`, content: '# progress\n' } });
+    let aRuns = 0;
+    const runProgram: Tool = { ...runProgramTool, run: async args => {
+      const argv = (args as { args: string[] }).args;
+      const failed = argv.at(-1) === 'tests/test_a.py' && ++aRuns === 1;
+      return failed ? { ok: false, error: failure, summary: failure, data: { exitCode: 1 } }
+        : { ok: true, summary: `passed ${argv.at(-1)}`, data: { exitCode: 0 } };
+    } };
+    const turns = [
+      [verify('tests/test_a.py')],
+      [write(2), verify('tests/test_b.py')],
+      [write(3)],
+      [write(4), verify('tests/test_a.py')],
+      [{ tool: 'write_file', args: { path: 'src/final.py', content: '# done\n' } }],
+    ];
+    const send = vi.fn(async ({ payload }: Parameters<ExecutionTurnRequestPort['send']>[0]) => ({
+      provider: 'local',
+      text: JSON.stringify({ thoughts: `Round ${payload.round}`, actions: turns[payload.round - 1], done: payload.round === turns.length }),
+    }));
+    const result = await new StepExecutor({ request: { name: 'local', send }, maxRounds: turns.length }).run({
+      step: { ...baseStep, outputs: ['src/final.py'] }, work: 'change.apply', tools: [writeFileTool, runProgram], ctx,
+    });
+    const prompt = (round: number) => send.mock.calls[round - 1]![0].messages.map(message => message.content).join('\n');
+    expect(result.success).toBe(true);
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(prompt(4)).toContain(failure);
+    expect(prompt(4)).toContain('tests/test_a.py');
+    expect(prompt(5)).toContain('passed tests/test_a.py');
+    expect(prompt(5)).not.toContain(failure);
+  });
+});
+
+describe('StepExecutor prompt language', () => {
+  afterEach(() => {
+    setPromptTranslation(false);
+    setLocale('en');
+  });
+
+  it('writes to the model in English when prompt translation is on, recording the user\'s language for deliverables', async () => {
+    setLocale('zh');
+    setPromptTranslation(true);
+    const send = vi.fn(async (_input: Parameters<ExecutionTurnRequestPort['send']>[0]) => ({ provider: 'retained-model', text: JSON.stringify({ thoughts: 'Deliver',
+      actions: [{ tool: 'write_file', args: { path: 'src/x.py', content: 'x\n' } }], done: true }) }));
+    await new StepExecutor({ request: { name: 'retained', send }, maxRounds: 1 } as ExecutorOptions).run({ step: baseStep, tools: [writeFileTool], ctx });
+    const sent = send.mock.calls[0]![0];
+    expect(sent.payload).toMatchObject({ locale: 'en', outputLocale: 'zh' });
+    // The framework's own text (templates, tool descriptions) is English; only the Step's content, written by the planner, is not.
+    const framework = sent.messages.map((message) => message.content).join('\n').replaceAll(baseStep.systemPrompt, '');
+    expect(framework).not.toMatch(/[\u4e00-\u9fff]/u);
+    expect(framework).toContain(tFor('en').tools.writeFile.description);
+  });
+});
+
 describe('StepExecutor system prompt assembly', () => {
+  it('returns a storage interruption unchanged without another model turn or partial-output audit', async () => {
+    const original = new AuditPersistenceError({
+      operation: 'append-jsonl', target: path.join(tmp, 'audit/audit.jsonl'), eventKind: 'llm.error',
+    }, { cause: new Error('filesystem failure') });
+    const chat = vi.fn(async () => { throw original; });
+    const artifactPath = vi.fn(() => { throw new Error('secondary sink failure'); });
+    const executorTurn = vi.fn(async () => { throw new Error('secondary sink failure'); });
+    const event = vi.fn(async () => { throw new Error('secondary sink failure'); });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: { name: 'offline', chat }, maxRounds: 3 }));
+    await expect(exec.run({
+      step: baseStep, tools: [writeFileTool],
+      ctx: { ...ctx, audit: { artifactPath, executorTurn, event } as unknown as ToolContext['audit'] },
+    })).rejects.toBe(original);
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(artifactPath).not.toHaveBeenCalled();
+    expect(executorTurn).not.toHaveBeenCalled();
+    expect(event).not.toHaveBeenCalled();
+    await expect(fs.access(path.join(tmp, 'src/x.py'))).rejects.toThrow();
+  });
+
   it('renders the readable Step name while retaining the canonical UUID in tool events', async () => {
     const canonicalId = '019fbc80-af28-728a-949c-1ac2396a57d0';
     const writes = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     const events: ToolExecutionEvent[] = [];
-    const exec = new StepExecutor({ llm: new CapturingLLM(), maxRounds: 1, streamOutput: true });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new CapturingLLM(), maxRounds: 1, streamOutput: true }));
 
     const result = await exec.run({
       step: { ...baseStep, id: canonicalId },
@@ -81,7 +245,7 @@ describe('StepExecutor system prompt assembly', () => {
     writes.mockRestore();
 
     expect(result.success).toBe(true);
-    expect(output).toContain('$ P1-S004 Coder round 1');
+    expect(output).toContain('$ P1-S004 code.implement round 1');
     expect(output).toMatch(/\$ P1-S004 (?:工具|tool) write_file/u);
     expect(output).not.toContain(canonicalId);
     expect(events).toHaveLength(2);
@@ -89,30 +253,9 @@ describe('StepExecutor system prompt assembly', () => {
     expect(events.every((event) => event.stepName === 'P1-S004')).toBe(true);
   });
 
-  it('injects the assignee role identity into the system message', async () => {
-    const llm = new CapturingLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
-    const identity = seedRoleDefinition('developer');
-    const r = await exec.run({
-      step: baseStep,
-      tools: [writeFileTool],
-      ctx,
-      roleIdentity: {
-        rolePrompt: identity.rolePrompt,
-        capabilityPrompt: identity.capabilityPrompt,
-        prohibitions: identity.prohibitions,
-      },
-    });
-    expect(r.success).toBe(true);
-    expect(llm.lastSystem).toContain('## Your role');
-    expect(llm.lastSystem).toContain(identity.rolePrompt);
-    expect(llm.lastSystem).toContain(identity.capabilityPrompt);
-    for (const rule of identity.prohibitions) expect(llm.lastSystem).toContain(rule);
-  });
-
   it('injects the assembled layered context, and nothing when there is none', async () => {
     const llm = new CapturingLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     await exec.run({
       step: baseStep,
       tools: [writeFileTool],
@@ -123,22 +266,24 @@ describe('StepExecutor system prompt assembly', () => {
     expect(llm.lastSystem).toContain('constraint: no network');
 
     const bare = new CapturingLLM();
-    await new StepExecutor({ llm: bare, maxRounds: 2 })
+    await new StepExecutor(withFixtureExecutionRequest({ llm: bare, maxRounds: 2 }))
       .run({ step: baseStep, tools: [writeFileTool], ctx, layeredContext: '   ' });
     expect(bare.lastSystem).not.toContain('objective:');
     expect(bare.lastSystem.length).toBeLessThan(llm.lastSystem.length);
   });
 
-  it('omits the role block when no actor identity is supplied', async () => {
+  it('leaves who, the work and the policy to the bound Rules: the framework message carries none of them', async () => {
     const llm = new CapturingLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
-    await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
-    expect(llm.lastSystem).not.toContain('## Your role');
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
+    await exec.run({ step: baseStep, tools: [writeFileTool], ctx, debugContext: { reason: 'tests failed', failureLog: 'assertion failed' } });
+    expect(llm.lastSystem).not.toMatch(/You are|## Your role|Runtime execution policy|DEBUG retry mode/u);
+    // The debug block keeps only this execution's facts.
+    expect(llm.lastSystem).toContain('Previous failure reason: tests failed');
   });
 
   it('injects globalPrompt + step.systemPrompt into system message', async () => {
     const llm = new CapturingLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({
       step: baseStep,
       tools: [writeFileTool],
@@ -152,9 +297,30 @@ describe('StepExecutor system prompt assembly', () => {
     expect(llm.lastSystem).toContain('禁止触碰其它文件');
   });
 
+  // A live requirement-analysis Step froze a column order of its own: the plan had already fixed one,
+  // but the Step was shown neither the digest nor the Phase scope that said so.
+  it('gives the Step the plan the user confirmed, ahead of the context it builds on', async () => {
+    const llm = new CapturingLLM();
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
+    await exec.run({
+      step: baseStep, tools: [writeFileTool], ctx, layeredContext: 'objective: freeze the CLI contract',
+      planContract: {
+        requirementDigest: 'Export signals to a workbook.',
+        phaseObjective: 'Deliver the core export.',
+        phaseScope: ['The signal sheet columns are, in order: source, message, signal.'],
+      },
+    });
+    const block = llm.lastSystem.slice(llm.lastSystem.indexOf('## Confirmed plan contract'));
+    expect(block).toContain('Requirement: Export signals to a workbook.');
+    expect(block).toContain("This Phase's objective: Deliver the core export.");
+    expect(block).toContain('- The signal sheet columns are, in order: source, message, signal.');
+    expect(llm.lastSystem.indexOf('## Confirmed plan contract'))
+      .toBeLessThan(llm.lastSystem.indexOf('# Assembled context'));
+  });
+
   it('injects required path contracts and current Step path candidates into tool docs', async () => {
     const llm = new CapturingLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const r = await exec.run({
       step: { ...baseStep, inputs: ['docs/topic.md'], tools: ['read_file', 'write_file', 'replace_in_file'] },
       tools: [readFileTool, writeFileTool, replaceInFileTool],
@@ -176,12 +342,11 @@ describe('StepExecutor system prompt assembly', () => {
       ...baseStep,
       id: 'S003',
       phase: 'DETAILED_DESIGN',
-      role: 'Architect',
       outputs: ['docs/03-detailed-design.md', 'tests/integration/pipeline.test.ts'],
     };
     await ws.writeFile('docs/03-detailed-design.md', '# design\n');
     await ws.writeFile('tests/integration/pipeline.test.ts', 'test("contract", () => {});\n');
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
 
     await exec.run({
       step: designStep,
@@ -201,7 +366,7 @@ describe('StepExecutor system prompt assembly', () => {
 
   it('prioritizes exact missing outputs in the first model turn', async () => {
     const llm = new CapturingLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
 
     const result = await exec.run({
       step: baseStep,
@@ -232,11 +397,10 @@ describe('StepExecutor system prompt assembly', () => {
       ...baseStep,
       id: 'S005',
       phase: 'UNIT_TEST',
-      role: 'Tester',
       tools: [],
       outputs: [],
     };
-    const exec = new StepExecutor({ llm: new ValidationDefectLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new ValidationDefectLLM(), maxRounds: 1 }));
 
     const result = await exec.run({
       step,
@@ -247,6 +411,7 @@ describe('StepExecutor system prompt assembly', () => {
     expect(result.success).toBe(false);
     expect(result.validationDefect).toBeUndefined();
     expect(result.error).toContain('max rounds exceeded');
+    expect(result.failure).toMatchObject({ code: 'agent_execution_stalled', details: { stallKind: 'max-rounds' } });
   });
 
   it('lets a CR assignee report a defect that contradicts the original failed-gate diagnosis', async () => {
@@ -272,11 +437,11 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new ContradictedChangeRequestLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 1 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 })).run({
       step: { ...baseStep, outputs: [] },
       tools: [],
       ctx,
-      changeRequest: {
+      changeRequest: executorChangeRequestFixture({
         id: 'CR-CONTRADICTED',
         revision: 1,
         state: 'in_progress',
@@ -305,15 +470,22 @@ describe('StepExecutor system prompt assembly', () => {
           after: ['functional tests pass'],
           affectedArtifacts: ['src/cli.ts'],
         },
-      } as never,
+      }),
     });
 
     expect(result.success).toBe(false);
     expect(result.validationDefect).toContain('CR premise is false');
+    expect(result.changeRequestDisposition).toEqual({
+      outcome: 'not-applicable',
+      reasonCategory: 'diagnosis-contradicted',
+      rationale: 'The CR premise is false: src/cli.ts is implemented, while the acceptance test depends on live HTTP instead of deterministic fixtures.',
+      inspectedArtifacts: ['src/cli.ts'],
+      evidence: ['The current CLI exports the required entrypoint and the failing test invokes live public URLs.'],
+    });
     expect(llm.lastUser).toContain(
       'original failed gates:\n- FUNCTIONAL_TEST [test_command_failed]: functional test failed',
     );
-    expect(llm.lastUser).toContain('Runtime will make the discovering role create a Bug');
+    expect(llm.lastUser).toContain('PM holds the CR and sends a frozen replay to the original verification Actor');
   });
 
   it('converts a CR read-only warning into the structured diagnosis-contradicted path', async () => {
@@ -350,11 +522,11 @@ describe('StepExecutor system prompt assembly', () => {
 
     await ws.writeFile('src/cli.ts', 'export async function run(): Promise<number> { return 0; }\n');
     const llm = new ConvergingChangeRequestLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 4 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 4 })).run({
       step: { ...baseStep, outputs: [] },
       tools: [readFileTool],
       ctx,
-      changeRequest: {
+      changeRequest: executorChangeRequestFixture({
         id: 'CR-CONVERGE',
         revision: 1,
         state: 'in_progress',
@@ -383,7 +555,7 @@ describe('StepExecutor system prompt assembly', () => {
           after: ['functional tests pass'],
           affectedArtifacts: ['src/cli.ts'],
         },
-      } as never,
+      }),
     });
 
     expect(llm.calls).toBe(3);
@@ -435,7 +607,6 @@ describe('StepExecutor system prompt assembly', () => {
       ...baseStep,
       id: 'S005',
       phase: 'UNIT_TEST',
-      role: 'Tester',
       tools: ['read_file', 'run_tests'],
       outputs: ['tests/unit/x.test.ts'],
       qualityGate: {
@@ -443,7 +614,7 @@ describe('StepExecutor system prompt assembly', () => {
         tolerance: { metricShortfall: 0.02, maxFailedTests: 0, maxSkippedTests: 0, maxWarnings: 0 },
       },
     };
-    const result = await new StepExecutor({ llm, maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 })).run({
       step,
       tools: [readFileTool, tests],
       ctx: { ...ctx, allowedWrites: [], stepId: step.id },
@@ -517,7 +688,6 @@ describe('StepExecutor system prompt assembly', () => {
       ...baseStep,
       id: 'S005',
       phase: 'UNIT_TEST',
-      role: 'Tester',
       tools: ['read_file', 'run_tests', 'write_file'],
       outputs: ['docs/05-unit-test.md'],
       qualityGate: {
@@ -525,7 +695,7 @@ describe('StepExecutor system prompt assembly', () => {
         tolerance: { metricShortfall: 0.02, maxFailedTests: 0, maxSkippedTests: 0, maxWarnings: 0 },
       },
     };
-    const result = await new StepExecutor({ llm, maxRounds: 3 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 })).run({
       step,
       tools: [readFileTool, tests, writeFileTool],
       ctx: { ...ctx, allowedWrites: ['docs/'], stepId: step.id },
@@ -585,11 +755,10 @@ describe('StepExecutor system prompt assembly', () => {
       ...baseStep,
       id: 'S005',
       phase: 'UNIT_TEST',
-      role: 'Tester',
       tools: ['run_tests'],
       outputs: ['tests/unit/x.test.ts'],
     };
-    const result = await new StepExecutor({ llm: new ReportingLLM(), maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new ReportingLLM(), maxRounds: 2 })).run({
       step,
       tools: [tests],
       ctx: { ...ctx, allowedWrites: [], stepId: step.id, testGateArgs: ['tests/unit/x.test.ts'] },
@@ -601,7 +770,7 @@ describe('StepExecutor system prompt assembly', () => {
     expect(result.validationDefectSource).toBe('gate-rendered');
   });
 
-  it('reuses a successful verification gate when the model only changes test arguments', async () => {
+  it('executes a changed verification request instead of guessing argument equivalence', async () => {
     class RepeatingGateLLM implements LLMClient {
       readonly name = 'repeating-gate';
       calls = 0;
@@ -650,7 +819,6 @@ describe('StepExecutor system prompt assembly', () => {
       ...baseStep,
       id: 'S005',
       phase: 'UNIT_TEST',
-      role: 'Tester',
       tools: ['run_tests'],
       outputs: ['tests/unit/x.test.ts'],
       qualityGate: {
@@ -658,7 +826,7 @@ describe('StepExecutor system prompt assembly', () => {
         tolerance: { metricShortfall: 0.02, maxFailedTests: 0, maxSkippedTests: 0, maxWarnings: 0 },
       },
     };
-    const result = await new StepExecutor({ llm: new RepeatingGateLLM(), maxRounds: 3 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new RepeatingGateLLM(), maxRounds: 3 })).run({
       step,
       tools: [tests],
       ctx: {
@@ -670,8 +838,77 @@ describe('StepExecutor system prompt assembly', () => {
     });
 
     expect(result.success).toBe(true);
-    expect(executions).toBe(1);
-    expect(result.toolCalls.filter((call) => call.tool === 'run_tests')).toHaveLength(1);
+    expect(executions).toBe(2);
+    expect(result.toolCalls.filter((call) => call.tool === 'run_tests')).toHaveLength(2);
+  });
+
+  // A live MODULE_TEST Step fixed its supplement, the gate Runtime appended passed, and every rerun it
+  // asked for was reused; the failure of its first run, made with `-p no:cacheprovider`, was never
+  // settled, and the Step ran out of rounds with all 88 tests green.
+  it('lets the gate Runtime appends after a fix settle an earlier run of the same tests made with other options', async () => {
+    const SUPPLEMENT_ROOT = 'tests/verification/p1/unit-test/S005/';
+    const SUPPLEMENT = `${SUPPLEMENT_ROOT}test_header.py`;
+    class FixThenFinishLLM implements LLMClient {
+      readonly name = 'fix-then-finish';
+      calls = 0;
+      async chat(): Promise<string> {
+        this.calls++;
+        if (this.calls === 1) {
+          return JSON.stringify({ thoughts: 'run the frozen set', done: false,
+            actions: [{ tool: 'run_tests', args: { args: ['tests/unit/x.test.ts', SUPPLEMENT, '-q', '-p', 'no:cacheprovider'] } }] });
+        }
+        if (this.calls === 2) {
+          return JSON.stringify({ thoughts: 'fix the stale assertion', done: false,
+            actions: [{ tool: 'write_file', args: { path: SUPPLEMENT, content: 'def test_header():\n    assert 16 == 16\n' } }] });
+        }
+        if (this.calls === 3) {
+          return JSON.stringify({ thoughts: 'rerun exactly as before', done: false,
+            actions: [{ tool: 'run_tests', args: { args: ['tests/unit/x.test.ts', SUPPLEMENT, '-q', '-p', 'no:cacheprovider'] } }] });
+        }
+        return JSON.stringify({
+          thoughts: 'the gate passed after the fix',
+          qualityAssessment: {
+            metrics: { lineCoverage: 0.9, branchCoverage: 0.8, testCasePassRate: 1 },
+            tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 },
+            evidence: ['mandatory gate passed after the fix'], unavailableMetrics: [], gaps: [], blockedBy: [],
+          },
+          actions: [], done: true,
+        });
+      }
+    }
+    await ws.writeFile('tests/unit/x.test.ts', 'test("x", () => {});\n');
+    await ws.writeFile(SUPPLEMENT, 'def test_header():\n    assert 17 == 16\n');
+    let executions = 0;
+    const tests: Tool = {
+      name: 'run_tests',
+      description: 'run exact unit tests',
+      argsSchema: {},
+      async run() {
+        executions++;
+        const data = { runner: 'pytest', selectors: ['tests/unit/x.test.ts', SUPPLEMENT] };
+        return executions === 1
+          // Confined to this Step's own supplement, so the Step repairs it in this attempt (D-48).
+          ? { ok: false, error: 'pytest exit=1 AssertionError', data: { ...data, failedTests: [`${SUPPLEMENT}::test_header`] } }
+          : { ok: true, summary: 'Tests 1 passed (1)', data };
+      },
+    };
+    const step: Step = {
+      ...baseStep, id: 'S005', phase: 'UNIT_TEST', tools: ['run_tests', 'write_file'], outputs: ['tests/unit/x.test.ts'],
+      qualityGate: {
+        metrics: { lineCoverage: 0.8, branchCoverage: 0.7, testCasePassRate: 1 },
+        tolerance: { metricShortfall: 0.02, maxFailedTests: 0, maxSkippedTests: 0, maxWarnings: 0 },
+      },
+    };
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new FixThenFinishLLM(), maxRounds: 4 })).run({
+      step, tools: [tests, writeFileTool],
+      ctx: { ...ctx, allowedWrites: [SUPPLEMENT_ROOT], stepId: step.id, testGateArgs: ['tests/unit/x.test.ts'],
+        supplementalTestRoot: SUPPLEMENT_ROOT },
+    });
+
+    expect(result.error ?? '', result.error).not.toContain('unresolved tool failures remain');
+    expect(result.success, result.error).toBe(true);
+    // The changed options are executed conservatively; all actual passes settle the same scope.
+    expect(executions).toBe(3);
   });
 
   it('updates skill operation windows when the active LLM provider switches', async () => {
@@ -702,7 +939,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
 
     const llm = new SwitchingWindowLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1, maxWriteChunkBytes: 'auto' });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1, maxWriteChunkBytes: 'auto' }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
 
     expect(r.success).toBe(true);
@@ -719,7 +956,7 @@ describe('StepExecutor system prompt assembly', () => {
     const audit = new AuditLogger({ root: tmp, command: 'test' });
     await audit.start({});
     const llm = new CapturingLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const ctxWithAudit = { ...ctx, audit };
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx: ctxWithAudit });
     expect(r.success).toBe(true);
@@ -732,25 +969,26 @@ describe('StepExecutor system prompt assembly', () => {
     expect(turns[0].data.done).toBe(true);
   });
 
-  it('uses the runtime execution role in prompts and audit events', async () => {
+  it('names the work in the prompt and labels audit with the assembled role', async () => {
     const { AuditLogger } = await import('../src/audit/audit.js');
     const audit = new AuditLogger({ root: tmp, command: 'test' });
     await audit.start({});
     const llm = new CapturingLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const r = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
+      role: 'python-developer',
       tools: [writeFileTool],
       ctx: { ...ctx, audit },
     });
     expect(r.success).toBe(true);
-    expect(llm.lastUser).toContain('role: Debugger');
-    expect(llm.lastUser).not.toContain('role: Coder');
+    expect(llm.lastUser).toContain('work: repair.debug');
+    expect(llm.lastUser).not.toContain('work: code.implement');
 
     const jsonl = await fs.readFile(path.join(tmp, 'audit', 'audit.jsonl'), 'utf8');
     const turns = jsonl.trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.kind === 'executor.turn');
-    expect(turns[0].data.role).toBe('Debugger');
+    expect(turns[0].data.role).toBe('python-developer');
   });
 
   it('requires bugResolutionPlan before resolving a DEBUG Bug Ticket', async () => {
@@ -764,10 +1002,10 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const exec = new StepExecutor({ llm: new MissingPlanLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new MissingPlanLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [writeFileTool],
       ctx,
       debugContext: {
@@ -805,10 +1043,10 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new CorrectedPlanLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [writeFileTool],
       ctx,
       debugContext: {
@@ -851,10 +1089,10 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new PlanThenRepairLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['read_file', 'write_file'] },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx,
       debugContext: {
@@ -898,10 +1136,10 @@ describe('StepExecutor system prompt assembly', () => {
       outputs: ['src/x.ts'],
       tools: ['write_file', 'run_program'],
     };
-    const exec = new StepExecutor({ llm: new RepairOnlyLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new RepairOnlyLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       languageProfile: getLanguageProfile('typescript'),
       tools: [writeFileTool, runProgram],
       ctx: { ...ctx, language: 'typescript' },
@@ -959,10 +1197,10 @@ describe('StepExecutor system prompt assembly', () => {
       tools: ['write_file', 'run_program', 'run_tests'],
     };
     const llm = new RollbackRepairLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const r = await exec.run({
       step,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       languageProfile: getLanguageProfile('typescript'),
       tools: [writeFileTool, runProgram, runTests],
       ctx: {
@@ -1020,16 +1258,15 @@ describe('StepExecutor system prompt assembly', () => {
         return { ok: true, summary: 'module baseline passed' };
       },
     };
-    const exec = new StepExecutor({ llm: new DesignRepairLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new DesignRepairLLM(), maxRounds: 1 }));
     const result = await exec.run({
       step: {
         ...baseStep,
         phase: 'HIGH_LEVEL_DESIGN',
-        role: 'Architect',
         outputs: ['docs/02-high-level-design.md'],
         tools: ['write_file', 'run_tests'],
       },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       baselineTestExecution: 'execute',
       tools: [writeFileTool, runTests],
       ctx: {
@@ -1108,11 +1345,10 @@ describe('StepExecutor system prompt assembly', () => {
     const step: Step = {
       ...baseStep,
       phase: 'HIGH_LEVEL_DESIGN',
-      role: 'Architect',
       outputs: ['package.json'],
       tools: ['read_file', 'run_tests'],
     };
-    const result = await new StepExecutor({ llm: new DesignRecheckLLM(), maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new DesignRecheckLLM(), maxRounds: 2 })).run({
       step,
       baselineTestExecution: 'execute',
       tools: [readFileTool, runTests],
@@ -1121,7 +1357,7 @@ describe('StepExecutor system prompt assembly', () => {
         allowedWrites: [],
         testGateArgs: ['tests/modules/dependencies.test.ts'],
       },
-      changeRequest: {
+      changeRequest: executorChangeRequestFixture({
         id: 'DEP-P1-RECHECK',
         revision: 1,
         state: 'in_progress',
@@ -1134,7 +1370,7 @@ describe('StepExecutor system prompt assembly', () => {
           after: ['node-cron is available to the project'],
           affectedArtifacts: ['package.json'],
         },
-      } as never,
+      }),
     });
 
     expect(result.success, result.error).toBe(true);
@@ -1192,11 +1428,10 @@ describe('StepExecutor system prompt assembly', () => {
         return { ok: true, summary: 'unit baseline passed' };
       },
     };
-    const result = await new StepExecutor({ llm: new InspectThenImplementLLM(), maxRounds: 3 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new InspectThenImplementLLM(), maxRounds: 3 })).run({
       step: {
         ...baseStep,
         phase: 'CODE',
-        role: 'Coder',
         outputs: ['src/x.py', 'src/y.py'],
         tools: ['read_file', 'write_file', 'run_tests'],
       },
@@ -1258,15 +1493,14 @@ describe('StepExecutor system prompt assembly', () => {
           : { ok: false, error: 'module baseline is still malformed' };
       },
     };
-    const result = await new StepExecutor({ llm: new InspectThenRepairLLM(), maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new InspectThenRepairLLM(), maxRounds: 2 })).run({
       step: {
         ...baseStep,
         phase: 'HIGH_LEVEL_DESIGN',
-        role: 'Architect',
         outputs: ['tests/modules/x.test.ts'],
         tools: ['read_file', 'write_file', 'run_tests'],
       },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       baselineTestExecution: 'execute',
       tools: [readFileTool, writeFileTool, runTests],
       ctx: {
@@ -1303,10 +1537,10 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const exec = new StepExecutor({ llm: new PlannedLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new PlannedLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [writeFileTool],
       ctx,
       debugContext: {
@@ -1336,10 +1570,10 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new DeferredGateLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const result = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [writeFileTool],
       ctx,
       debugContext: {
@@ -1398,7 +1632,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new DeferredFailureLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const result = await exec.run({
       step: {
         ...baseStep,
@@ -1416,7 +1650,7 @@ describe('StepExecutor system prompt assembly', () => {
           },
         },
       },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [writeFileTool, runTestsTool],
       ctx: {
         ...ctx,
@@ -1453,7 +1687,287 @@ describe('StepExecutor system prompt assembly', () => {
     expect(result.qualityAssessment?.evidence.join('\n')).toContain('remains deferred');
   });
 
-  it('hands an aligned upstream phase onward without inventing a repair', async () => {
+  // A failure earlier in the attempt — even one a later pass resolved — used to qualify the attempt
+  // for deferral, and the current run, which reached no verdict, was handed downstream with it.
+  it.each([[[1, 4]], [[1, 0, 4]]] as const)(
+    'does not defer a current run with no verdict after an earlier failure (pytest exits %j)',
+    async (exits) => {
+      class MixedHistoryLLM implements LLMClient {
+        readonly name = 'mixed-history-deferred-gate';
+        calls = 0;
+        async chat(): Promise<string> {
+          this.calls++;
+          if (this.calls <= exits.length) {
+            const last = this.calls === exits.length;
+            return JSON.stringify({
+              thoughts: 'repair, then run the paired gate again',
+              bugResolutionPlan: 'Keep the accepted CLI contract, repair its test launcher, and propagate implementation through CRs.',
+              actions: [
+                { tool: 'write_file', args: { path: 'src/x.py', content: `x = ${this.calls}\n` } },
+                { tool: 'run_tests', args: { args: last ? ['--tb=not-a-style'] : [] } },
+              ],
+              done: false,
+            });
+          }
+          return JSON.stringify({
+            thoughts: 'the remaining failure belongs to CODE',
+            bugResolutionPlan: 'Keep the accepted CLI contract, repair its test launcher, and propagate implementation through CRs.',
+            qualityAssessment: {
+              completion: 1, upstreamAlignment: 1, metrics: {},
+              tolerance: { failedTests: 1, skippedTests: 0, warnings: 0 },
+              evidence: ['src/x.py updated'], unavailableMetrics: [], gaps: [],
+              blockedBy: ['src/cli.py must be implemented by downstream CODE'],
+            },
+            actions: [],
+            done: true,
+          });
+        }
+      }
+      await ws.ensure('tests');
+      await ws.writeFile('tests/test_gate.py', 'def test_gate():\n    assert True\n');
+      const remaining = [...exits];
+      const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new MixedHistoryLLM(), maxRounds: exits.length + 2 })).run({
+        step: {
+          ...baseStep,
+          phase: 'REQUIREMENT_ANALYSIS',
+          tools: ['write_file', 'run_tests'],
+          qualityGate: {
+            completionMin: 0.95, upstreamAlignmentMin: 0.9, metrics: {},
+            tolerance: { metricShortfall: 0.02, maxFailedTests: 0, maxSkippedTests: 0, maxWarnings: 0 },
+          },
+        },
+        work: 'repair.debug',
+        tools: [writeFileTool, runTestsTool],
+        ctx: {
+          ...ctx,
+          language: 'python',
+          testGateArgs: ['tests/test_gate.py'],
+          sandbox: {
+            async runProgram() { throw new Error('not used'); },
+            async runTests() {
+              const exitCode = remaining.shift() ?? 0;
+              return { exitCode, stdout: exitCode === 1 ? 'FAILED tests/test_gate.py::test_gate' : '', stderr: '', timedOut: false, durationMs: 1 };
+            },
+            async installDeps() { throw new Error('not used'); },
+          } as never,
+        },
+        debugContext: {
+          bugTicketId: 'BUG-MIXED-HISTORY',
+          reason: 'functional test failed',
+          failureLog: 'CLI output was not created',
+          repairRequired: true,
+          deferredVerificationScope: { stepId: 'S008', phase: 'FUNCTIONAL_TEST' },
+        },
+      });
+
+      expect(result.toolCalls.filter((call) => call.tool === 'run_tests').at(-1)).toMatchObject({ ok: false, code: 'test_run_without_verdict' });
+      expect(result.qualityAssessment?.evidence.join('\n') ?? '').not.toContain('remains deferred');
+      expect(result.success).toBe(false);
+    },
+  );
+
+  // A coverage directory leading outside the project cannot be fixed by the Step, nor authorised.
+  it('stops as permission blocked when the gate coverage report resolves outside the project', async () => {
+    class RunGateLLM implements LLMClient {
+      readonly name = 'run-gate';
+      calls = 0;
+      async chat(): Promise<string> {
+        this.calls++;
+        return JSON.stringify({ thoughts: 'run the unit gate', actions: [{ tool: 'run_tests', args: {} }], done: false });
+      }
+    }
+    await ws.ensure('tests');
+    await ws.writeFile('tests/test_gate.py', 'def test_gate():\n    assert True\n');
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-outside-cov-'));
+    await fs.writeFile(path.join(outside, 'coverage.json'), 'DO NOT DELETE');
+    await fs.symlink(outside, path.join(tmp, 'coverage'));
+    const llm = new RunGateLLM();
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 })).run({
+      step: { ...baseStep, phase: 'UNIT_TEST', tools: ['run_tests'] },
+      tools: [runTestsTool],
+      ctx: {
+        ...ctx,
+        language: 'python',
+        testGateArgs: ['tests/test_gate.py', '--cov=src', '--cov-branch', '--cov-report=json:coverage/coverage.json'],
+        sandbox: {
+          async runProgram() { throw new Error('not used'); },
+          async runTests() { throw new Error('the suite must not run'); },
+          async installDeps() { throw new Error('not used'); },
+        } as never,
+      },
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.failure).toMatchObject({ kind: 'infrastructure', code: 'permission_blocked' });
+    expect(result.toolCalls).toEqual([expect.objectContaining({ tool: 'run_tests', ok: false, code: 'runtime_path_outside_project' })]);
+    expect(llm.calls).toBe(1);
+    await expect(fs.readFile(path.join(outside, 'coverage.json'), 'utf8')).resolves.toBe('DO NOT DELETE');
+  });
+
+  // pytest exited 4: it rejected the invocation and ran nothing. That is the Step's own call to fix,
+  // so it is no failed gate to hand to the paired verification Step downstream.
+  it('does not defer a paired gate whose run_tests reached no verdict', async () => {
+    class NoVerdictDeferredGateLLM implements LLMClient {
+      readonly name = 'no-verdict-deferred-gate';
+      calls = 0;
+
+      async chat(): Promise<string> {
+        this.calls++;
+        if (this.calls === 1) {
+          return JSON.stringify({
+            thoughts: 'repair the upstream contract and collect the downstream failure once',
+            bugResolutionPlan: 'Keep the accepted CLI contract, repair its test launcher, and propagate implementation through CRs.',
+            actions: [
+              { tool: 'write_file', args: { path: 'src/x.py', content: 'x = 3\n' } },
+              { tool: 'run_tests', args: { args: ['tests/functional/test_cli.py'] } },
+            ],
+            done: false,
+          });
+        }
+        return JSON.stringify({
+          thoughts: 'the remaining failure belongs to CODE',
+          bugResolutionPlan: 'Keep the accepted CLI contract, repair its test launcher, and propagate implementation through CRs.',
+          qualityAssessment: {
+            completion: 1, upstreamAlignment: 1, metrics: {},
+            tolerance: { failedTests: 1, skippedTests: 0, warnings: 0 },
+            evidence: ['src/x.py updated'], unavailableMetrics: [], gaps: [],
+            blockedBy: ['src/cli.py must be implemented by downstream CODE'],
+          },
+          actions: [],
+          done: true,
+        });
+      }
+    }
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new NoVerdictDeferredGateLLM(), maxRounds: 2 })).run({
+      step: {
+        ...baseStep,
+        phase: 'REQUIREMENT_ANALYSIS',
+        tools: ['write_file', 'run_tests'],
+        qualityGate: {
+          completionMin: 0.95, upstreamAlignmentMin: 0.9, metrics: {},
+          tolerance: { metricShortfall: 0.02, maxFailedTests: 0, maxSkippedTests: 0, maxWarnings: 0 },
+        },
+      },
+      work: 'repair.debug',
+      tools: [writeFileTool, runTestsTool],
+      ctx: {
+        ...ctx,
+        language: 'python',
+        sandbox: {
+          async runProgram() { throw new Error('not used'); },
+          async runTests() {
+            return { exitCode: 4, stdout: '', stderr: 'ERROR: usage: pytest [options]', timedOut: false, durationMs: 1 };
+          },
+          async installDeps() { throw new Error('not used'); },
+        } as never,
+      },
+      debugContext: {
+        bugTicketId: 'BUG-NO-VERDICT-DEFERRED-GATE',
+        reason: 'functional test failed',
+        failureLog: 'CLI output was not created',
+        repairRequired: true,
+        deferredVerificationScope: { stepId: 'S008', phase: 'FUNCTIONAL_TEST' },
+      },
+    });
+
+    expect(result.toolCalls).toContainEqual(expect.objectContaining({ tool: 'run_tests', ok: false, code: 'test_run_without_verdict' }));
+    expect(result.qualityAssessment?.evidence.join('\n') ?? '').not.toContain('remains deferred');
+    expect(result.success).toBe(false);
+  });
+
+  // A refused run never reached the suite, so there is no failed gate to hand downstream. The
+  // refusal used to be recognised by the words "permission denied", which a timed-out or
+  // hard-denied permission does not render.
+  it.each(['denied', 'timed_out', 'hard_denied'] as const)(
+    'does not defer a paired gate whose run_tests permission was %s',
+    async (outcome) => {
+      class RefusedDeferredGateLLM implements LLMClient {
+        readonly name = 'refused-deferred-gate';
+        calls = 0;
+
+        async chat(): Promise<string> {
+          this.calls++;
+          if (this.calls === 1) {
+            return JSON.stringify({
+              thoughts: 'repair the upstream test contract and collect the downstream failure once',
+              bugResolutionPlan: 'Keep the accepted CLI contract, repair its test launcher, and propagate implementation through CRs.',
+              actions: [
+                { tool: 'write_file', args: { path: 'src/x.py', content: 'x = 3\n' } },
+                { tool: 'run_tests', args: { args: ['tests/functional/cli.test.ts'] } },
+              ],
+              done: false,
+            });
+          }
+          return JSON.stringify({
+            thoughts: 'the upstream repair is complete and the remaining failure belongs to CODE',
+            bugResolutionPlan: 'Keep the accepted CLI contract, repair its test launcher, and propagate implementation through CRs.',
+            qualityAssessment: {
+              completion: 1,
+              upstreamAlignment: 1,
+              metrics: {},
+              tolerance: { failedTests: 1, skippedTests: 0, warnings: 0 },
+              evidence: ['src/x.py updated'],
+              unavailableMetrics: [],
+              gaps: [],
+              blockedBy: ['src/cli.ts must be implemented by downstream CODE'],
+            },
+            actions: [],
+            done: true,
+          });
+        }
+      }
+      const audit = new AuditLogger({ root: tmp, command: 'refused-deferred-gate', contentMode: 'full' });
+      await audit.start();
+      const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new RefusedDeferredGateLLM(), maxRounds: 2 })).run({
+        step: {
+          ...baseStep,
+          phase: 'REQUIREMENT_ANALYSIS',
+          tools: ['write_file', 'run_tests'],
+          qualityGate: {
+            completionMin: 0.95,
+            upstreamAlignmentMin: 0.9,
+            metrics: {},
+            tolerance: { metricShortfall: 0.02, maxFailedTests: 0, maxSkippedTests: 0, maxWarnings: 0 },
+          },
+        },
+        work: 'repair.debug',
+        tools: [writeFileTool, runTestsTool],
+        ctx: {
+          ...ctx,
+          audit,
+          requestPermission: async (request) => request.operationType === 'test_command'
+            ? { approved: false, outcome, reason: 'test execution was not granted' }
+            : { approved: true, outcome: 'approved' as const },
+          sandbox: {
+            async runProgram() { throw new Error('not used'); },
+            async runTests() { throw new Error('a refused run_tests must not reach the sandbox'); },
+            async installDeps() { throw new Error('not used'); },
+          } as never,
+        },
+        debugContext: {
+          bugTicketId: 'BUG-REFUSED-DEFERRED-GATE',
+          reason: 'functional test failed',
+          failureLog: 'CLI output was not created',
+          repairRequired: true,
+          deferredVerificationScope: { stepId: 'S008', phase: 'FUNCTIONAL_TEST' },
+        },
+      });
+
+      expect(result.toolCalls).toContainEqual(expect.objectContaining({
+        tool: 'run_tests', ok: false, executionStatus: 'permission-blocked',
+      }));
+      // Deferral would rewrite the assessment to say the suite failed and was handed on.
+      expect(result.qualityAssessment?.tolerance.failedTests).toBe(1);
+      expect(result.qualityAssessment?.evidence.join('\n')).not.toContain('remains deferred');
+      const events = (await fs.readFile(path.join(tmp, 'audit', 'audit.jsonl'), 'utf8')).split('\n')
+        .filter((line) => line.trim()).map((line) => JSON.parse(line) as { messageId?: string });
+      expect(events.some((event) => event.messageId === 'audit.executor_deferred_verification_completion')).toBe(false);
+    },
+  );
+
+  it.each([
+    ['workspace', 'workspace', true], ['runtime', 'workspace', false], ['workspace', 'runtime', false],
+  ] as const)('requires workspace evidence for upstream %s and downstream %s before handoff', async (upstreamSource, downstreamSource, accepted) => {
     class DeferredNoopLLM implements LLMClient {
       readonly name = 'deferred-noop';
 
@@ -1484,7 +1998,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const result = await new StepExecutor({ llm: new DeferredNoopLLM(), maxRounds: 1 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new DeferredNoopLLM(), maxRounds: 1 })).run({
       step: {
         ...baseStep,
         phase: 'REQUIREMENT_ANALYSIS',
@@ -1500,21 +2014,21 @@ describe('StepExecutor system prompt assembly', () => {
           },
         },
       },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [],
       ctx,
       contextSnippets: [
-        { path: 'src/x.py', content: 'x = 1\n' },
-        { path: 'src/cli.ts', content: 'export async function run() { return 1; }\n' },
+        { source: upstreamSource, path: 'src/x.py', content: 'x = 1\n' },
+        { source: downstreamSource, path: 'src/cli.ts', content: 'export async function run() { return 1; }\n' },
       ],
-      ticket: {
+      ticket: executorBugTicketFixture({
         id: 'BUG-DEFERRED-NOOP',
         name: 'BUG-DEFERRED-NOOP',
         type: 'bug',
         state: 'in_progress',
         acceptance: ['carry the concrete downstream implementation delta through CRs'],
         failure: { code: 'test_command_failed' },
-      } as never,
+      }),
       debugContext: {
         bugTicketId: 'BUG-DEFERRED-NOOP',
         reason: 'functional behavior is not implemented',
@@ -1527,10 +2041,10 @@ describe('StepExecutor system prompt assembly', () => {
       },
     });
 
-    expect(result.success).toBe(true);
+    expect(result.success).toBe(accepted);
     expect(result.rounds).toBe(1);
     expect(result.toolCalls).toEqual([]);
-    expect(result.qualityAssessment?.tolerance.failedTests).toBe(0);
+    if (accepted) expect(result.qualityAssessment?.tolerance.failedTests).toBe(0);
     expect(result.qualityAssessment?.blockedBy).toContain(
       'downstream CODE must implement the executable CLI behavior',
     );
@@ -1567,20 +2081,20 @@ describe('StepExecutor system prompt assembly', () => {
 
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new UnstructuredBugNoopLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 })).run({
       step: { ...baseStep, phase: 'REQUIREMENT_ANALYSIS' },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [],
       ctx,
       contextSnippets: [{ path: 'src/x.py', content: 'x = 1\n' }],
-      ticket: {
+      ticket: executorBugTicketFixture({
         id: 'BUG-UNSTRUCTURED-NOOP',
         name: 'BUG-UNSTRUCTURED-NOOP',
         type: 'bug',
         state: 'in_progress',
         acceptance: ['repair or identify the concrete downstream owner'],
         failure: { code: 'test_command_failed' },
-      } as never,
+      }),
       debugContext: {
         bugTicketId: 'BUG-UNSTRUCTURED-NOOP',
         reason: 'functional gate failed',
@@ -1631,26 +2145,25 @@ describe('StepExecutor system prompt assembly', () => {
     const step: Step = {
       ...baseStep,
       phase: 'REQUIREMENT_ANALYSIS',
-      role: 'Planner',
       outputs: ['tests/functional/cli.test.ts'],
     };
-    const result = await new StepExecutor({ llm, maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 })).run({
       step,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [],
       ctx: { ...ctx, allowedWrites: ['tests/functional/'], stepId: step.id },
       contextSnippets: [{
         path: 'tests/functional/cli.test.ts',
         content: 'test("cli", () => {});\n',
       }],
-      ticket: {
+      ticket: executorBugTicketFixture({
         id: 'BUG-VALIDATION-CONTRACT',
         name: 'BUG-VALIDATION-CONTRACT',
         type: 'bug',
         state: 'in_progress',
         acceptance: ['correct the paired validation contract'],
         failure: { code: 'validation_contract_defect' },
-      } as never,
+      }),
       debugContext: {
         bugTicketId: 'BUG-VALIDATION-CONTRACT',
         reason: 'the failed validation contract was contradicted by current product evidence',
@@ -1683,11 +2196,11 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const result = await new StepExecutor({ llm: new NoopChangeRequestLLM(), maxRounds: 4 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new NoopChangeRequestLLM(), maxRounds: 4 })).run({
       step: baseStep,
       tools: [writeFileTool],
       ctx,
-      changeRequest: {
+      changeRequest: executorChangeRequestFixture({
         id: 'CR-CODE-IMPACT',
         revision: 1,
         state: 'in_progress',
@@ -1700,7 +2213,7 @@ describe('StepExecutor system prompt assembly', () => {
           after: ['CLI writes the requested output.'],
           affectedArtifacts: ['src/x.py'],
         },
-      } as never,
+      }),
     });
 
     expect(result.success).toBe(false);
@@ -1766,12 +2279,12 @@ describe('StepExecutor system prompt assembly', () => {
 
     await ws.writeFile('src/x.py', 'export const entrypoint = true;\n');
     const llm = new InvalidOwnershipDispositionLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 3 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 })).run({
       step: baseStep,
       tools: [readFileTool, writeFileTool],
       ctx,
       contextSnippets: [{ path: 'src/x.py', content: 'export const entrypoint = true;\n' }],
-      changeRequest: {
+      changeRequest: executorChangeRequestFixture({
         id: 'CR-INVALID-OWNERSHIP',
         revision: 1,
         state: 'in_progress',
@@ -1800,7 +2313,7 @@ describe('StepExecutor system prompt assembly', () => {
           after: ['The entrypoint is executable.'],
           affectedArtifacts: ['src/x.py'],
         },
-      } as never,
+      }),
     });
 
     expect(llm.calls).toBe(2);
@@ -1808,6 +2321,47 @@ describe('StepExecutor system prompt assembly', () => {
     expect(llm.sawOwnershipFeedback).toBe(true);
     expect(result.success).toBe(false);
     expect(result.validationDefect).toContain('affected entrypoint already exists');
+  });
+
+  // Codex audit F-02: the allowlist let a Step write an earlier Phase's test it inherited, while the
+  // Change Request judgement read only its outputs, so a CR naming only that test could be declined
+  // as another Step's work.
+  it('treats an inherited earlier-Phase test as this Step\'s own when a CR names it', async () => {
+    const stale = 'tests/verification/p1/unit-test/s005/test_header.py';
+    class DeclineInheritedLLM implements LLMClient {
+      readonly name = 'decline-inherited';
+      sawOwnershipFeedback = false;
+      async chat(messages: ChatMessage[]): Promise<string> {
+        const latestUser = messages.filter((message) => message.role === 'user').at(-1)?.content ?? '';
+        this.sawOwnershipFeedback ||= latestUser.includes('Invalid Change Request classification:');
+        return JSON.stringify({
+          thoughts: 'the stale assertion lives in a P1 file',
+          changeRequestDisposition: { outcome: 'not-applicable', reasonCategory: 'downstream-owned',
+            rationale: 'The file belongs to the P1 verification Step.', inspectedArtifacts: [stale],
+            evidence: ['The assertion still expects sixteen columns.'] },
+          qualityAssessment: { completion: 1, upstreamAlignment: 1, metrics: {}, tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 },
+            evidence: [`${stale} inspected`], unavailableMetrics: [], gaps: [], blockedBy: ['P1 owns this file'] },
+          actions: [], done: true,
+        });
+      }
+    }
+    await ws.writeFile(stale, 'def test_header():\n    assert 19 == 16\n');
+    const llm = new DeclineInheritedLLM();
+    await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 })).run({
+      step: baseStep, tools: [readFileTool, writeFileTool],
+      ctx: { ...ctx, allowedWrites: [...ctx.allowedWrites, 'tests/verification/p1/unit-test/'],
+        inheritedTestAssets: ['tests/verification/p1/unit-test/'] },
+      changeRequest: executorChangeRequestFixture({
+        id: 'CR-INHERITED', revision: 1, state: 'in_progress', sourceTicketIds: ['BUG-P2-004'],
+        description: 'Bring the P1 header assertion to the accepted nineteen columns.',
+        triggerStepId: 'S008', sourceStepId: 'S004', targetStepId: 'S005',
+        originFailures: [{ category: 'test', code: 'delivery_check_failed:tests:unit-test', message: 'assert 19 == 16',
+          summary: 'stale P1 assertion', retryable: true, switchProvider: false, failedStepId: 'S005', failedStepType: 'UNIT_TEST',
+          targetStepId: 'S005', targetStepType: 'UNIT_TEST', verificationStepId: 'S005', verificationStepType: 'UNIT_TEST' }],
+        contractDelta: { summary: 'Nineteen columns.', before: ['Sixteen columns.'], after: ['Nineteen columns.'], affectedArtifacts: [stale] },
+      }),
+    });
+    expect(llm.sawOwnershipFeedback).toBe(true);
   });
 
   it('records an inspected not-applicable CR application without manufacturing a mutation', async () => {
@@ -1850,14 +2404,14 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     await ws.writeFile('src/x.py', 'export const value = 1;\n');
-    const result = await new StepExecutor({
+    const result = await new StepExecutor(withFixtureExecutionRequest({
       llm: new ReviewedNoopChangeRequestLLM(),
       maxRounds: 3,
-    }).run({
+    })).run({
       step: baseStep,
       tools: [readFileTool, writeFileTool],
       ctx,
-      changeRequest: {
+      changeRequest: executorChangeRequestFixture({
         id: 'CR-CODE-REVIEWED-NOOP',
         revision: 1,
         state: 'in_progress',
@@ -1870,7 +2424,7 @@ describe('StepExecutor system prompt assembly', () => {
           after: ['The project entrypoint exits successfully.'],
           affectedArtifacts: ['src/x.py', 'src/cli.py'],
         },
-      } as never,
+      }),
     });
 
     expect(result.success).toBe(true);
@@ -1878,6 +2432,30 @@ describe('StepExecutor system prompt assembly', () => {
     expect(result.toolCalls).toHaveLength(1);
     expect(result.changeRequestDisposition?.outcome).toBe('not-applicable');
     expect(await ws.readFile('src/x.py')).toBe('export const value = 1;\n');
+  });
+
+  it.each(['workspace', 'runtime'] as const)('uses %s provenance when a CR claims an inspected no-op', async source => {
+    await ws.writeFile('src/x.py', 'x = 1\n');
+    const llm: LLMClient = { name: 'inspected-cr', async chat() {
+      return JSON.stringify({ thoughts: 'Current implementation already matches the accepted contract',
+        changeRequestDisposition: { outcome: 'not-applicable', reasonCategory: 'already-aligned',
+          rationale: 'The inspected implementation matches the accepted value.', inspectedArtifacts: ['src/x.py'],
+          evidence: ['The current implementation sets x to 1.'] },
+        qualityAssessment: { completion: 1, upstreamAlignment: 1, metrics: {},
+          tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 }, evidence: ['src/x.py'],
+          unavailableMetrics: [], gaps: [], blockedBy: [] },
+        actions: [], done: true });
+    } };
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 })).run({
+      step: baseStep, tools: [], ctx,
+      contextSnippets: [{ source, path: 'src/x.py', content: 'x = 1\n' }],
+      changeRequest: executorChangeRequestFixture({ id: 'CR-SNIPPET-ORIGIN', state: 'in_progress',
+        revision: 1, sourceTicketIds: ['BUG-SNIPPET-ORIGIN'], description: 'Set x to 1.',
+        originFailures: [], contractDelta: { summary: 'Set x to 1.', before: [], after: ['x equals 1'],
+          affectedArtifacts: ['src/x.py'] } }),
+    });
+    expect(result.success).toBe(source === 'workspace');
+    expect(result.toolCalls).toEqual([]);
   });
 
   it('requires a disposition when a CR only passes through a non-owning phase', async () => {
@@ -1905,18 +2483,17 @@ describe('StepExecutor system prompt assembly', () => {
     }
 
     await ws.writeFile('docs/design.md', '# accepted design\n');
-    const result = await new StepExecutor({ llm: new MissingDispositionLLM(), maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: new MissingDispositionLLM(), maxRounds: 2 })).run({
       step: {
         ...baseStep,
         phase: 'HIGH_LEVEL_DESIGN',
-        role: 'Architect',
         tools: ['read_file'],
         outputs: ['docs/design.md'],
       },
       tools: [readFileTool],
       ctx: { ...ctx, allowedWrites: ['docs/', 'tests/'] },
       contextSnippets: [{ path: 'src/cli.ts', content: 'export async function run() { return 1; }\n' }],
-      changeRequest: {
+      changeRequest: executorChangeRequestFixture({
         id: 'CR-MISSING-DISPOSITION',
         revision: 1,
         state: 'in_progress',
@@ -1929,7 +2506,7 @@ describe('StepExecutor system prompt assembly', () => {
           after: ['CLI exits successfully.'],
           affectedArtifacts: ['src/cli.ts'],
         },
-      } as never,
+      }),
     });
 
     expect(result.success).toBe(false);
@@ -1989,14 +2566,13 @@ describe('StepExecutor system prompt assembly', () => {
     await ws.writeFile('src/cli.ts', 'export async function run(): Promise<number> { return 1; }\n');
     await ws.writeFile('docs/design.md', '# accepted design\n');
     const llm = new DeniedRewriteThenPassThroughLLM();
-    const result = await new StepExecutor({
+    const result = await new StepExecutor(withFixtureExecutionRequest({
       llm,
       maxRounds: 4,
-    }).run({
+    })).run({
       step: {
         ...baseStep,
         phase: 'HIGH_LEVEL_DESIGN',
-        role: 'Architect',
         tools: ['read_file', 'write_file'],
         outputs: ['docs/design.md'],
       },
@@ -2009,7 +2585,7 @@ describe('StepExecutor system prompt assembly', () => {
           reason: 'CR does not apply to this accepted design artifact',
         }),
       },
-      changeRequest: {
+      changeRequest: executorChangeRequestFixture({
         id: 'CR-PASS-THROUGH',
         revision: 1,
         state: 'in_progress',
@@ -2022,7 +2598,7 @@ describe('StepExecutor system prompt assembly', () => {
           after: ['CLI exits successfully and writes output.'],
           affectedArtifacts: ['src/cli.ts'],
         },
-      } as never,
+      }),
     });
 
     expect(result.success).toBe(true);
@@ -2041,6 +2617,110 @@ describe('StepExecutor system prompt assembly', () => {
     expect(result.toolCalls.find((call) => !call.ok)?.error).toContain('permission denied for file_write');
     expect(await ws.readFile('docs/design.md')).toBe('# accepted design\n');
   });
+
+  // The two refusals together are what only the explicit no-op accepts: neither the permission-only
+  // nor the unauthorized-verification allowance covers the mix. The rewrite's refusal was recognised
+  // by the words "permission denied for file_write", which a timed-out or hard-denied permission
+  // does not render, so the same pass-through failed or passed on how the refusal was worded.
+  it.each(['denied', 'timed_out', 'hard_denied'] as const)(
+    'accepts an audited pass-through CR after a %s phase rewrite and an ungranted test run',
+    async (outcome) => {
+      class RefusedRewriteThenPassThroughLLM implements LLMClient {
+        readonly name = 'refused-rewrite-pass-through';
+        calls = 0;
+
+        async chat(): Promise<string> {
+          this.calls++;
+          if (this.calls === 1) {
+            return JSON.stringify({
+              thoughts: 'inspect the downstream artifact named by the CR',
+              actions: [{ tool: 'read_file', args: { path: 'src/cli.ts' } }],
+              done: false,
+            });
+          }
+          if (this.calls === 2) {
+            return JSON.stringify({
+              thoughts: 'incorrectly rewrite this phase output and run a suite this Step is not granted',
+              actions: [
+                { tool: 'write_file', args: { path: 'docs/design.md', content: '# rewritten\n' } },
+                { tool: 'run_tests', args: {} },
+              ],
+              done: false,
+            });
+          }
+          return JSON.stringify({
+            thoughts: 'the CR belongs to the downstream CODE owner, so preserve this accepted design',
+            changeRequestDisposition: {
+              outcome: 'not-applicable',
+              reasonCategory: 'outside-step-scope',
+              rationale: 'This design Step does not own the executable CLI artifact; the accepted design remains aligned and the CODE owner must repair runtime behavior.',
+              inspectedArtifacts: ['src/cli.ts'],
+              evidence: ['read_file confirmed the affected CLI artifact exists downstream'],
+            },
+            qualityAssessment: {
+              completion: 1,
+              upstreamAlignment: 1,
+              metrics: {},
+              tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 },
+              evidence: ['docs/design.md remains the accepted baseline'],
+              unavailableMetrics: [],
+              gaps: [],
+              blockedBy: ['CODE owner must repair the executable CLI behavior'],
+              postToolEvidence: 'src/cli.ts was inspected after CR assignment',
+            },
+            actions: [],
+            done: true,
+          });
+        }
+      }
+
+      await ws.writeFile('src/cli.ts', 'export async function run(): Promise<number> { return 1; }\n');
+      await ws.writeFile('docs/design.md', '# accepted design\n');
+      const result = await new StepExecutor(withFixtureExecutionRequest({
+        llm: new RefusedRewriteThenPassThroughLLM(),
+        maxRounds: 4,
+      })).run({
+        step: {
+          ...baseStep,
+          phase: 'HIGH_LEVEL_DESIGN',
+          tools: ['read_file', 'write_file'],
+          outputs: ['docs/design.md'],
+        },
+        tools: [readFileTool, writeFileTool],
+        ctx: {
+          ...ctx,
+          allowedWrites: ['docs/'],
+          requestPermission: async () => ({
+            approved: false,
+            outcome,
+            reason: 'CR does not apply to this accepted design artifact',
+          }),
+        },
+        changeRequest: executorChangeRequestFixture({
+          id: 'CR-REFUSED-PASS-THROUGH',
+          revision: 1,
+          state: 'in_progress',
+          sourceTicketIds: ['BUG-FUNCTIONAL'],
+          originFailures: [],
+          description: 'Repair the executable CLI behavior.',
+          contractDelta: {
+            summary: 'CLI must produce an output file.',
+            before: ['CLI exits with status 1.'],
+            after: ['CLI exits successfully and writes output.'],
+            affectedArtifacts: ['src/cli.ts'],
+          },
+        }),
+      });
+
+      expect(result.toolCalls).toEqual(expect.arrayContaining([
+        expect.objectContaining({ tool: 'write_file', ok: false, executionStatus: 'permission-blocked' }),
+        expect.objectContaining({ tool: 'run_tests', ok: false, executionStatus: 'tool-not-allowed' }),
+      ]));
+      expect(result.success).toBe(true);
+      expect(result.changeRequestDisposition?.outcome).toBe('not-applicable');
+      expect(await ws.readFile('docs/design.md')).toBe('# accepted design\n');
+    },
+  );
 
   it('extends past the base round limit when successful writes reduce missing outputs', async () => {
     class ProductiveLLM implements LLMClient {
@@ -2063,7 +2743,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new ProductiveLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const r = await exec.run({
       step: { ...baseStep, outputs: ['src/a.py', 'src/b.py'] },
       tools: [writeFileTool],
@@ -2096,7 +2776,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new FinalWriteThenVerifyLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const r = await exec.run({
       step: baseStep,
       tools: [writeFileTool, runTestsTool],
@@ -2140,7 +2820,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new MalformedThenWriteThenVerifyLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({
       step: baseStep,
       tools: [writeFileTool, runTestsTool],
@@ -2202,7 +2882,7 @@ describe('StepExecutor system prompt assembly', () => {
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new FailRepairVerifyLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool, runTests], ctx });
 
     expect(r.success).toBe(true);
@@ -2250,7 +2930,7 @@ describe('StepExecutor system prompt assembly', () => {
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new RetryWithLongerTimeoutLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({ step: baseStep, tools: [runTests], ctx });
 
     expect(r.success).toBe(true);
@@ -2293,7 +2973,7 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const exec = new StepExecutor({ llm: new DifferentVerificationLLM(), maxRounds: 3 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new DifferentVerificationLLM(), maxRounds: 3 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['run_program'] },
       tools: [runProgram],
@@ -2327,7 +3007,7 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const exec = new StepExecutor({ llm: new RepeatedVerificationLLM(), maxRounds: 4 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new RepeatedVerificationLLM(), maxRounds: 4 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['run_program'] },
       tools: [runProgram],
@@ -2340,7 +3020,58 @@ describe('StepExecutor system prompt assembly', () => {
     expect(actualRuns).toBe(1);
     expect(r.error).toContain('verification command repeated without a successful mutation');
     expect(r.error).toContain('duplicate command was not executed again');
-    expect(r.error).toContain('next attempt must patch/write');
+    expect(r.error).toContain('TS2339 missing API');
+  });
+
+  // A live CODE Step sent a malformed patch and run_tests in one reply, twice: the patch failed, the
+  // run then repeated the last failing one, and each time the whole attempt was thrown away.
+  it('skips a run after a failed change in the same turn, and lets the attempt correct it', async () => {
+    class PatchThenFixLLM implements LLMClient {
+      readonly name = 'patch-then-fix';
+      calls = 0;
+      feedback: string[] = [];
+      async chat(messages: ChatMessage[]): Promise<string> {
+        this.calls++;
+        this.feedback.push(messages.at(-1)?.content ?? '');
+        if (this.calls === 1) {
+          return JSON.stringify({ thoughts: 'write and test', actions: [
+            { tool: 'write_file', args: { path: 'src/x.py', content: 'x = 1\n' } },
+            { tool: 'run_tests', args: {} },
+          ], done: false });
+        }
+        if (this.calls === 2) {
+          return JSON.stringify({ thoughts: 'patch without line ranges, then test', actions: [
+            { tool: 'apply_patch', args: { patch: '--- a/src/x.py\n+++ b/src/x.py\n@@ x\n-x = 1\n+x = 2\n' } },
+            { tool: 'run_tests', args: {} },
+          ], done: false });
+        }
+        return JSON.stringify({ thoughts: 'rewrite the file and test again', actions: [
+          { tool: 'write_file', args: { path: 'src/x.py', content: 'x = 2\n' } },
+          { tool: 'run_tests', args: {} },
+        ], done: true });
+      }
+    }
+    const exits = [1, 0];
+    let runs = 0;
+    const llm = new PatchThenFixLLM();
+    const r = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 4 })).run({
+      step: { ...baseStep, tools: ['write_file', 'apply_patch', 'run_tests'] },
+      tools: [writeFileTool, applyPatchTool, runTestsTool],
+      ctx: {
+        ...ctx,
+        sandbox: {
+          async runProgram() { throw new Error('not used'); },
+          async runTests() { runs++; return { exitCode: exits.shift() ?? 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 }; },
+          async installDeps() { throw new Error('not used'); },
+        } as never,
+      },
+    });
+
+    expect(r.error ?? '').not.toContain('verification command repeated without a successful mutation');
+    expect(r.success).toBe(true);
+    expect(runs).toBe(2);
+    expect(llm.feedback[2]).toContain(tFor('en').prompts.executorFeedbackText.verificationSkippedAfterFailedChange('apply_patch'));
+    expect(llm.feedback[2]).toContain(tFor('en').tools.applyPatch.noFileDiff);
   });
 
   it('stops an identical failed dependency mutation repeated without progress', async () => {
@@ -2363,7 +3094,7 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const exec = new StepExecutor({ llm: new RepeatedDependencyLLM(), maxRounds: 4 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new RepeatedDependencyLLM(), maxRounds: 4 }));
     const result = await exec.run({
       step: { ...baseStep, tools: ['add_dependency'] },
       tools: [addDependency],
@@ -2401,10 +3132,10 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const exec = new StepExecutor({ llm: new NoopDependencyLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new NoopDependencyLLM(), maxRounds: 1 }));
     const result = await exec.run({
       step: { ...baseStep, tools: ['add_dependency'] },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [addDependency],
       ctx,
       debugContext: {
@@ -2430,10 +3161,10 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const exec = new StepExecutor({ llm: new NoopWriteLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new NoopWriteLLM(), maxRounds: 1 }));
     const result = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [writeFileTool],
       ctx,
       debugContext: {
@@ -2467,7 +3198,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new HistoryInspectingLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
 
     expect(r.success).toBe(true);
@@ -2486,7 +3217,7 @@ describe('StepExecutor system prompt assembly', () => {
     ]);
   });
 
-  it('parses LLM output that contains multiple back-to-back ```json blocks (uses first)', async () => {
+  it('rejects multiple back-to-back JSON blocks without executing the first block', async () => {
     class MultiBlockLLM implements LLMClient {
       readonly name = 'multi';
       async chat(): Promise<string> {
@@ -2505,15 +3236,11 @@ describe('StepExecutor system prompt assembly', () => {
         ].join('\n');
       }
     }
-    const exec = new StepExecutor({ llm: new MultiBlockLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new MultiBlockLLM(), maxRounds: 1 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
-    // 第一轮就应该执行到 write_file，并产出 src/x.py。
-    // 由于 done=false，executor 会到 maxRounds 才停；但 toolCalls 必须包含 write_file，
-    // 文件也必须真的写出来——这正是修复前 actions=[] 时不会发生的事。
     expect(r.success).toBe(false);
-    expect(r.toolCalls.find((c) => c.tool === 'write_file' && c.ok)).toBeTruthy();
-    const written = await fs.readFile(path.join(tmp, 'src/x.py'), 'utf8');
-    expect(written).toBe('x = 1\n');
+    expect(r.toolCalls).toHaveLength(0);
+    await expect(fs.stat(path.join(tmp, 'src/x.py'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('normalizes a provider-native tool_use object into an executor action', async () => {
@@ -2534,7 +3261,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new NativeToolUseLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const result = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
 
     expect(result.success).toBe(true);
@@ -2554,7 +3281,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     await ws.writeFile('src/x.py', 'stale\n');
-    const exec = new StepExecutor({ llm: new TruncatedMutationLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new TruncatedMutationLLM(), maxRounds: 1 }));
     const result = await exec.run({
       step: { ...baseStep, tools: ['replace_in_file'] },
       tools: [replaceInFileTool],
@@ -2614,7 +3341,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new EnvelopeEchoLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 })).run({
       step: baseStep,
       tools: [writeFileTool],
       ctx,
@@ -2654,12 +3381,11 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new DeclarativeWriterLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const result = await exec.run({
       step: {
         ...baseStep,
         phase: 'DETAILED_DESIGN',
-        role: 'Architect',
         tools: ['write_file'],
         outputs: [
           'docs/03-detailed-design.md',
@@ -2675,6 +3401,149 @@ describe('StepExecutor system prompt assembly', () => {
     expect(result.success, result.error).toBe(true);
     expect(result.rounds).toBe(1);
     expect(llm.calls).toBe(1);
+  });
+
+  // G4: models declined stale P1 assertions as another Phase's files; the allowlist alone said they
+  // could write them, not that keeping them current was theirs.
+  it.each(['en', 'zh'] as const)('names the inherited regression tests a Step owns, in the %s prompt', async (locale) => {
+    setLocale(locale);
+    try {
+      const llm = new CapturingLLM();
+      await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 })).run({
+        step: baseStep, tools: [writeFileTool],
+        ctx: { ...ctx, allowedWrites: [...ctx.allowedWrites, 'tests/unit/test_cli.py'], inheritedTestAssets: ['tests/unit/test_cli.py'],
+          contractBasisDocuments: ['docs/iterations/P2/01-requirement-analysis.md'] },
+      });
+      expect(llm.lastUser).toContain(tFor(locale).prompts.executorInheritedTests(
+        '- tests/unit/test_cli.py', '- docs/iterations/P2/01-requirement-analysis.md'));
+    } finally {
+      setLocale('en');
+    }
+  });
+
+  describe('a write to a test an earlier Phase delivered', () => {
+    const inherited = 'tests/unit/test_cli.py';
+    const basis = { reason: 'The header assertion is stale.', document: 'docs/iterations/P2/01-requirement-analysis.md', quote: '表头为 19 列且前 16 列与 P1 一致' };
+    const refusal = 'No contract basis: cite one.';
+    const gatedCtx = (asked: unknown[][]) => ({ ...ctx, allowedWrites: [...ctx.allowedWrites, inherited],
+      requestPermission: vi.fn(async (_request: { target?: string }) => ({ approved: true })),
+      contractBasisGate: { checkTurn: async (proposals: readonly (ContractBasisProposal | undefined)[]) => proposals.map((proposal) => {
+        if (!proposal) return undefined;
+        const { targets, basis: given } = proposal;
+        asked.push([...targets, given]);
+        proposed.push(proposal.tool, proposal.args.content);
+        if (!targets.includes(inherited)) return undefined;
+        return given === undefined ? { error: refusal } : { record: async () => { recorded.push(await ws.readFile(inherited)); } };
+      }) } });
+    const recorded: string[] = [];
+    const proposed: unknown[] = [];
+    class WriteThenRegisterLLM implements LLMClient {
+      readonly name = 'write-then-register';
+      calls = 0;
+      feedback = '';
+      async chat(messages: ChatMessage[]): Promise<string> {
+        this.calls++;
+        if (this.calls === 2) this.feedback = messages.at(-1)?.content ?? '';
+        return JSON.stringify({ thoughts: 'update the inherited test', done: this.calls >= 2, actions: [
+          { tool: 'write_file', args: { path: inherited, content: 'assert 19 == 19\n', ...(this.calls >= 2 ? { contractBasis: basis } : {}) } },
+          ...(this.calls >= 2 ? [{ tool: 'write_file', args: { path: 'src/x.py', content: 'x = 1\n' } }] : []),
+        ] });
+      }
+    }
+
+    it('is refused before any permission or write, with the reason the gate gave', async () => {
+      recorded.length = 0;
+      const asked: unknown[][] = [];
+      const llm = new WriteThenRegisterLLM();
+      const refusedCtx = gatedCtx(asked);
+      const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 })).run({ step: baseStep, tools: [writeFileTool], ctx: refusedCtx });
+
+      expect(llm.feedback).toContain(refusal);
+      expect(result.toolCalls[0]).toMatchObject({ tool: 'write_file', ok: false, error: refusal, code: 'contract_basis_refused' });
+      // The first reply reached neither the user nor the disk; the second, with its basis, reached both.
+      expect(refusedCtx.requestPermission.mock.calls.filter(([request]) => request.target?.includes(inherited))).toHaveLength(1);
+      expect(await ws.readFile(inherited)).toBe('assert 19 == 19\n');
+      expect(result.success, result.error).toBe(true);
+      // Recorded once, after the write, against what it left: the refused reply left nothing behind.
+      expect(recorded).toEqual(['assert 19 == 19\n']);
+    });
+
+    // Codex audit SD-02: a registration written before the write outlived a refusal and covered the
+    // path for whatever changed it next.
+    it('records no basis for a write the user denied or the tool failed', async () => {
+      recorded.length = 0;
+      const denied = gatedCtx([]);
+      denied.requestPermission.mockImplementation(async () => ({ approved: false }) as never);
+      await new StepExecutor(withFixtureExecutionRequest({ llm: new WriteThenRegisterLLM(), maxRounds: 2 })).run({
+        step: baseStep, tools: [writeFileTool], ctx: denied });
+      expect(recorded).toEqual([]);
+
+      const failing: Tool = { ...writeFileTool, run: async () => ({ ok: false, error: 'disk full' }) } as Tool;
+      const llm = new WriteThenRegisterLLM();
+      llm.calls = 1;
+      await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 })).run({ step: baseStep, tools: [failing], ctx: gatedCtx([]) });
+      expect(recorded).toEqual([]);
+    });
+
+    it('hands the gate the basis and the target of every write, and only of writes', async () => {
+      const asked: unknown[][] = [];
+      await new StepExecutor(withFixtureExecutionRequest({ llm: new WriteThenRegisterLLM(), maxRounds: 3 })).run({
+        step: baseStep, tools: [writeFileTool, readFileTool], ctx: gatedCtx(asked) });
+      expect(asked).toEqual([[inherited, undefined], [inherited, basis], ['src/x.py', undefined]]);
+      // The judge reads what the write would do, not only what it cites.
+      expect(proposed.slice(-2)).toEqual(['write_file', 'x = 1\n']);
+    });
+  });
+
+  it('says nothing about inherited tests when a Step inherits none', async () => {
+    const llm = new CapturingLLM();
+    await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 })).run({ step: baseStep, tools: [writeFileTool], ctx });
+    expect(llm.lastUser).not.toContain(tFor('en').prompts.executorInheritedTests('', '').split('\n')[0]!);
+  });
+
+  it('tells a contract-change hop that its baseline run waits for the change to land', async () => {
+    const llm = new CapturingLLM();
+    await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 })).run({
+      step: { ...baseStep, phase: 'HIGH_LEVEL_DESIGN', outputs: ['docs/02-high-level-design.md', 'tests/modules/contract.test.ts'] },
+      baselineTestExecution: 'defer', baselineTestExecutionReason: 'contract-change',
+      tools: [writeFileTool], ctx: { ...ctx, allowedWrites: ['docs/', 'tests/'] },
+    });
+    // What to do with the old assertions is the deferred-baseline Rule's; the prompt states the hop.
+    expect(llm.lastUser).toContain('This hop carries a contract change ahead of S4');
+    expect(llm.lastUser).toContain('defer their executable run');
+    expect(llm.lastUser).not.toContain('This is the initial pre-CODE pass');
+  });
+
+  // Without completion-quality validation the round's own feedback read a malformed assessment the
+  // same way: as absent, naming every field, so the model had nothing to correct.
+  it('names what is wrong with a malformed finding in the round feedback, not every field as missing', async () => {
+    const assessment = { completion: 1, upstreamAlignment: 1, metrics: {}, gaps: [],
+      tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 }, evidence: ['docs/03-detailed-design.md'] };
+    class MalformedFindingLLM implements LLMClient {
+      readonly name = 'malformed-finding';
+      calls = 0;
+      feedback: string[] = [];
+      async chat(messages: ChatMessage[]): Promise<string> {
+        this.calls++;
+        if (this.calls > 1) this.feedback.push(messages.at(-1)?.content ?? '');
+        if (this.calls === 1) return JSON.stringify({ thoughts: 'write the design', done: false,
+          actions: [{ tool: 'write_file', args: { path: 'docs/03-detailed-design.md', content: '# Detailed Design\n' } }] });
+        if (this.calls === 2) return JSON.stringify({ thoughts: 'report', actions: [], done: true,
+          qualityAssessment: { ...assessment, findings: [{ code: 'gap', summary: 'A gap.', evidence: 'one line', owner: 'CODE' }] } });
+        return JSON.stringify({ thoughts: 'report', actions: [], done: true, qualityAssessment: assessment });
+      }
+    }
+    const llm = new MalformedFindingLLM();
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 4 })).run({
+      step: { ...baseStep, phase: 'DETAILED_DESIGN', tools: ['write_file'], outputs: ['docs/03-detailed-design.md'],
+        qualityGate: { completionMin: 0.95, upstreamAlignmentMin: 0.9, metrics: {},
+          tolerance: { metricShortfall: 0.02, maxFailedTests: 0, maxSkippedTests: 0, maxWarnings: 0 } } },
+      tools: [writeFileTool], ctx: { ...ctx, allowedWrites: ['docs/'] },
+    });
+    expect(result.success, result.error).toBe(true);
+    expect(llm.calls).toBe(3);
+    expect(llm.feedback[1]).toContain('qualityAssessment.findings[0] has unknown field(s) "owner"');
+    expect(llm.feedback[1]).not.toContain('qualityAssessment.completion');
   });
 
   it('keeps a gated Step in the same conversation until quality evidence is supplied', async () => {
@@ -2721,12 +3590,11 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new QualityHandshakeLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const result = await exec.run({
       step: {
         ...baseStep,
         phase: 'DETAILED_DESIGN',
-        role: 'Architect',
         tools: ['write_file'],
         outputs: ['docs/03-detailed-design.md'],
         qualityGate: {
@@ -2808,11 +3676,10 @@ describe('StepExecutor system prompt assembly', () => {
         'describe("x", () => { it("has a contract", () => expect(typeof x).toBe("function")); });\n',
     );
     const llm = new DeferredAssessmentLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 })).run({
       step: {
         ...baseStep,
         phase: 'HIGH_LEVEL_DESIGN',
-        role: 'Architect',
         tools: [],
         outputs: ['docs/02-high-level-design.md', 'tests/modules/x.test.ts'],
         qualityGate: {
@@ -2885,12 +3752,11 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     const llm = new CoverageGapLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const result = await exec.run({
       step: {
         ...baseStep,
         phase: 'UNIT_TEST',
-        role: 'Tester',
         tools: ['run_tests'],
         outputs: ['reports/unit-test-report.md'],
         qualityGate: {
@@ -2903,7 +3769,6 @@ describe('StepExecutor system prompt assembly', () => {
           },
         },
       },
-      executionRole: 'Tester',
       tools: [runTests],
       ctx: { ...ctx, allowedWrites: ['reports/unit-test-report.md'] },
     });
@@ -2956,11 +3821,10 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     const llm = new StaleCoverageGapLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 2 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 })).run({
       step: {
         ...baseStep,
         phase: 'UNIT_TEST',
-        role: 'Tester',
         tools: ['run_tests'],
         outputs: [],
         qualityGate: {
@@ -2973,7 +3837,6 @@ describe('StepExecutor system prompt assembly', () => {
           },
         },
       },
-      executionRole: 'Tester',
       tools: [runTests],
       ctx,
     });
@@ -3025,10 +3888,10 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const exec = new StepExecutor({
+    const exec = new StepExecutor(withFixtureExecutionRequest({
       llm: new FailedVerificationAfterAssessmentLLM(),
       maxRounds: 2,
-    });
+    }));
     const result = await exec.run({
       step: {
         ...baseStep,
@@ -3045,7 +3908,7 @@ describe('StepExecutor system prompt assembly', () => {
           },
         },
       },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [failingProgramTool],
       ctx,
       debugContext: {
@@ -3074,12 +3937,11 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const exec = new StepExecutor({ llm: new EmptyArtifactLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new EmptyArtifactLLM(), maxRounds: 1 }));
     const result = await exec.run({
       step: {
         ...baseStep,
         phase: 'DETAILED_DESIGN',
-        role: 'Architect',
         tools: ['write_file'],
         outputs: ['docs/03-detailed-design.md'],
       },
@@ -3104,7 +3966,7 @@ describe('StepExecutor system prompt assembly', () => {
 }`;
       }
     }
-    const exec = new StepExecutor({ llm: new TrailingCommaLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new TrailingCommaLLM(), maxRounds: 1 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
     expect(r.success).toBe(true);
     expect(r.toolCalls.find((c) => c.tool === 'write_file' && c.ok)).toBeTruthy();
@@ -3112,7 +3974,7 @@ describe('StepExecutor system prompt assembly', () => {
     expect(written).toBe('x = 1\n');
   });
 
-  it('salvages valid tool calls from a malformed actions list', async () => {
+  it('rejects a malformed whole actions document without executing recoverable fragments', async () => {
     class MalformedActionsListLLM implements LLMClient {
       readonly name = 'malformed-actions-list';
       async chat(): Promise<string> {
@@ -3125,20 +3987,20 @@ describe('StepExecutor system prompt assembly', () => {
         ].join('');
       }
     }
-    const exec = new StepExecutor({ llm: new MalformedActionsListLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new MalformedActionsListLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: { ...baseStep, outputs: ['src/a.py', 'src/b.py'] },
       tools: [writeFileTool],
       ctx,
     });
 
-    expect(r.success).toBe(true);
-    expect(r.toolCalls.filter((c) => c.tool === 'write_file' && c.ok)).toHaveLength(2);
-    expect(await fs.readFile(path.join(tmp, 'src/a.py'), 'utf8')).toBe('a = 1\n');
-    expect(await fs.readFile(path.join(tmp, 'src/b.py'), 'utf8')).toBe('b = 1\n');
+    expect(r.success).toBe(false);
+    expect(r.toolCalls).toHaveLength(0);
+    await expect(fs.stat(path.join(tmp, 'src/a.py'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.stat(path.join(tmp, 'src/b.py'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('repairs malformed code-string JSON with raw newlines and unescaped inner quotes', async () => {
+  it('rejects unproven code-string inner quotes even when raw newline repair alone is supported', async () => {
     class BrokenCodeJsonLLM implements LLMClient {
       readonly name = 'broken-code-json';
       async chat(): Promise<string> {
@@ -3154,12 +4016,172 @@ describe('StepExecutor system prompt assembly', () => {
 }`;
       }
     }
-    const exec = new StepExecutor({ llm: new BrokenCodeJsonLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new BrokenCodeJsonLLM(), maxRounds: 1 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
-    expect(r.success).toBe(true);
-    expect(r.toolCalls.find((c) => c.tool === 'write_file' && c.ok)).toBeTruthy();
-    const written = await fs.readFile(path.join(tmp, 'src/x.py'), 'utf8');
-    expect(written).toBe('def run():\n    print("x")\n    return None\n');
+    expect(r.success).toBe(false);
+    expect(r.toolCalls).toHaveLength(0);
+    await expect(fs.stat(path.join(tmp, 'src/x.py'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('preserves each raw CR, LF and tab value when normalizing an otherwise complete code string', async () => {
+    const content = 'first\r\nsecond\tlast\r';
+    const output = '{"thoughts":"write literal controls","actions":[{"tool":"write_file",' +
+      '"args":{"path":"src/x.py","content":"' + content + '"}}],"done":true}';
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: { name: 'raw-string-controls', chat: async () => output }, maxRounds: 1 }));
+    const result = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
+    expect(result.success).toBe(true);
+    expect(result.toolCalls.filter(call => call.tool === 'write_file' && call.ok)).toHaveLength(1);
+    expect(await fs.readFile(path.join(tmp, 'src/x.py'))).toEqual(Buffer.from(content));
+    expect(isCompleteTurnJson(output)).toBe(true);
+  });
+
+  it.each([
+    { name: 'complete action in a truncated outer object', output: '{"thoughts":"write","actions":[{"tool":"write_file",' +
+      '"args":{"path":"src/x.py","content":"altered"}}],"done":true' },
+    { name: 'duplicate decoded action argument keys', output: '{"thoughts":"write","actions":[{"tool":"write_file",' +
+      '"args":{"path":"src/other.py","\\u0070ath":"src/x.py","content":"altered"}}],"done":true}' },
+    { name: 'surrounding prose', output: 'Explanation: ' + JSON.stringify({ thoughts: 'write',
+      actions: [{ tool: 'write_file', args: { path: 'src/x.py', content: 'altered' } }], done: true }) },
+  ])('rejects $name before any permission or filesystem mutation', async ({ output }) => {
+    await ws.writeFile('src/x.py', 'original\r\n');
+    const permission = vi.fn(async () => ({ approved: true }));
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: { name: 'invalid-whole-document', chat: async () => output }, maxRounds: 1 }));
+    const result = await exec.run({ step: baseStep, tools: [writeFileTool], ctx: { ...ctx, requestPermission: permission } });
+    expect(result.success).toBe(false);
+    expect(result.toolCalls).toHaveLength(0);
+    expect(permission).not.toHaveBeenCalled();
+    expect(await ws.readFile('src/x.py')).toBe('original\r\n');
+    await expect(fs.stat(path.join(tmp, 'src/other.py'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(isCompleteTurnJson(output)).toBe(false);
+  });
+
+  it.each(['UNIT_TEST', 'INTEGRATION_TEST', 'MODULE_TEST', 'FUNCTIONAL_TEST'] as const)(
+    'does not append or execute the automatic %s test gate for an invalid whole response', async phase => {
+      const permission = vi.fn(async () => ({ approved: true }));
+      const run = vi.fn(async () => ({ ok: true, summary: 'This automatic gate must remain uncalled' }));
+      const tool: Tool = { name: 'run_tests', description: 'Controlled automatic test gate', argsSchema: {}, run };
+      const chat = vi.fn(async () => '{"thoughts":"invalid test response","actions":[],"done":false');
+      const result = await new StepExecutor(withFixtureExecutionRequest({ llm: { name: 'invalid-test-turn', chat }, maxRounds: 1 })).run({
+        step: { ...baseStep, phase, tools: ['run_tests'], outputs: [] }, tools: [tool],
+        ctx: { ...ctx, requestPermission: permission },
+      });
+      expect(result.success).toBe(false);
+      expect(result.toolCalls).toHaveLength(0);
+      expect(run).not.toHaveBeenCalled();
+      expect(permission).not.toHaveBeenCalled();
+      expect(chat).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('regenerates an invalid turn within the existing caller budget and executes only the subsequent whole response', async () => {
+    const invalid = '{"thoughts":"invalid first reply","actions":[{"tool":"write_file",' +
+      '"args":{"path":"src/rejected.py","content":"must never exist"}}],"done":true';
+    const valid = JSON.stringify({ thoughts: 'complete replacement response',
+      actions: [{ tool: 'write_file', args: { path: 'src/x.py', content: 'accepted\r\n' } }], done: true });
+    const prompts: ChatMessage[][] = [];
+    const chat = vi.fn(async (messages: ChatMessage[]) => {
+      prompts.push(structuredClone(messages));
+      return prompts.length === 1 ? invalid : valid;
+    });
+    const permission = vi.fn(async () => ({ approved: true }));
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: { name: 'same-caller-regeneration', chat }, maxRounds: 2 })).run({
+      step: baseStep, tools: [writeFileTool], ctx: { ...ctx, requestPermission: permission },
+    });
+    expect(result.success).toBe(true);
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(result.rounds).toBe(2);
+    expect(result.toolCalls).toEqual([expect.objectContaining({ tool: 'write_file', ok: true })]);
+    expect(permission).toHaveBeenCalledTimes(1);
+    expect(prompts[1]!.at(-1)!.content).toContain('unexpected_end');
+    expect(await ws.readFile('src/x.py')).toBe('accepted\r\n');
+    await expect(fs.stat(path.join(tmp, 'src/rejected.py'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('retains a typed whole-response rejection from a custom validation client and recovers through the existing Debugger grace', async () => {
+    const { AuditLogger } = await import('../src/audit/audit.js');
+    const audit = new AuditLogger({ root: tmp, command: 'debugger-protocol-validation', contentMode: 'full' });
+    await audit.start();
+    const malformed = '{"thoughts":"malformed validation reply","actions":[{"tool":"write_file",' +
+      '"args":{"path":"src/rejected.py","content":"must not execute"}}],"done":true';
+    const valid = JSON.stringify({ thoughts: 'Repair through a complete response',
+      bugResolutionPlan: 'Write src/x.py with the accepted value and verify the declared implementation output.',
+      actions: [{ tool: 'write_file', args: { path: 'src/x.py', content: 'validated repair\r\n' } }], done: true });
+    const prompts: ChatMessage[][] = [];
+    const chat = vi.fn(async (messages: ChatMessage[], options?: ChatOptions) => {
+      prompts.push(structuredClone(messages));
+      expect(options?.validate).toBeTypeOf('function');
+      const answer = prompts.length === 1 ? malformed : valid;
+      options!.validate!(answer);
+      return answer;
+    });
+    const permission = vi.fn(async () => ({ approved: true }));
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: { name: 'custom-debugger-validation', chat }, maxRounds: 1 })).run({
+      step: baseStep, work: 'repair.debug', tools: [writeFileTool],
+      ctx: { ...ctx, audit, requestPermission: permission },
+      debugContext: { bugTicketId: 'BUG-PROTOCOL', reason: 'Current implementation output is missing.',
+        failureLog: 'src/x.py has not been delivered.', repairRequired: true },
+    });
+    expect(result.success).toBe(true);
+    expect(result.rounds).toBe(2);
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(result.metrics.parseFailures).toBe(1);
+    expect(result.toolCalls).toEqual([expect.objectContaining({ tool: 'write_file', ok: true })]);
+    expect(permission).toHaveBeenCalledTimes(1);
+    expect(prompts[1]!.at(-1)!.content).toContain('unexpected_end');
+    expect(await ws.readFile('src/x.py')).toBe('validated repair\r\n');
+    await expect(fs.stat(path.join(tmp, 'src/rejected.py'))).rejects.toMatchObject({ code: 'ENOENT' });
+    const events = (await fs.readFile(path.join(tmp, 'audit', 'audit.jsonl'), 'utf8')).split('\n')
+      .filter(line => line.trim()).map(line => JSON.parse(line) as { kind: string; messageId?: string; data?: Record<string, unknown> });
+    expect(events.find(event => event.messageId === 'audit.executor_turn_protocol_rejected')?.data).toMatchObject({
+      code: 'execution_turn_protocol_invalid', stage: 'caller-validation', round: 1, diagnostic: { code: 'unexpected_end' },
+    });
+    expect(events.find(event => event.kind === 'executor.turn' && event.data?.raw === malformed)?.data)
+      .toMatchObject({ raw: malformed, actions: [], done: false });
+    expect(events.some(event => event.messageId === 'audit.executor_low_quality_context_retained')).toBe(true);
+  });
+
+  it('stops when the single permission-adaptation reply fails the custom Debugger validation path', async () => {
+    const { AuditLogger } = await import('../src/audit/audit.js');
+    const audit = new AuditLogger({ root: tmp, command: 'debugger-denied-validation', contentMode: 'full' });
+    await audit.start();
+    const requested = JSON.stringify({ thoughts: 'Request the scoped repair capability',
+      bugResolutionPlan: 'Write src/x.py with the accepted value and verify this implementation output.',
+      actions: [{ tool: 'write_file', args: { path: 'src/x.py', content: 'must remain denied' } }], done: false });
+    const malformed = '{"thoughts":"malformed permission adaptation","actions":[],"done":false';
+    const third = JSON.stringify({ thoughts: 'This third reply must never be requested',
+      actions: [{ tool: 'write_file', args: { path: 'src/x.py', content: 'must never execute' } }], done: true });
+    let calls = 0;
+    const chat = vi.fn(async (_messages: ChatMessage[], options?: ChatOptions) => {
+      calls++;
+      expect(options?.validate).toBeTypeOf('function');
+      const answer = calls === 1 ? requested : calls === 2 ? malformed : third;
+      options!.validate!(answer);
+      return answer;
+    });
+    const permission = vi.fn(async () => ({ approved: false, outcome: 'denied' as const, reason: 'Controlled user denial' }));
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm: { name: 'custom-denied-validation', chat }, maxRounds: 6 })).run({
+      step: baseStep, work: 'repair.debug', tools: [writeFileTool],
+      ctx: { ...ctx, audit, requestPermission: permission },
+      debugContext: { bugTicketId: 'BUG-DENIED-PROTOCOL', reason: 'Current implementation output is missing.',
+        failureLog: 'src/x.py has not been delivered.', repairRequired: true },
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('permission_blocked');
+    expect(result.failure).toMatchObject({ kind: 'infrastructure', code: 'permission_blocked' });
+    expect(result.rounds).toBe(2);
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(permission).toHaveBeenCalledTimes(1);
+    expect(result.toolCalls).toEqual([expect.objectContaining({ tool: 'write_file', ok: false,
+      error: expect.stringContaining('permission denied') })]);
+    await expect(fs.stat(path.join(tmp, 'src/x.py'))).rejects.toMatchObject({ code: 'ENOENT' });
+    const events = (await fs.readFile(path.join(tmp, 'audit', 'audit.jsonl'), 'utf8')).split('\n')
+      .filter(line => line.trim()).map(line => JSON.parse(line) as { kind: string; messageId?: string; data?: Record<string, unknown> });
+    expect(events.find(event => event.messageId === 'audit.executor_turn_protocol_rejected')?.data).toMatchObject({
+      code: 'execution_turn_protocol_invalid', stage: 'caller-validation', round: 2, diagnostic: { code: 'unexpected_end' },
+    });
+    expect(events.find(event => event.kind === 'executor.turn' && event.data?.raw === malformed)?.data)
+      .toMatchObject({ raw: malformed, actions: [], done: false });
+    expect(events.some(event => event.messageId === 'audit.executor_permission_blocked')).toBe(true);
   });
 
   it('ignores malformed action entries without crashing history compaction', async () => {
@@ -3180,7 +4202,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
 
-    const exec = new StepExecutor({ llm: new MalformedActionLLM(), maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new MalformedActionLLM(), maxRounds: 2 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx: { ...ctx, audit } });
 
     expect(r.success).toBe(true);
@@ -3204,7 +4226,7 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const exec = new StepExecutor({ llm: new FailedToolLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new FailedToolLLM(), maxRounds: 1 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
     expect(r.success).toBe(false);
     expect(r.error).toContain('unresolved tool failures remain');
@@ -3266,12 +4288,11 @@ describe('StepExecutor system prompt assembly', () => {
       argsSchema: {},
       async run() { return { ok: true, summary: '1 passed' }; },
     };
-    const exec = new StepExecutor({ llm, maxRounds: 3 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 }));
     const result = await exec.run({
       step: {
         ...baseStep,
         phase: 'UNIT_TEST',
-        role: 'Tester',
         tools: ['read_file', 'run_tests'],
         outputs: ['docs/05-unit-test.md'],
         qualityGate: {
@@ -3341,12 +4362,11 @@ describe('StepExecutor system prompt assembly', () => {
       async run() { return { ok: true, summary: '47 passed' }; },
     };
     const llm = new TestThenReportLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 3 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 }));
     const result = await exec.run({
       step: {
         ...baseStep,
         phase: 'UNIT_TEST',
-        role: 'Tester',
         tools: ['run_tests', 'write_file'],
         outputs: ['docs/05-unit-test.md', 'docs/reports/unit-test-report.md'],
         qualityGate: {
@@ -3394,7 +4414,7 @@ describe('StepExecutor system prompt assembly', () => {
         return { ok: false, code: 'manifest_missing' as const, error: 'npm test exit=254\nNo package.json' };
       },
     };
-    const exec = new StepExecutor({ llm: new RerunsLLM(), maxRounds: 4 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new RerunsLLM(), maxRounds: 4 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool, failing], ctx: blocked });
 
     expect(r.error ?? '').not.toContain('verification command repeated');
@@ -3427,7 +4447,7 @@ describe('StepExecutor system prompt assembly', () => {
         return { ok: false, code: 'manifest_missing' as const, error: 'npm test exit=254\nNo package.json' };
       },
     };
-    const exec = new StepExecutor({ llm: new MissingManifestLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new MissingManifestLLM(), maxRounds: 1 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool, failing], ctx: blocked });
 
     expect(r.toolCalls.find((c) => c.tool === 'run_tests')?.ok).toBe(false);
@@ -3449,7 +4469,7 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const exec = new StepExecutor({ llm: new MissingPathThenValidWriteLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new MissingPathThenValidWriteLLM(), maxRounds: 1 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
     expect(r.success).toBe(true);
     expect(r.toolCalls.find((c) => c.tool === 'write_file' && !c.ok)?.error).toContain('path must be a non-empty string');
@@ -3484,7 +4504,7 @@ describe('StepExecutor system prompt assembly', () => {
     const llm = new MissingPathThenValidReplaceLLM();
     const permissionTargets: string[] = [];
     const startedTargets: Array<string | undefined> = [];
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['replace_in_file'] },
       tools: [replaceInFileTool],
@@ -3531,7 +4551,7 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const exec = new StepExecutor({ llm: new BadEditThenRewriteAndTestLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new BadEditThenRewriteAndTestLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: baseStep,
       tools: [replaceInFileTool, writeFileTool, runTestsTool],
@@ -3567,7 +4587,7 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const exec = new StepExecutor({ llm: new OptionalCoverageThenPlainTestLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new OptionalCoverageThenPlainTestLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: baseStep,
       tools: [writeFileTool, runTestsTool],
@@ -3602,11 +4622,72 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const exec = new StepExecutor({ llm: new ReadProbeThenWriteLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new ReadProbeThenWriteLLM(), maxRounds: 1 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
     expect(r.success).toBe(true);
     expect(r.toolCalls.find((c) => c.tool === 'read_file' && !c.ok)?.error).toContain('tool not allowed');
     await expect(fs.readFile(path.join(tmp, 'src/x.py'), 'utf8')).resolves.toBe('x = 1\n');
+  });
+
+  // Above, the later write to the probed path clears the failure on its own; here nothing ever
+  // touches the probed path, so only recognising the refused read-only probe lets the Step finish.
+  it('does not hold an unauthorized read-only probe of an untouched path against completion', async () => {
+    class UnrelatedReadProbeThenWriteLLM implements LLMClient {
+      readonly name = 'unrelated-read-probe-then-write';
+      async chat(): Promise<string> {
+        return JSON.stringify({
+          thoughts: 'look at a neighbouring document, then write the required output',
+          actions: [
+            { tool: 'list_dir', args: { path: 'docs' } },
+            { tool: 'write_file', args: { path: 'src/x.py', content: 'x = 1\n' } },
+          ],
+          done: true,
+        });
+      }
+    }
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new UnrelatedReadProbeThenWriteLLM(), maxRounds: 1 }));
+    const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
+    expect(r.toolCalls).toContainEqual(expect.objectContaining({
+      tool: 'list_dir', ok: false, executionStatus: 'tool-not-allowed',
+    }));
+    expect(r.success).toBe(true);
+  });
+
+  // A read that finds nothing inspected the path as surely as one that returns text; nothing later
+  // writes this one, so only recognising the missing file keeps it from blocking completion.
+  it('does not hold a read of a file that is not there against completion', async () => {
+    class MissingReadThenWriteLLM implements LLMClient {
+      readonly name = 'missing-read-then-write';
+      async chat(): Promise<string> {
+        return JSON.stringify({
+          thoughts: 'check whether a previous draft exists, then write the required output',
+          actions: [
+            { tool: 'read_file', args: { path: 'docs/previous-draft.md' } },
+            { tool: 'write_file', args: { path: 'src/x.py', content: 'x = 1\n' } },
+          ],
+          done: true,
+        });
+      }
+    }
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new MissingReadThenWriteLLM(), maxRounds: 1 }));
+    const r = await exec.run({ step: { ...baseStep, tools: ['read_file', 'write_file'] }, tools: [readFileTool, writeFileTool], ctx });
+    expect(r.toolCalls).toContainEqual(expect.objectContaining({ tool: 'read_file', ok: false, code: 'path_not_found' }));
+    expect(r.success).toBe(true);
+  });
+
+  // Guidance follows what failed, not how the tool worded it.
+  it.each([
+    ['content_argument_invalid', 'write_file', 'args.content to be a literal string'],
+    ['invalid_args', 'add_dependency', 'add_dependency requires args.packages'],
+  ] as const)('suggests the correction for an unresolved %s failure of %s', (code, tool, guidance) => {
+    const feedback = renderExecutionFeedback([], { ok: true, missing: [] }, {
+      declaredDone: false, actionCount: 1, unresolvedFailures: [{ tool, code, detail: `${tool} FAIL reworded` }],
+    });
+    expect(feedback).toContain(guidance);
+    const uncoded = renderExecutionFeedback([], { ok: true, missing: [] }, {
+      declaredDone: false, actionCount: 1, unresolvedFailures: [{ tool, detail: `${tool} FAIL reworded` }],
+    });
+    expect(uncoded).not.toContain(guidance);
   });
 
   it('does not make unauthorized downstream verification tools permanent blockers in a development phase', async () => {
@@ -3642,7 +4723,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const exec = new StepExecutor({ llm: new DeferredVerificationLLM(), maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new DeferredVerificationLLM(), maxRounds: 2 }));
     const result = await exec.run({
       step: {
         ...baseStep,
@@ -3684,7 +4765,7 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const exec = new StepExecutor({ llm: new MissingOutputProbeThenWriteLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new MissingOutputProbeThenWriteLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['read_file', 'write_file'] },
       tools: [readFileTool, writeFileTool],
@@ -3723,7 +4804,7 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     const llm = new LongFailureLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({ step: { ...baseStep, tools: ['huge_fail'] }, tools: [hugeFailTool], ctx });
 
     expect(r.success).toBe(false);
@@ -3757,11 +4838,10 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     const llm = new RepeatingTestFailureLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 6, maxFailedTestRuns: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 6, maxFailedTestRuns: 2 }));
     const testStep: Step = {
       ...baseStep,
       phase: 'INTEGRATION_TEST',
-      role: 'Tester',
       tools: ['run_tests', 'write_file'],
       outputs: [],
     };
@@ -3774,6 +4854,226 @@ describe('StepExecutor system prompt assembly', () => {
     expect(r.validationDefect).toContain('src/parser.py: receivers bug');
     expect(r.error).toContain('validation defect reported');
     await expect(fs.stat(path.join(tmp, 'src/x.py'))).rejects.toThrow();
+  });
+
+  describe('a test run that reached no verdict', () => {
+    // A live UNIT_TEST Step's first invocation carried coverage options pytest did not recognise.
+    // pytest exited 4 without running a test, and the Step was stopped and handed to CODE as a
+    // product validation defect — a repair CODE could not make, so the run looped until stopped.
+    class VaryingRunLLM implements LLMClient {
+      readonly name = 'varying-run';
+      calls = 0;
+      users: string[] = [];
+      async chat(messages: ChatMessage[]): Promise<string> {
+        this.calls++;
+        this.users.push(messages.filter((m) => m.role === 'user').at(-1)?.content ?? '');
+        // A different selector each round, so the repeat breaker does not end the loop first.
+        return JSON.stringify({
+          thoughts: 'run the suite',
+          actions: [{ tool: 'run_tests', args: { args: ['-k', `case${this.calls}`] } }],
+          done: false,
+        });
+      }
+    }
+    const runTests = (code?: ToolFailureCode): Tool<{ args?: string[] }, never> => ({
+      name: 'run_tests',
+      description: 'runs pytest and reaches no verdict',
+      argsSchema: { args: 'string[]' },
+      async run() {
+        return { ok: false, ...(code ? { code } : {}), error: 'pytest exit=4\npytest rejected the invocation itself' };
+      },
+    });
+
+    it('returns it to the test Step to correct instead of handing it on as a product defect', async () => {
+      const llm = new VaryingRunLLM();
+      const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
+      const r = await exec.run({
+        step: { ...baseStep, phase: 'UNIT_TEST', tools: ['run_tests'], outputs: [] },
+        tools: [runTests('test_run_without_verdict')],
+        ctx,
+      });
+      expect(r.validationDefect).toBeUndefined();
+      expect(llm.calls).toBe(2);
+      expect(llm.users[1]).toContain('pytest rejected the invocation itself');
+    });
+
+    it('does not count toward the failed-run limit that hands the paired source phase a repair', async () => {
+      const step = { ...baseStep, phase: 'CODE' as const, tools: ['run_tests'], outputs: [] };
+      const limited = (code?: ToolFailureCode) => new StepExecutor(withFixtureExecutionRequest({
+        llm: new VaryingRunLLM(), maxRounds: 3, maxFailedTestRuns: 2,
+      })).run({ step, tools: [runTests(code)], ctx });
+      // The control: the same runs reaching a failing verdict do hit the limit.
+      expect((await limited()).error).toContain('run_tests failed 2 time(s)');
+      expect((await limited('test_run_without_verdict')).error ?? '').not.toContain('run_tests failed');
+    });
+
+    it('keeps the tool\'s diagnosis and failure code in the audit record, not only its output', async () => {
+      // A failed runner's audit row carried its output tail and `ok: false`; the diagnosis the Step
+      // was given, and the typed code every later decision read, were in no persisted record.
+      const audit = new AuditLogger({ root: tmp, command: 'xcompiler_test', contentMode: 'redacted' });
+      const tool: Tool<{ args?: string[] }, never> = {
+        name: 'run_tests',
+        description: 'runs pytest and reaches no verdict',
+        argsSchema: { args: 'string[]' },
+        async run() {
+          return {
+            ok: false,
+            code: 'test_run_without_verdict',
+            summary: 'pytest exit=4\n--- stderr (last lines) ---\nerror: unrecognized arguments',
+            error: 'pytest exit=4\npytest rejected the invocation itself; token sk-or-v1-0123456789abcdef0123456789abcdef',
+          };
+        },
+      };
+      await new StepExecutor(withFixtureExecutionRequest({ llm: new VaryingRunLLM(), maxRounds: 1 })).run({
+        step: { ...baseStep, phase: 'UNIT_TEST', tools: ['run_tests'], outputs: [] },
+        tools: [tool],
+        ctx: { ...ctx, audit },
+      });
+      const rows = (await fs.readFile(path.join(tmp, 'audit/audit.jsonl'), 'utf8')).trim().split('\n')
+        .map((line) => JSON.parse(line) as { kind: string; data?: Record<string, unknown> });
+      const result = rows.find((row) => row.kind === 'tool.result' && row.data?.tool === 'run_tests');
+      expect(result?.data).toMatchObject({ ok: false, code: 'test_run_without_verdict' });
+      expect(result?.data?.error).toContain('pytest rejected the invocation itself');
+      expect(result?.data?.error).not.toContain('0123456789abcdef0123456789abcdef');
+    });
+  });
+
+  describe('a test failure confined to the Step\'s own supplements', () => {
+    // A live INTEGRATION_TEST Step diagnosed its own supplement's wrong row count, but read it and
+    // reran the suite in the same turn; the gate stopped it there, six attempts running, and the
+    // Ticket ended on the recurrence guard without the supplement ever being edited.
+    const root = 'tests/verification/p1/integration-test/S010/';
+    class RunSuiteLLM implements LLMClient {
+      readonly name = 'run-suite';
+      calls = 0;
+      users: string[] = [];
+      async chat(messages: ChatMessage[]): Promise<string> {
+        this.calls++;
+        this.users.push(messages.filter((m) => m.role === 'user').at(-1)?.content ?? '');
+        return JSON.stringify({
+          thoughts: 'run the suite',
+          actions: [{ tool: 'run_tests', args: { args: ['-k', `case${this.calls}`] } }],
+          done: false,
+        });
+      }
+    }
+    const suite = (failedTests: (call: number) => string[]): Tool<{ args?: string[] }, never> => {
+      let call = 0;
+      return {
+        name: 'run_tests',
+        description: 'runs the frozen suite',
+        argsSchema: { args: 'string[]' },
+        async run() {
+          call++;
+          const failing = failedTests(call);
+          return failing.length === 0
+            ? { ok: true, summary: 'pytest exit=0' }
+            : { ok: false, error: `pytest exit=1\nFAILED ${failing.join('\nFAILED ')}`, data: { exitCode: 1, failedTests: failing } as never };
+        },
+      };
+    };
+    const step = { ...baseStep, phase: 'INTEGRATION_TEST' as const, tools: ['run_tests'], outputs: [] };
+    const run = (llm: LLMClient, tool: Tool<{ args?: string[] }, never>, options: { maxRounds: number; maxFailedTestRuns?: number }) =>
+      new StepExecutor(withFixtureExecutionRequest({ llm, ...options })).run({
+        step, tools: [tool], ctx: { ...ctx, supplementalTestRoot: root },
+      });
+
+    it('stays with the Step to repair instead of ending it as a validation defect', async () => {
+      const llm = new RunSuiteLLM();
+      const r = await run(llm, suite((call) => call === 1 ? [`${root}test_risk.py::test_rows`] : []), { maxRounds: 2 });
+      expect(r.validationDefect).toBeUndefined();
+      expect(llm.calls).toBe(2);
+      expect(llm.users[1]).toContain(`${root}test_risk.py::test_rows`);
+    });
+
+    it('still hands on a failure that reaches a baseline case', async () => {
+      const llm = new RunSuiteLLM();
+      const r = await run(llm, suite(() => [`${root}test_risk.py::test_rows`, 'tests/integration/test_pipeline.py::test_merge']), { maxRounds: 2 });
+      expect(r.validationDefect).toContain('tests/integration/test_pipeline.py::test_merge');
+      expect(llm.calls).toBe(1);
+    });
+
+    it('does not count toward the limit that hands the paired source phase a repair', async () => {
+      const r = await run(new RunSuiteLLM(), suite(() => [`${root}test_risk.py::test_rows`]), { maxRounds: 3, maxFailedTestRuns: 2 });
+      expect(r.error ?? '').not.toContain('run_tests failed');
+    });
+
+    // A live P2 kept this failure at INTEGRATION_TEST because a P1 supplement of its level is its own,
+    // while the executor knew only this Phase's root. Stopped before each edit, it failed six times.
+    describe('in a supplement its level inherited from an earlier Phase', () => {
+      const inheritedRoot = 'tests/verification/p1/integration-test/';
+      const stale = `${inheritedRoot}01a18432/test_integration_supplement.py::test_sup01_sample_a_signals_keep_message_identity`;
+      const inheriting = (llm: LLMClient, tool: Tool<{ args?: string[] }, never>, options: { maxRounds: number; maxFailedTestRuns?: number }) =>
+        new StepExecutor(withFixtureExecutionRequest({ llm, ...options })).run({
+          step, tools: [tool], ctx: { ...ctx, supplementalTestRoot: root, inheritedTestAssets: [inheritedRoot] },
+        });
+
+      it('stays with the Step to repair', async () => {
+        const llm = new RunSuiteLLM();
+        const r = await inheriting(llm, suite((call) => call === 1 ? [stale] : []), { maxRounds: 2 });
+        expect(r.validationDefect).toBeUndefined();
+        expect(llm.calls).toBe(2);
+        expect(llm.users[1]).toContain(stale);
+      });
+
+      it('still hands on a failure that reaches a baseline case', async () => {
+        const llm = new RunSuiteLLM();
+        const r = await inheriting(llm, suite(() => [stale, 'tests/integration/test_pipeline.py::test_merge']), { maxRounds: 2 });
+        expect(r.validationDefect).toContain('tests/integration/test_pipeline.py::test_merge');
+        expect(llm.calls).toBe(1);
+      });
+
+      it('does not count toward the limit that hands the paired source phase a repair', async () => {
+        const r = await inheriting(new RunSuiteLLM(), suite(() => [stale]), { maxRounds: 3, maxFailedTestRuns: 2 });
+        expect(r.error ?? '').not.toContain('run_tests failed');
+      });
+
+      it('takes an edit to it before the gate of the same turn', async () => {
+        const order: string[] = [];
+        const llm: LLMClient = { name: 'edit-then-gate', chat: async () => JSON.stringify({ thoughts: 'correct the stale assertion',
+          actions: [{ tool: 'write_file', args: { path: `${inheritedRoot}01a18432/test_integration_supplement.py`, content: 'x' } },
+            { tool: 'run_tests', args: {} }], done: false }) };
+        const write: Tool<{ path: string; content: string }, never> = { name: 'write_file', description: 'writes', argsSchema: { path: 'string', content: 'string' },
+          async run() { order.push('write'); return { ok: true, summary: 'written' }; } };
+        const gate: Tool<{ args?: string[] }, never> = { name: 'run_tests', description: 'runs the frozen suite', argsSchema: { args: 'string[]' },
+          async run() { order.push('gate'); return { ok: true, summary: 'pytest exit=0' }; } };
+        await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 })).run({
+          step: { ...step, tools: ['run_tests', 'write_file'] }, tools: [gate, write],
+          ctx: { ...ctx, supplementalTestRoot: root, inheritedTestAssets: [inheritedRoot], allowedWrites: [inheritedRoot] },
+        });
+        expect(order.slice(0, 2)).toEqual(['write', 'gate']);
+      });
+    });
+  });
+
+  it('resolves a failed product run once the same command meets its declared exit code', async () => {
+    // A live CODE Step verified that a broken input exits 1, as specified, and could not deliver: the
+    // call stayed unresolved until the same command exited 0, which the contract forbids.
+    class DeclareExpectedExitLLM implements LLMClient {
+      readonly name = 'declare-expected-exit';
+      calls = 0;
+      users: string[] = [];
+      async chat(messages: ChatMessage[]): Promise<string> {
+        this.calls++;
+        this.users.push(messages.filter((m) => m.role === 'user').at(-1)?.content ?? '');
+        const args = { args: ['src/x.py', 'broken.dbc'], ...(this.calls > 1 ? { expectExitCode: 1 } : {}) };
+        return JSON.stringify({ thoughts: 'run the product on a broken input', actions: [{ tool: 'run_program', args }], done: false });
+      }
+    }
+    await ws.writeFile('src/x.py', 'x = 1\n');
+    const llm = new DeclareExpectedExitLLM();
+    const r = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 })).run({
+      step: { ...baseStep, tools: ['run_program'], outputs: ['src/x.py'] },
+      tools: [runProgramTool],
+      ctx: {
+        ...ctx,
+        language: 'python',
+        sandbox: { runProgram: async () => ({ exitCode: 1, stdout: '', stderr: 'broken.dbc: parse error', timedOut: false, durationMs: 1 }) } as never,
+      },
+    });
+
+    expect(llm.users[1]).toContain('expectExitCode: 1');
+    expect(r.success, r.error).toBe(true);
   });
 
   it('accepts completion evidence from a successful verification tool even without done=true', async () => {
@@ -3796,7 +5096,7 @@ describe('StepExecutor system prompt assembly', () => {
       },
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const exec = new StepExecutor({ llm: new VerifyWithoutDoneLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new VerifyWithoutDoneLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['run_tests'], outputs: ['src/x.py'] },
       tools: [runTestsTool],
@@ -3813,7 +5113,7 @@ describe('StepExecutor system prompt assembly', () => {
     const events: string[] = [];
     let permissionCallId: string | undefined;
     let firstStartedCallId: string | undefined;
-    const exec = new StepExecutor({ llm: new CapturingLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new CapturingLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: baseStep,
       tools: [writeFileTool],
@@ -3855,7 +5155,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new DeniedVariantsLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 10 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 })).run({
       step: baseStep,
       tools: [writeFileTool],
       ctx: {
@@ -3887,7 +5187,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 0\n');
     const llm = new EndlessMutationLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 1 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 })).run({
       step: baseStep,
       tools: [writeFileTool],
       ctx,
@@ -3913,7 +5213,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/source.py', 'value = 1\n');
     const llm = new ReadLoopLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 10 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 }));
     const r = await exec.run({ step: baseStep, tools: [readFileTool], ctx });
     expect(r.success).toBe(false);
     expect(r.error).toContain('repeated read-only/probe actions without progress');
@@ -3933,11 +5233,12 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new EmptyTurnLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 10 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 }));
     const result = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
 
     expect(result.success).toBe(false);
     expect(result.error).toContain('invalid no-progress output');
+    expect(result.failure).toMatchObject({ code: 'agent_execution_stalled', details: { stallKind: 'no-progress' } });
     expect(result.error).toContain('missing outputs: src/x.py');
     expect(llm.calls).toBe(2);
     expect(llm.sawWarning).toBe(true);
@@ -3955,7 +5256,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new FocusedEmptyTurnLLM();
-    await new StepExecutor({ llm, maxRounds: 10 }).run({
+    await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 })).run({
       step: { ...baseStep, outputs: ['src/first.py', 'src/second.py'] },
       tools: [writeFileTool],
       ctx,
@@ -3983,7 +5284,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'value = 1\n');
     const llm = new SettledEmptyTurnLLM();
-    await new StepExecutor({ llm, maxRounds: 10 }).run({
+    await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 })).run({
       step: baseStep,
       tools: [writeFileTool],
       ctx,
@@ -4034,7 +5335,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new ProviderValidatedQualityLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 5 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 5 }));
     const result = await exec.run({
       step: {
         ...baseStep,
@@ -4078,7 +5379,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new InvalidCompletionLoopLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 10 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 }));
     const result = await exec.run({
       step: {
         ...baseStep,
@@ -4100,6 +5401,7 @@ describe('StepExecutor system prompt assembly', () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain('invalid completion loop');
+    expect(result.failure).toMatchObject({ code: 'agent_execution_stalled', details: { stallKind: 'invalid-completion-loop' } });
     expect(result.error).toContain('qualityAssessment');
     expect(llm.calls).toBe(2);
     expect(llm.sawQualityFeedback).toBe(true);
@@ -4126,7 +5428,7 @@ describe('StepExecutor system prompt assembly', () => {
               mode: 'router',
               retryable: true,
               switchProvider: true,
-              details: { role: 'Debugger', failures: ['a/b: …'], contentRejectedOnly: true },
+              details: { role: 'repair.debug', failures: ['a/b: …'], contentRejectedOnly: true },
             },
           );
         }
@@ -4139,7 +5441,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new ContentRefusedThenValidLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 10 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 })).run({
       step: baseStep,
       tools: [writeFileTool],
       ctx,
@@ -4148,6 +5450,44 @@ describe('StepExecutor system prompt assembly', () => {
     expect(llm.calls).toBe(2);
     expect(result.success).toBe(true);
     expect(llm.feedback).toContain('previous provider output was rejected');
+  });
+
+  // A reply cut off at the provider's length limit came back only as "did not satisfy its
+  // complete-output protocol", so the model resent the same oversized turn until the attempt failed.
+  it.each([
+    { name: 'says the reply was cut off when every provider refused a truncated reply', hint: 'response-truncated' as const },
+    { name: 'gives the generic refusal in the prompt language when the refusal carries no hint', hint: undefined },
+  ])('$name', async ({ hint }) => {
+    const message = 'all LLM providers failed for role python-developer: a/b: ' +
+      'Execution response did not satisfy its complete-output protocol.';
+    class RefusedThenValidLLM implements LLMClient {
+      readonly name = 'refused-then-valid';
+      calls = 0;
+      feedback = '';
+      async chat(messages: ChatMessage[]): Promise<string> {
+        if (++this.calls === 1) {
+          throw new LLMRequestError(message, { code: 'all_providers_failed', mode: 'router', retryable: true, switchProvider: true,
+            details: { role: 'python-developer', failures: ['a/b: …'], contentRejectedOnly: true } },
+          { cause: new ResponseValidationRejection('protocol', new Error('Execution response did not satisfy its complete-output protocol.'), hint) });
+        }
+        this.feedback = messages.at(-1)?.content ?? '';
+        return JSON.stringify({ thoughts: 'write the output',
+          actions: [{ tool: 'write_file', args: { path: 'src/x.py', content: 'x = 2\n' } }], done: true });
+      }
+    }
+    setLocale('zh');
+    try {
+      const llm = new RefusedThenValidLLM();
+      const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 })).run({
+        step: baseStep, tools: [writeFileTool], ctx,
+      });
+      expect(result.success).toBe(true);
+      expect(llm.feedback).toBe(hint
+        ? tFor('zh').llm.responseTruncatedGuidance
+        : tFor('zh').prompts.executorFeedbackText.providerOutputRejected(message));
+    } finally {
+      setLocale('en');
+    }
   });
 
   it('extends once when a successful mutation is followed by one inspection before verification', async () => {
@@ -4178,7 +5518,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new WriteInspectVerifyLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const result = await exec.run({
       step: { ...baseStep, tools: ['write_file', 'read_file', 'run_tests'] },
       tools: [writeFileTool, readFileTool, runTestsTool],
@@ -4222,12 +5562,14 @@ describe('StepExecutor system prompt assembly', () => {
       acceptance: 'both files exist',
     };
     const llm = new StalledWritesLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 10 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 }));
     const r = await exec.run({ step, tools: [writeFileTool], ctx });
 
     expect(r.success).toBe(false);
     expect(r.error).toContain('write/progress actions did not reduce missing outputs');
     expect(r.error).toContain('src/b.py');
+    // Not a stall: the Step-failure route is unchanged, and the outputs still owed are a typed fact.
+    expect(r.failure).toMatchObject({ code: 'unclassified_execution_failure', details: { missingOutputs: ['src/b.py'] } });
     expect(llm.calls).toBe(4);
     expect(llm.sawOutputWarning).toBe(true);
   });
@@ -4257,7 +5599,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/source.py', 'TOKEN = "visible-to-debugger"\n');
     const llm = new ReadThenRepairLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({ step: baseStep, tools: [readFileTool, writeFileTool], ctx });
     expect(r.success).toBe(true);
     expect(llm.sawFileContent).toBe(true);
@@ -4287,7 +5629,7 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/source.py', 'value = 1\n');
     const llm = new ReadTwiceThenWriteLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 3 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 }));
     const r = await exec.run({ step: baseStep, tools: [readFileTool, writeFileTool], ctx });
     expect(r.success).toBe(true);
     expect(llm.sawWarning).toBe(true);
@@ -4314,20 +5656,22 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/source.py', 'value = 1\n');
     const llm = new RecoveryReadLoopLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 10 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 10 }));
     const r = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool],
       ctx,
       debugContext: {
-        reason: 'repeated read-only/probe actions without progress for 3 rounds',
+        reason: 'The previous repair attempt produced newer failure evidence.',
+        previousFailure: { code: 'agent_execution_stalled', stallKind: 'read-only-loop' },
         failureLog: 'previous attempt only read files and made no repair',
         repairRequired: true,
       },
     });
     expect(r.success).toBe(false);
     expect(r.error).toContain('read-only recovery mode repeated probe actions');
+    expect(r.failure).toMatchObject({ code: 'agent_execution_stalled', details: { stallKind: 'read-only-recovery-loop' } });
     expect(llm.calls).toBe(2);
     expect(llm.sawRecoveryWarning).toBe(true);
   });
@@ -4363,10 +5707,10 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new MultiFileRecoveryLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const result = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx,
       debugContext: {
@@ -4432,10 +5776,10 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new SequentialMultiFileRecoveryLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 3 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 }));
     const result = await exec.run({
       step: { ...baseStep, tools: ['read_file', 'write_file'] },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx,
       debugContext: {
@@ -4482,15 +5826,16 @@ describe('StepExecutor system prompt assembly', () => {
     for (let index = 0; index < 9; index++) {
       await ws.writeFile(`src/probe-${index}.py`, `value = ${index}\n`);
     }
-    const exec = new StepExecutor({ llm: new BoundedRecoveryLLM(), maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new BoundedRecoveryLLM(), maxRounds: 2 }));
     const result = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx,
       debugContext: {
         bugTicketId: 'BUG-BOUNDED',
-        reason: 'repeated read-only/probe actions without progress for 3 rounds',
+        reason: 'The previous repair attempt produced newer failure evidence.',
+        previousFailure: { code: 'agent_execution_stalled', stallKind: 'read-only-loop' },
         failureLog: 'previous attempt inspected the whole workspace without creating src/x.py',
         repairRequired: true,
       },
@@ -4518,8 +5863,14 @@ describe('StepExecutor system prompt assembly', () => {
           return readOnly;
         }
         expect(options?.validate).toBeTypeOf('function');
-        expect(() => options!.validate!('{')).toThrow(/empty or unparseable JSON/u);
-        expect(() => options!.validate!('{ "thoughts": "')).toThrow(/empty or unparseable JSON/u);
+        for (const incomplete of ['{', '{ "thoughts": "']) {
+          let failure: unknown;
+          try { options!.validate!(incomplete); } catch (error) { failure = error; }
+          expect(failure).toBeInstanceOf(ExecutionTurnProtocolError);
+          expect(failure).toMatchObject({ code: 'execution_turn_protocol_invalid', output: incomplete,
+            diagnostic: { code: 'unexpected_end' } });
+        }
+        expect(() => options!.validate!('{}')).toThrow(/empty or unparseable JSON/u);
         expect(() =>
           options!.validate!(
             JSON.stringify({
@@ -4558,14 +5909,15 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/source.py', 'value = 1\n');
     const llm = new RecoveryValidationLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({
       step: { ...baseStep, outputs: ['src/source.py'] },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx,
       debugContext: {
-        reason: 'read-only recovery mode repeated probe actions for 2 rounds',
+        reason: 'The previous repair attempt produced newer failure evidence.',
+        previousFailure: { code: 'agent_execution_stalled', stallKind: 'read-only-recovery-loop' },
         failureLog: 'previous attempt only read files and made no repair',
         repairRequired: true,
       },
@@ -4650,10 +6002,10 @@ describe('StepExecutor system prompt assembly', () => {
     };
     await ws.writeFile('src/x.py', 'export const stale = 1;\n');
     const llm = new CompilerRepairLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 4 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 4 }));
     const result = await exec.run({
       step: { ...baseStep, tools: ['run_program', 'read_file', 'write_file'] },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [runProgram, readFileTool, writeFileTool],
       ctx,
       debugContext: {
@@ -4675,7 +6027,7 @@ describe('StepExecutor system prompt assembly', () => {
       calls = 0;
       async chat(): Promise<string> {
         this.calls++;
-        throw new Error(
+        throw new ExecutionTurnContractViolation('debugger-repeated-probe',
           'all LLM providers failed for role Debugger: ' +
           'openrouter_deepseek_flash/openai:deepseek/deepseek-v4-flash: ' +
           'low-quality Debugger response: read-only/probe actions in read-only recovery mode; ' +
@@ -4683,14 +6035,15 @@ describe('StepExecutor system prompt assembly', () => {
         );
       }
     }
-    const exec = new StepExecutor({ llm: new LowQualityRejectedLLM(), maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new LowQualityRejectedLLM(), maxRounds: 2 }));
     const r = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx,
       debugContext: {
-        reason: 'read-only recovery mode repeated probe actions for 2 rounds',
+        reason: 'The previous repair attempt produced newer failure evidence.',
+        previousFailure: { code: 'agent_execution_stalled', stallKind: 'read-only-recovery-loop' },
         failureLog: 'previous retry only read tests/unit_s005.test.ts',
         repairRequired: true,
       },
@@ -4700,6 +6053,89 @@ describe('StepExecutor system prompt assembly', () => {
     expect(r.error).toContain('low-quality Debugger response');
     expect(r.rounds).toBe(2);
     expect(r.metrics.repeatedTurns).toBe(2);
+  });
+
+  // Option A: the executor hands a turn's writes over at once, so writes to one test are judged as one
+  // change, and then follows each write's own answer.
+  it('asks the contract basis gate once per turn, and writes only what it allowed', async () => {
+    const asked: Array<Array<string | undefined>> = [];
+    const gate: ContractBasisGate = { checkTurn: async (proposals) => {
+      asked.push(proposals.map((proposal) => proposal?.targets.join(',')));
+      return proposals.map((proposal) => proposal?.targets.includes('tests/refused.py') ? { error: 'Refused.' } : undefined);
+    } };
+    let turns = 0;
+    const llm: LLMClient = { name: 'two-writes', chat: async () => JSON.stringify(turns++ === 0
+      ? { thoughts: 'write both', actions: [
+        { tool: 'read_file', args: { path: 'src/x.py' } },
+        { tool: 'write_file', args: { path: 'tests/refused.py', content: 'refused\n' } },
+        { tool: 'write_file', args: { path: 'src/allowed.py', content: 'allowed\n' } }], done: false }
+      : { thoughts: 'stop', actions: [], done: true }) };
+    await ws.writeFile('src/x.py', 'x = 1\n');
+    await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 })).run({
+      step: { ...baseStep, tools: ['read_file', 'write_file'], outputs: ['src/allowed.py'] }, tools: [readFileTool, writeFileTool],
+      ctx: { ...ctx, allowedWrites: ['tests/refused.py', 'src/allowed.py', 'src/x.py'], contractBasisGate: gate },
+    });
+    expect(asked[0]).toEqual([undefined, 'tests/refused.py', 'src/allowed.py']);
+    expect(await ws.exists('tests/refused.py')).toBe(false);
+    expect(await ws.readFile('src/allowed.py')).toBe('allowed\n');
+  });
+
+  // A live repair spent its reads, then had a basis refused with "read the document and quote it word
+  // for word". The next read was rejected as one probe too many, so it could only quote from memory,
+  // and the same refusal came back until the attempt ran out of rounds.
+  describe('after a refused contract basis', () => {
+    const document = 'docs/iterations/P2/02-high-level-design.md';
+    const refused: ContractBasisGate = { checkTurn: async (proposals) => proposals.map((proposal) => proposal && { error: 'Quote the clause word for word.' }) };
+    const write = { tool: 'write_file', args: { path: 'tests/test_old.py', content: 'x = 1\n',
+      contractBasis: { reason: 'stale', document, quote: 'from memory' } } };
+    const script = (turns: Array<{ actions: unknown[]; done: boolean }>) => {
+      const refusals: string[] = [];
+      const llm: LLMClient = { name: 'basis-reader', chat: async (_messages, options) => {
+        const text = JSON.stringify({ thoughts: 'next', bugResolutionPlan: 'Quote the clause.', ...(turns.shift() ?? { actions: [], done: true }) });
+        try {
+          await options?.validate?.(text);
+        } catch (error) {
+          refusals.push((error as { reason?: string }).reason ?? (error as Error).message);
+          return JSON.stringify({ thoughts: 'stop', bugResolutionPlan: 'Quote the clause.', actions: [], done: true });
+        }
+        return text;
+      } };
+      return { llm, refusals };
+    };
+    const run = async (llm: LLMClient) => {
+      await ws.writeFile('src/x.py', 'x = 1\n');
+      await ws.writeFile('tests/test_old.py', 'x = 0\n');
+      await ws.writeFile(document, 'The clause.\n');
+      await ws.writeFile('docs/other.md', 'Not citable.\n');
+      return new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 6 })).run({
+        step: { ...baseStep, tools: ['read_file', 'write_file'] }, work: 'repair.debug', tools: [readFileTool, writeFileTool],
+        ctx: { ...ctx, allowedWrites: ['tests/test_old.py', 'src/x.py'], inheritedTestAssets: ['tests/test_old.py'],
+          contractBasisDocuments: [document], contractBasisGate: refused },
+        debugContext: { reason: 'tests failed', failureLog: 'src/x.py(1,1): error', repairRequired: true },
+      });
+    };
+    const spentProbes = { actions: [{ tool: 'read_file', args: { path: 'src/x.py' } }], done: false };
+
+    it('lets the Step read a document it may cite', async () => {
+      const { llm, refusals } = script([spentProbes, { actions: [write], done: false },
+        { actions: [{ tool: 'read_file', args: { path: document } }], done: false }]);
+      await run(llm);
+      expect(refusals).toEqual([]);
+    });
+
+    it('keeps refusing any other read', async () => {
+      const { llm, refusals } = script([spentProbes, { actions: [write], done: false },
+        { actions: [{ tool: 'read_file', args: { path: 'src/x.py' } }], done: false }]);
+      await run(llm);
+      expect(refusals).toEqual(['debugger-repeated-probe']);
+    });
+
+    it('allows one read for each refusal, not reads from then on', async () => {
+      const read = { actions: [{ tool: 'read_file', args: { path: document } }], done: false };
+      const { llm, refusals } = script([spentProbes, { actions: [write], done: false }, read, read]);
+      await run(llm);
+      expect(refusals).toEqual(['debugger-repeated-probe']);
+    });
   });
 
   it('retains tool feedback and recovers in the same attempt after one low-quality rejection', async () => {
@@ -4717,7 +6153,7 @@ describe('StepExecutor system prompt assembly', () => {
           });
         }
         if (this.calls === 2) {
-          throw new Error(
+          throw new ExecutionTurnContractViolation('debugger-repeated-probe',
             'low-quality Debugger response: read-only/probe actions in read-only recovery mode; ' +
             'produce a repair action, verification action, or concrete blocker instead',
           );
@@ -4739,10 +6175,10 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'export const stale = 1;\n');
     const llm = new RetainedContextLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 3 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 }));
     const result = await exec.run({
       step: { ...baseStep, tools: ['read_file', 'write_file'] },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx,
       debugContext: {
@@ -4781,16 +6217,17 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new StrictRecoveryLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const result = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx,
       debugContext: {
-        reason:
-          'low-quality Debugger response: read-only/probe actions in read-only recovery mode; ' +
-          'produce a repair action',
+        reason: 'The previous repair attempt produced newer failure evidence.',
+        previousFailure: {
+          code: 'agent_execution_stalled', stallKind: 'content-rejection', violationReason: 'debugger-repeated-probe',
+        },
         failureLog: 'src/x.py(1,1): error TS2339: Property api is missing',
         repairRequired: true,
       },
@@ -4830,14 +6267,14 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/source.py', 'value = 1\n');
     const llm = new MissingOutputRepairLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 3 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 3 }));
     const r = await exec.run({
       step: {
         ...baseStep,
         outputs: ['docs/05-unit-test.md'],
         tools: ['read_file', 'write_file'],
       },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx: { ...ctx, allowedWrites: ['docs/'] },
       debugContext: {
@@ -4867,26 +6304,92 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('docs/02-high-level-design.md', '# HLD\n');
     await ws.writeFile('docs/tests/module-test-plan.md', '# Module Test Plan\n');
-    const exec = new StepExecutor({ llm: new ConfirmOutputsLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new ConfirmOutputsLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: {
         ...baseStep,
         phase: 'HIGH_LEVEL_DESIGN',
-        role: 'Architect',
         tools: ['read_file', 'write_file'],
         outputs: ['docs/02-high-level-design.md', 'docs/tests/module-test-plan.md'],
       },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx: { ...ctx, allowedWrites: ['docs/'] },
       debugContext: {
-        reason: 'max rounds exceeded without satisfying outputs',
+        reason: 'The previous attempt stopped.',
+        missingOutputs: ['docs/02-high-level-design.md', 'docs/tests/module-test-plan.md'],
         failureLog:
           'previous Debugger retry wrote docs/02-high-level-design.md and docs/tests/module-test-plan.md but did not return done=true',
         repairRequired: true,
       },
     });
     expect(r.success).toBe(true);
+  });
+
+  // Output-completion recovery follows the typed fact. Wording that names missing outputs is not one.
+  it('does not accept output-completion recovery from failure wording alone', async () => {
+    class ConfirmOutputsLLM implements LLMClient {
+      readonly name = 'confirm-outputs';
+      async chat(): Promise<string> {
+        return JSON.stringify({ thoughts: 'all required outputs exist', actions: [], done: true });
+      }
+    }
+    await ws.writeFile('docs/02-high-level-design.md', '# HLD\n');
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new ConfirmOutputsLLM(), maxRounds: 1 }));
+    const r = await exec.run({
+      step: { ...baseStep, phase: 'HIGH_LEVEL_DESIGN', tools: ['read_file', 'write_file'],
+        outputs: ['docs/02-high-level-design.md'] },
+      work: 'repair.debug',
+      tools: [readFileTool, writeFileTool],
+      ctx: { ...ctx, allowedWrites: ['docs/'] },
+      debugContext: {
+        reason: 'max rounds exceeded without satisfying outputs; missing outputs: docs/02-high-level-design.md',
+        failureLog: 'outputs still missing: docs/02-high-level-design.md\noutputs 仍缺失：docs/02-high-level-design.md',
+        repairRequired: true,
+      },
+    });
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('DEBUG retry ended without repair evidence');
+  });
+
+  it.each([
+    ['the typed missing outputs', ['src/x.py'], 4],
+    ['failure wording alone', undefined, 6],
+  ] as const)('treats a Debugger retry as a direct repair from %s', async (_name, missingOutputs, reads) => {
+    class ProbeThenWriteLLM implements LLMClient {
+      readonly name = 'probe-then-write';
+      calls = 0;
+      async chat(): Promise<string> {
+        this.calls++;
+        if (this.calls === 1) {
+          return JSON.stringify({
+            thoughts: 'inspect every module first',
+            actions: [1, 2, 3, 4, 5, 6].map((n) => ({ tool: 'read_file', args: { path: `src/m${n}.py` } })),
+            done: false,
+          });
+        }
+        return JSON.stringify({
+          thoughts: 'repair', actions: [{ tool: 'write_file', args: { path: 'src/x.py', content: 'x = 2\n' } }], done: true,
+        });
+      }
+    }
+    await ws.writeFile('src/x.py', 'x = 1\n');
+    for (const n of [1, 2, 3, 4, 5, 6]) await ws.writeFile(`src/m${n}.py`, `m = ${n}\n`);
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new ProbeThenWriteLLM(), maxRounds: 3 }));
+    const r = await exec.run({
+      step: baseStep,
+      work: 'repair.debug',
+      tools: [readFileTool, writeFileTool],
+      ctx,
+      debugContext: {
+        reason: 'max rounds exceeded without satisfying outputs; missing outputs: src/x.py',
+        failureLog: 'outputs still missing: src/x.py',
+        ...(missingOutputs ? { missingOutputs } : {}),
+        repairRequired: true,
+      },
+    });
+    expect(r.success).toBe(true);
+    expect(r.toolCalls.filter((call) => call.tool === 'read_file')).toHaveLength(reads);
   });
 
   it('allows output-completion recovery despite untargeted malformed write noise', async () => {
@@ -4902,15 +6405,16 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
-    const exec = new StepExecutor({ llm: new NoisyCompletionLLM(), maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new NoisyCompletionLLM(), maxRounds: 1 }));
     const r = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [writeFileTool],
       ctx,
       debugContext: {
         bugTicketId: 'BUG-1',
-        reason: 'max rounds exceeded without satisfying outputs',
+        reason: 'The previous attempt stopped.',
+        missingOutputs: ['src/x.py'],
         failureLog: 'previous Debugger retry wrote src/x.py but did not return done=true',
         repairRequired: true,
       },
@@ -4918,6 +6422,41 @@ describe('StepExecutor system prompt assembly', () => {
 
     expect(r.success).toBe(true);
     expect(r.toolCalls.find((call) => call.tool === 'write_file' && !call.ok)?.error).toContain('path must be a non-empty string');
+  });
+
+  // Above, the argument check rejects the call before it runs, so nothing is left unresolved. A tool
+  // whose declared arguments do not cover the path reaches the tool, which then refuses it itself:
+  // that failure stays unresolved, and only its code says it targeted nothing.
+  it('allows output-completion recovery past a pathless write the tool itself refused', async () => {
+    class ToolRefusedWriteLLM implements LLMClient {
+      readonly name = 'tool-refused-write';
+      async chat(): Promise<string> {
+        return JSON.stringify({
+          thoughts: 'the preserved retry already created the required output, but I emitted a write without a path',
+          bugResolutionPlan: 'The prior debug attempt created the missing output; verify output presence and ignore the pathless write.',
+          actions: [{ tool: 'write_file', args: { content: 'x = 2\n' } }],
+          done: false,
+        });
+      }
+    }
+    const looseWrite: Tool = { ...writeFileTool, argsSchema: {} } as Tool;
+    await ws.writeFile('src/x.py', 'x = 1\n');
+    const r = await new StepExecutor(withFixtureExecutionRequest({ llm: new ToolRefusedWriteLLM(), maxRounds: 1 })).run({
+      step: baseStep,
+      work: 'repair.debug',
+      tools: [looseWrite],
+      ctx,
+      debugContext: {
+        bugTicketId: 'BUG-1',
+        reason: 'The previous attempt stopped.',
+        missingOutputs: ['src/x.py'],
+        failureLog: 'previous Debugger retry wrote src/x.py but did not return done=true',
+        repairRequired: true,
+      },
+    });
+
+    expect(r.toolCalls).toContainEqual(expect.objectContaining({ tool: 'write_file', ok: false, code: 'path_argument_missing' }));
+    expect(r.success).toBe(true);
   });
 
   it('does not accept DEBUG completion until repair or verification evidence exists', async () => {
@@ -4944,10 +6483,10 @@ describe('StepExecutor system prompt assembly', () => {
     }
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new DebugReadThenWriteLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({
       step: baseStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [readFileTool, writeFileTool],
       ctx,
       debugContext: {
@@ -5030,15 +6569,15 @@ describe('StepExecutor system prompt assembly', () => {
     };
     await ws.writeFile('src/x.ts', 'export const x = 1;\n');
     const llm = new VerifiedExistingDependencyLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const result = await exec.run({
       step: {
         ...baseStep,
         outputs: ['src/x.ts'],
         tools: ['add_dependency', 'run_program', 'run_tests'],
-        qualityGate: { metrics: {} },
+        qualityGate: { metrics: {}, tolerance: { metricShortfall: 0, maxFailedTests: 0, maxSkippedTests: 0, maxWarnings: 0 } },
       },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [addDependency, runProgram, runTests],
       ctx: {
         ...ctx,
@@ -5094,21 +6633,20 @@ describe('StepExecutor system prompt assembly', () => {
     const designStep: Step = {
       ...baseStep,
       phase: 'DETAILED_DESIGN',
-      role: 'Architect',
       tools: ['replace_in_file', 'write_file'],
       outputs: ['docs/03-detailed-design.md'],
     };
     const llm = new AdvisoryFailureThenWriteLLM();
-    const exec = new StepExecutor({
+    const exec = new StepExecutor(withFixtureExecutionRequest({
       llm,
       maxRounds: 1,
       advisoryFailureRules: [
         { tool: 'replace_in_file', errorIncludes: 'expected 1 occurrences of find, found 0' },
       ],
-    });
+    }));
     const r = await exec.run({
       step: designStep,
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [replaceMissTool, writeFileTool],
       ctx: { ...ctx, allowedWrites: ['docs/', 'tests/'] },
       debugContext: {
@@ -5144,22 +6682,13 @@ describe('StepExecutor system prompt assembly', () => {
         });
       }
     }
-    const replaceMissTool: Tool = {
-      name: 'replace_in_file',
-      description: 'fake replace miss',
-      argsSchema: {},
-      async run() {
-        return {
-          ok: false,
-          error: 'expected 5 occurrences of find, found 7 in src/x.py',
-        };
-      },
-    };
+    // The real tool, so the guidance follows the miss the tool reports rather than its wording.
+    await ws.writeFile('src/x.py', 'old = 1\nold = 2\n');
     const llm = new ReplaceMissThenPatchLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['replace_in_file', 'write_file'] },
-      tools: [replaceMissTool, writeFileTool],
+      tools: [replaceInFileTool, writeFileTool],
       ctx,
     });
 
@@ -5194,7 +6723,7 @@ describe('StepExecutor system prompt assembly', () => {
     };
     await ws.writeFile('src/source.py', 'value = 1\n');
     const llm = new ShorthandArgsLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['read_file', 'run_tests'], outputs: ['src/source.py'] },
       tools: [readFileTool, runTestsTool],
@@ -5231,7 +6760,7 @@ describe('StepExecutor system prompt assembly', () => {
       }
     }
     const llm = new LargeWriteThenInspectLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 2 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 2 }));
     const r = await exec.run({ step: baseStep, tools: [writeFileTool], ctx });
     expect(r.success).toBe(true);
     expect(llm.sawOmissionNote).toBe(false);
@@ -5263,10 +6792,10 @@ describe('StepExecutor system prompt assembly', () => {
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new CaptureDebugPromptLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 1 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 1 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['run_tests'], outputs: ['src/x.py'] },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [runTestsTool],
       ctx,
       contextSnippets: [
@@ -5323,10 +6852,10 @@ describe('StepExecutor system prompt assembly', () => {
     };
     await ws.writeFile('src/x.py', 'x = 1\n');
     const llm = new MultiRoundDebugLLM();
-    const exec = new StepExecutor({ llm, maxRounds: 5 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 5 }));
     const r = await exec.run({
       step: { ...baseStep, tools: ['inspect_state', 'run_tests'], outputs: ['src/x.py'] },
-      executionRole: 'Debugger',
+      work: 'repair.debug',
       tools: [inspectStateTool, runTestsTool],
       ctx,
       debugContext: {
@@ -5337,7 +6866,7 @@ describe('StepExecutor system prompt assembly', () => {
     });
 
     expect(r.success).toBe(true);
-    expect(llm.messageCounts).toEqual([2, 4, 6, 6, 6]);
+    expect(llm.messageCounts).toEqual([2, 4, 6, 7, 7]);
   });
 });
 
@@ -5347,67 +6876,45 @@ describe('glob outputs', () => {
     // pattern as a literal filename can never succeed, so the Step could not report completion no
     // matter what it wrote — and stopped for no progress instead.
     const step = { ...baseStep, outputs: ['tests/functional/**/*.test.ts'] };
-    expect((await verifyOutputs({ step, tools: [], ctx })).missing)
+    expect((await verifyOutputs({ step, ctx })).missing)
       .toEqual(['tests/functional/**/*.test.ts']);
 
     await ws.writeFile('tests/functional/cli-acceptance.test.ts', 'export const x = 1;\n');
-    expect((await verifyOutputs({ step, tools: [], ctx })).ok).toBe(true);
+    expect((await verifyOutputs({ step, ctx })).ok).toBe(true);
   });
 
   it('is not satisfied by a file that fails to match, or by an empty one', async () => {
     const step = { ...baseStep, outputs: ['tests/unit/*.test.ts'] };
     await ws.writeFile('tests/unit/notes.md', 'not a test\n');
     await ws.writeFile('tests/unit/deep/nested.test.ts', 'export const y = 1;\n');
-    expect((await verifyOutputs({ step, tools: [], ctx })).ok).toBe(false);
+    expect((await verifyOutputs({ step, ctx })).ok).toBe(false);
 
     // `*` does not cross a separator, so the nested file above must not count; a direct one does.
     await ws.writeFile('tests/unit/empty.test.ts', '   \n');
-    expect((await verifyOutputs({ step, tools: [], ctx })).ok).toBe(false);
+    expect((await verifyOutputs({ step, ctx })).ok).toBe(false);
     await ws.writeFile('tests/unit/real.test.ts', 'export const z = 1;\n');
-    expect((await verifyOutputs({ step, tools: [], ctx })).ok).toBe(true);
+    expect((await verifyOutputs({ step, ctx })).ok).toBe(true);
   });
 });
 
-describe('design-phase policy', () => {
-  const capture = async (phase: Step['phase']): Promise<string> => {
+describe('accepted contract changes in the framework message', () => {
+  it('shows contract revisions accepted after the project constraints were planned', async () => {
     const llm = new CapturingLLM();
-    await new StepExecutor({ llm, maxRounds: 1 })
-      .run({ step: { ...baseStep, phase, outputs: ['src/x.py'] }, tools: [writeFileTool], ctx });
-    return llm.lastSystem;
-  };
-
-  it('tells a design Step its paired tests are run elsewhere and fail by construction', async () => {
-    // Without this, REQUIREMENT_ANALYSIS runs the acceptance tests it just authored, reads their
-    // failure as a defect, and spends every attempt implementing product code owned by CODE.
-    for (const phase of ['REQUIREMENT_ANALYSIS', 'HIGH_LEVEL_DESIGN', 'DETAILED_DESIGN'] as const) {
-      const system = await capture(phase);
-      expect(system, phase).toContain('Design Step');
-      expect(system, phase).toContain('paired verification Step');
-      // Rule D tells the Step the deferral is expected; without this it reports that expectation as
-      // a quality gap, and the gate fails the Step for every gap it reports — punishing it for
-      // being accurate.
-      expect(system, phase).toContain('Do not record that deferral as a quality gap');
-    }
-  });
-
-  it('says nothing of the sort to an implementation or verification Step', async () => {
-    for (const phase of ['CODE', 'UNIT_TEST', 'FUNCTIONAL_TEST'] as const) {
-      expect(await capture(phase), phase).not.toContain('Design Step');
-    }
-  });
-
-  it('withdraws the rule in Debug, where repairing the design is the whole point', async () => {
-    // A Bug reaches a design Step only because its paired verification opened one. Telling that
-    // attempt not to repair failing assertions would suppress the repair it exists to make.
-    const llm = new CapturingLLM();
-    await new StepExecutor({ llm, maxRounds: 1 }).run({
-      step: { ...baseStep, phase: 'DETAILED_DESIGN', outputs: ['src/x.py'] },
-      tools: [writeFileTool],
-      ctx,
-      debugContext: { reason: 'integration gate failed', failureLog: 'contract mismatch' },
+    const options = withFixtureExecutionRequest({ llm, maxRounds: 1 });
+    const send = vi.spyOn(options.request, 'send');
+    await new StepExecutor(options).run({
+      step: { ...baseStep, phase: 'CODE', outputs: ['src/x.py'] }, tools: [writeFileTool], ctx,
+      globalPrompt: 'Read the news feed API.',
+      acceptedContractChanges: [{ source: fixtureAcceptedContractSource(), summary: 'Use the archive API', after: ['Read articles from the archive API.'] }],
     });
-    expect(llm.lastSystem).not.toContain('Design Step');
-    expect(llm.lastSystem).toContain('DEBUG mode');
+    expect(llm.lastSystem).toContain('Read the news feed API.');
+    expect(llm.lastSystem).toContain('Use the archive API');
+    expect(llm.lastSystem).toContain('Read articles from the archive API.');
+    expect(llm.lastSystem).toContain(JSON.stringify(fixtureAcceptedContractSource()));
+    expect(send.mock.calls[0]![0].payload.promptContext.acceptedContractChanges).toEqual([
+      { source: fixtureAcceptedContractSource(), summary: 'Use the archive API', after: ['Read articles from the archive API.'] },
+    ]);
+    expect(llm.lastSystem.indexOf('Use the archive API')).toBeGreaterThan(llm.lastSystem.indexOf('Read the news feed API.'));
   });
 });
 
@@ -5429,7 +6936,7 @@ describe('stale quality assessment feedback', () => {
 
   it('asks for a re-assessment instead of naming a field that does not exist', async () => {
     const { missingQualityAssessmentFields } = await import('../src/agents/execution/feedback_renderer.js');
-    const { normalizeQualityAssessment } = await import('../src/core/quality_gate.js');
+    const { normalizeQualityAssessment } = await import('../src/domain/quality/stage_quality.js');
     const complete = normalizeQualityAssessment({
       completion: 1, upstreamAlignment: 1, metrics: {}, evidence: ['docs written'],
     })!;
@@ -5448,7 +6955,7 @@ describe('stale quality assessment feedback', () => {
    */
   it('is not silenced by adding the field the old message named', async () => {
     const { missingQualityAssessmentFields } = await import('../src/agents/execution/feedback_renderer.js');
-    const { normalizeQualityAssessment } = await import('../src/core/quality_gate.js');
+    const { normalizeQualityAssessment } = await import('../src/domain/quality/stage_quality.js');
     const obedient = normalizeQualityAssessment({
       completion: 1, upstreamAlignment: 1, metrics: {}, evidence: ['docs written'],
       postToolEvidence: 'run_tests passed after the write',
@@ -5483,7 +6990,7 @@ describe('absent versus stale quality assessment', () => {
   // The staleness line still has to appear where it is the actual problem.
   it('still asks for one when an assessment exists but predates the tools', async () => {
     const { missingQualityAssessmentFields } = await import('../src/agents/execution/feedback_renderer.js');
-    const { normalizeQualityAssessment } = await import('../src/core/quality_gate.js');
+    const { normalizeQualityAssessment } = await import('../src/domain/quality/stage_quality.js');
     const complete = normalizeQualityAssessment({
       completion: 1, upstreamAlignment: 1, metrics: {}, evidence: ['written'],
     })!;
@@ -5513,7 +7020,7 @@ describe('repeat-verification ticket carries the owed outputs', () => {
   }
 
   it('names the declared outputs the Step still owes', async () => {
-    const exec = new StepExecutor({ llm: new RepeatingVerificationLLM(), maxRounds: 4 });
+    const exec = new StepExecutor(withFixtureExecutionRequest({ llm: new RepeatingVerificationLLM(), maxRounds: 4 }));
     const result = await exec.run({
       step: {
         ...baseStep,
@@ -5541,11 +7048,11 @@ describe('repeat-verification ticket carries the owed outputs', () => {
 });
 
 describe('debug prompt completion contract', () => {
-  it('states the completion evidence rule inside the DEBUG block', () => {
+  it('states the completion evidence rule in the repair Rules bound to a Bug', async () => {
     // The contract rejects done=true with actions=[] and no qualityAssessment, but the DEBUG block
     // never said so: a live run lost 36 Debugger turns across two models to that omission, each one
     // declaring the repair finished and being refused, so the Bug could never propagate.
-    const debugBlock = renderExecutionPromptPolicy({ debug: true, changeRequest: false });
+    const debugBlock = (await boundRuleBlock({ role: 'python-developer', work: 'repair.debug', stepWork: 'code.implement', language: 'python' })).content;
     expect(debugBlock).toMatch(/DEBUG mode/u);
     expect(debugBlock).toMatch(/done=true with actions=\[\] is rejected unless[\s\S]*qualityAssessment/u);
   });
@@ -5592,22 +7099,13 @@ describe('an affected artifact that is not there', () => {
       }
     }
 
-    const missingRead = {
-      name: 'read_file',
-      description: 'read',
-      argsSchema: { path: 'string' },
-      run: async () => ({
-        ok: false as const,
-        error: "read_file failed: ENOENT: no such file or directory, realpath 'output/briefing-2026-09-01.md'",
-      }),
-    };
-
     const llm = new OutOfScopeLLM();
-    const result = await new StepExecutor({ llm, maxRounds: 4 }).run({
+    const result = await new StepExecutor(withFixtureExecutionRequest({ llm, maxRounds: 4 })).run({
       step: { ...baseStep, outputs: [] },
-      tools: [missingRead as never],
+      // The real tool reading a path that is not there, as the live Step did.
+      tools: [readFileTool],
       ctx: { ...ctx, allowedWrites: [], stepId: baseStep.id },
-      changeRequest: {
+      changeRequest: executorChangeRequestFixture({
         id: 'CR-ABSENT', revision: 1, state: 'in_progress',
         sourceTicketIds: ['BUG-X'], description: 'Handle the briefing artifact.',
         triggerStepId: 'S006', sourceStepId: 'S004', targetStepId: 'S006', originFailures: [],
@@ -5616,7 +7114,7 @@ describe('an affected artifact that is not there', () => {
           before: [], after: ['handled'],
           affectedArtifacts: ['output/briefing-2026-09-01.md'],
         },
-      } as never,
+      }),
     });
 
     expect(result.success).toBe(true);

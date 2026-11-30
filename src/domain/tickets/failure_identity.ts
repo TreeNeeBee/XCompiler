@@ -47,6 +47,9 @@ export const BugVerificationRecordSchema = z.object({
   verificationStepId: ObjectIdSchema,
   verificationStepType: z.enum(STEP_TYPES),
   qualityAssessmentId: ObjectIdSchema,
+  reporterActorId: ObjectIdSchema.optional(),
+  acceptedChangeRequestIds: z.array(ObjectIdSchema).default([]),
+  phaseGateAssessmentId: ObjectIdSchema.optional(),
   executedTestSelectors: z.array(z.string().min(1)).default([]),
   recordedAt: z.string().datetime({ offset: true }),
 }).strict();
@@ -77,6 +80,11 @@ function canonicalStrings(
 function normalizeSelector(value: string): string {
   const normalized = normalizePath(value);
   return normalized.replace(/\bpytest-\d+\b/gu, 'pytest-<run>');
+}
+
+/** The test file a selector names. Pytest renders `file::suite::case`; Vitest/Jest `file > suite > case`. */
+export function testSelectorPath(value: string): string {
+  return normalizePath(value).split('::', 1)[0]!.split(/\s+>\s+/u, 1)[0]!;
 }
 
 function normalizePath(value: string): string {

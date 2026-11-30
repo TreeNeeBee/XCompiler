@@ -1,3 +1,9 @@
+import type { SkillOperationWindow } from './window.js';
+import type { ProviderResponseEvidence, RoutedResponseEvidence } from './response_evidence.js';
+import type { LLMRequestAuditBinding } from './request_binding.js';
+import type { AuditWriteLocation } from '../audit/scoped_persistence.js';
+import { z } from 'zod';
+
 export type ChatRole = 'system' | 'user' | 'assistant';
 
 export interface ChatMessage {
@@ -10,7 +16,40 @@ export interface LLMProviderWindow {
   switched: boolean;
 }
 
+const PoolIdentity = z.string().refine(value => value.trim().length > 0);
+/** The original pool policy and candidate set, captured before score/availability filtering. */
+export const ModelPoolBindingSchema = z.object({
+  modelPool: PoolIdentity, inheritFallbacks: z.boolean(),
+  allowedProviders: z.array(PoolIdentity).min(1)
+    .refine(providers => new Set(providers).size === providers.length, 'Provider names must be unique').readonly(),
+}).strict();
+export type ModelPoolBinding = Readonly<z.infer<typeof ModelPoolBindingSchema>>;
+
 export interface ChatOptions {
+  /** Stable identity supplied by the owning persisted request; retry/fallback retain it. */
+  logicalRequestId?: string;
+  /** Runtime-owned required-evidence ledger; never provider input or part of a replay key. */
+  requiredAuditLocation?: AuditWriteLocation;
+  /** Trusted final-send boundary; optional returned binding is audit-only and never sent to providers. */
+  beforeProviderRequest?: (request: {
+    logicalRequestId: string;
+    providerAttemptId: string;
+    provider: string;
+    model: string;
+    messages: readonly Readonly<ChatMessage>[];
+    contextWindowTokens: number;
+    maxTokens: number;
+  }) => void | LLMRequestAuditBinding | Promise<void | LLMRequestAuditBinding>;
+  /** Trusted Executor projection before final binding; Plugins cannot replace this channel. */
+  prepareProviderRequest?: (request: {
+    logicalRequestId: string; providerAttemptId: string; provider: string; model: string;
+    messages: readonly Readonly<ChatMessage>[]; contextWindowTokens: number;
+  }) => { messages: readonly Readonly<ChatMessage>[]; maxTokens: number; window: Readonly<SkillOperationWindow>;
+    reportCompression?: () => Promise<void> };
+  /** Transport evidence channel owned by Router; not a validation or permission hook. */
+  onProviderResponse?: (response: ProviderResponseEvidence) => void;
+  /** Final accepted provider candidate, after required evidence persistence. */
+  onResponse?: (response: RoutedResponseEvidence) => void;
   /** Cancels an in-flight provider request when the owning Runtime task is cancelled. */
   signal?: AbortSignal;
   temperature?: number;
@@ -44,6 +83,14 @@ export interface ChatOptions {
    * prompt 静默切换 provider。适用于 JSON 结构、计划契约和修复动作校验。
    */
   validate?: (text: string) => void;
+  /**
+   * Router-owned validation after transport has returned its output and producer facts.
+   * Never used as a stream-stop predicate; mutually exclusive with validate/streamStopWhen.
+   * Requires raw audit authority; the caller must assess missing/incomplete producer evidence.
+   * The Router awaits this callback. Only ResponseValidationRejection enters candidate regeneration;
+   * other errors propagate after required raw evidence, without retry or model scoring.
+   */
+  validateResponse?: (response: RoutedResponseEvidence) => void | Promise<void>;
   /**
    * Whether a provider response should increase its dynamic score.
    * Step/workflow executors should disable this and score quality through

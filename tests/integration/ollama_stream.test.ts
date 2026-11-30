@@ -144,21 +144,20 @@ describe('OllamaClient streaming', () => {
       res.write(JSON.stringify({ message: { role: 'assistant', content: '{"requirementDigest":"x",' } }) + '\n');
       res.write(JSON.stringify({ message: { role: 'assistant', content: '"globalPrompt":"","dependencies":[],' } }) + '\n');
       const steps = [
-        ['S001', 'REQUIREMENT_ANALYSIS', 'Planner', ['docs/01-requirement-analysis.md']],
-        ['S002', 'HIGH_LEVEL_DESIGN', 'Architect', ['docs/02-high-level-design.md']],
-        ['S003', 'DETAILED_DESIGN', 'Architect', ['docs/03-detailed-design.md']],
-        ['S004', 'CODE', 'Coder', ['src/main.py']],
-        ['S005', 'UNIT_TEST', 'Tester', ['docs/05-unit-test.md']],
-        ['S006', 'INTEGRATION_TEST', 'Tester', ['docs/06-integration-test.md']],
-        ['S007', 'MODULE_TEST', 'Tester', ['docs/07-module-test.md']],
-        ['S008', 'FUNCTIONAL_TEST', 'Tester', ['docs/08-functional-test.md']],
-      ].map(([id, phase, role, outputs], index) => ({
+        ['S001', 'REQUIREMENT_ANALYSIS', ['docs/01-requirement-analysis.md']],
+        ['S002', 'HIGH_LEVEL_DESIGN', ['docs/02-high-level-design.md']],
+        ['S003', 'DETAILED_DESIGN', ['docs/03-detailed-design.md']],
+        ['S004', 'CODE', ['src/main.py']],
+        ['S005', 'UNIT_TEST', ['docs/05-unit-test.md']],
+        ['S006', 'INTEGRATION_TEST', ['docs/06-integration-test.md']],
+        ['S007', 'MODULE_TEST', ['docs/07-module-test.md']],
+        ['S008', 'FUNCTIONAL_TEST', ['docs/08-functional-test.md']],
+      ].map(([id, phase, outputs], index) => ({
         id,
         title: String(phase),
         description: 'd',
         systemPrompt: 'p',
         phase,
-        role,
         tools: [],
         inputs: [],
         outputs,
@@ -254,6 +253,50 @@ describe('OllamaClient streaming', () => {
     } finally {
       stop = true;
       await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it.each([
+    { name: 'allows a 16-column Markdown separator', columns: 16, separatorCells: 16, accepts: true },
+    { name: 'allows a 44-column Markdown separator split into identical frames', columns: 44, separatorCells: 44, accepts: true },
+    { name: 'rejects an overlong Markdown separator', columns: 16, separatorCells: 17, accepts: false },
+  ])('streams Markdown separators through an Ollama write action ($name)', async ({ columns, separatorCells, accepts }) => {
+    const header = Array.from({ length: columns }, (_, index) => `Station ${index + 1}`).join(' | ');
+    const readings = Array.from({ length: columns }, (_, index) => String(index + 10)).join(' | ');
+    const notes = Array.from({ length: 40 }, (_, index) => `Observation ${index + 1} was recorded in the station log.`);
+    const separator = `|${' --- |'.repeat(separatorCells)}`;
+    const document = [...notes, '', `| ${header} |`, separator, `| ${readings} |`, '', 'Station observations complete.'].join('\n');
+    const payload = JSON.stringify({ actions: [{ tool: 'write_file', args: { path: 'stations.md', content: document } }], done: false });
+    const separatorStart = payload.indexOf(`\\n${separator}`) + 2;
+    const chunks = [
+      payload.slice(0, separatorStart - 1),
+      payload.slice(separatorStart - 1, separatorStart + 1),
+      ...Array<string>(separatorCells).fill(' --- |'),
+      payload.slice(separatorStart + separator.length),
+    ];
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      for (const content of chunks) {
+        res.write(`${JSON.stringify({ message: { role: 'assistant', content }, done: false })}\n`);
+      }
+      res.end(`${JSON.stringify({ done: true })}\n`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const client = new OllamaClient({ baseUrl: `http://127.0.0.1:${port}`, model: 'table-model', requestTimeoutMs: 5000 });
+      const received: string[] = [];
+      const response = client.chat([{ role: 'user', content: 'Write the station report.' }], {
+        responseFormat: 'json', onToken: (piece) => received.push(piece),
+      });
+      if (accepts) {
+        await expect(response).resolves.toBe(payload);
+      } else {
+        await expect(response).rejects.toThrow(/token loop/u);
+        expect(received.join('')).not.toContain('Station observations complete.');
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 

@@ -3,12 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { TestPhaseValidator } from '../src/application/execution/test_phase_validator.js';
-import type { Plan, Step } from '../src/core/plan.js';
+import type { Plan, Step } from '../src/domain/planning/execution_plan.js';
 import { Workspace } from '../src/workspace/workspace.js';
 import {
   verificationSupplementRoot,
   verificationSupplementUpwardPrefix,
-} from '../src/core/test_assets.js';
+} from '../src/domain/quality/test_assets.js';
 
 /** Hybrid ownership: S1-S4 author baselines; S5-S8 may add isolated risk supplements and run all. */
 describe('external boundary contract per V-model level', () => {
@@ -103,7 +103,7 @@ describe('external boundary contract per V-model level', () => {
 
   it('lets the source phase capture fixtures while keeping verification read-only', async () => {
     const { computeStepAllowedWrites } = await import('../src/application/execution/execution_context.js');
-    const { pairedTestAssetPaths } = await import('../src/core/test_assets.js');
+    const { pairedTestAssetPaths } = await import('../src/domain/quality/test_assets.js');
     const plan = networkPlan('UNIT_TEST', 'tests/unit/upstream.test.ts');
     const unit = plan.steps.find((candidate) => candidate.phase === 'UNIT_TEST')!;
 
@@ -205,7 +205,6 @@ function stepFor(phase: Step['phase']): Step {
     title: phase,
     description: phase,
     systemPrompt: `Validate the paired ${phase} assets.`,
-    role: 'Tester',
     tools: ['run_tests'],
     inputs: [],
     outputs: [],
@@ -223,7 +222,6 @@ function networkPlan(phase: Step['phase'], testPath: string): Plan {
     title: 'Implement the upstream clients',
     description: 'Implement the upstream clients.',
     systemPrompt: 'Implement the declared modules.',
-    role: 'Coder',
     tools: ['write_file'],
     inputs: [],
     outputs: ['src/upstream/primary.ts', ...(phase === 'UNIT_TEST' ? [testPath] : [])],
@@ -256,7 +254,6 @@ function networkPlan(phase: Step['phase'], testPath: string): Plan {
         ...code,
         id: 'S001',
         phase: 'REQUIREMENT_ANALYSIS' as const,
-        role: 'Planner',
         outputs: ['docs/01-requirement-analysis.md', testPath],
       }] : []),
       code,

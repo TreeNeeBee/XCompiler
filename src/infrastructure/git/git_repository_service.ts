@@ -1,6 +1,7 @@
+import type { ReleaseTag } from '../../application/project_management/phase_release_tag.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { isRuntimeArtifactPath } from '../../workspace/git.js';
+import { isRuntimeArtifactPath, restoreRuntimeIgnoreRules } from '../../workspace/git.js';
 import { simpleGit, type SimpleGit } from 'simple-git';
 import { MergeConflictError } from '../../application/workspace/git_port.js';
 import type { GitCommitRecord } from '../../application/workspace/git_port.js';
@@ -141,6 +142,19 @@ export class GitRepositoryService {
     return (await this.git.revparse(['HEAD'])).trim();
   }
 
+  /** Every tag, at the commit it names: an annotated tag is peeled to the commit it points at. */
+  async releaseTags(): Promise<ReleaseTag[]> {
+    const listing = await this.git.raw(['for-each-ref', 'refs/tags', '--format=%(refname:strip=2)%00%(*objectname)%00%(objectname)']);
+    return listing.split('\n').filter(Boolean).map((line) => {
+      const [name = '', peeled = '', object = ''] = line.split('\0');
+      return { name, revision: peeled || object };
+    });
+  }
+
+  async createAnnotatedTag(name: string, revision: string, message: string): Promise<void> {
+    await this.git.raw(['tag', '--annotate', name, revision, '--message', message]);
+  }
+
   async isClean(): Promise<boolean> {
     return (await this.git.status()).isClean();
   }
@@ -215,6 +229,12 @@ export class GitRepositoryService {
     return (await this.git.revparse([ref])).trim();
   }
 
+  /** The files a commit holds: what anyone checking it out receives, ignored and untracked paths excluded. */
+  async filesAt(revision: string): Promise<string[]> {
+    const raw = await this.git.raw(['-c', 'core.quotePath=false', 'ls-tree', '-r', '--name-only', '-z', revision]);
+    return raw.split('\0').filter((entry) => entry.length > 0);
+  }
+
   async readCommit(ref: string): Promise<GitCommitRecord> {
     const raw = await this.git.raw(['show', '-s', '--format=%H%n%P%n%B', ref]);
     const [revision = '', parents = '', ...message] = raw.replace(/\r\n/gu, '\n').split('\n');
@@ -229,11 +249,10 @@ export class GitRepositoryService {
   async mergeInto(root: string, source: string): Promise<string> {
     const worktree = simpleGit({ baseDir: root });
     try {
-      await worktree.raw(['merge', '--no-ff', '--no-edit', source]);
+      await runMerge(worktree, source, ['merge', '--no-ff', '--no-edit', source]);
     } catch (error) {
-      const status = await worktree.status().catch(() => undefined);
-      if (status && status.conflicted.length > 0) {
-        throw new MergeConflictError(source, status.conflicted, { cause: error });
+      if (error instanceof MergeConflictError) {
+        await worktree.raw(['merge', '--abort']).catch(() => undefined);
       }
       throw error;
     }
@@ -274,6 +293,7 @@ export class GitRepositoryService {
     // was therefore strictly worse than git: it added no protection and blocked merges git would
     // have made. A phase delivery gate runs the product to judge what it produces, so that evidence
     // is sitting untracked in the canonical copy by design, and the next merge refused because of it.
+    await restoreRuntimeIgnoreRules(this.git, this.cwd);
     const status = await this.git.status();
     // A runtime artifact is not work to lose. A product that rewrites its own output on every
     // delivery gate leaves that file modified in the canonical copy by design, and once an older
@@ -289,7 +309,7 @@ export class GitRepositoryService {
       );
     }
     try {
-      await this.git.raw(['merge', '--squash', input.sourceBranch]);
+      await runMerge(this.git, input.sourceBranch, ['merge', '--squash', input.sourceBranch]);
       await this.git.raw(['commit', '-m', input.message]);
     } catch (error) {
       try {
@@ -345,4 +365,31 @@ export function containerOwnershipRecord(state: {
 /** Resolves symlinks when the path exists, so paths seen from different worktrees compare equal. */
 async function canonicalPath(candidate: string): Promise<string> {
   return fs.realpath(candidate).catch(() => candidate);
+}
+
+/**
+ * Runs a merge command and reports unmerged paths as a conflict, however the command exited.
+ *
+ * simple-git treats a conflicted merge as success: git prints `CONFLICT` to stdout and leaves stderr
+ * empty, so `raw()` resolves. A gate candidate built that way is the target itself with conflict
+ * markers in its working copy, and the gate that passed on it judged a merge that never happened.
+ * The index is the authority on whether the merge completed.
+ */
+async function runMerge(git: SimpleGit, source: string, args: string[]): Promise<void> {
+  let failure: unknown;
+  let failed = false;
+  await git.raw(args).catch((error: unknown) => {
+    failure = error;
+    failed = true;
+  });
+  let conflicted: string[];
+  try {
+    conflicted = (await git.status()).conflicted;
+  } catch (statusError) {
+    throw failed ? failure : statusError;
+  }
+  if (conflicted.length > 0) {
+    throw new MergeConflictError(source, conflicted, failed ? { cause: failure } : undefined);
+  }
+  if (failed) throw failure;
 }

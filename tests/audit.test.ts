@@ -26,6 +26,29 @@ describe('AuditLogger jsonl flush', () => {
     expect(phaseEnd?.data.reason).toBe('pytest exit=1');
   });
 
+  it.each(['unscoped', 'scoped required'] as const)(
+    'starts a %s event on its own line after a crash left the final line unterminated', async (mode) => {
+      const root = await fs.realpath(tmp);
+      const stateRoot = path.join(root, '.xcompiler');
+      const audit = new AuditLogger({ root, stateRoot, command: 'xcompiler_test' });
+      await audit.start({ workspace: root });
+      const auditRoot = path.join(stateRoot, 'audit');
+      const jsonlPath = path.join(auditRoot, 'audit.jsonl');
+      const before = readFileSync(jsonlPath, 'utf8');
+      // A process that died mid-append leaves a partial record without its newline.
+      await fs.appendFile(jsonlPath, '{"partial":');
+      const emit = (message: string) => mode === 'unscoped'
+        ? audit.event('note', message, {})
+        : audit.event('note', message, {}, { persistence: 'required', location: { containerRoot: root, auditRoot } });
+      await emit('after the crash');
+      await emit('and the next one');
+      const lines = readFileSync(jsonlPath, 'utf8').slice(before.length).split('\n');
+      expect(lines).toEqual(['{"partial":', expect.any(String), expect.any(String), '']);
+      expect(lines.slice(1, 3).map((line) => (JSON.parse(line) as { message: string }).message))
+        .toEqual(['after the crash', 'and the next one']);
+    },
+  );
+
   it('serialises a burst of 50 awaited events in order', async () => {
     const audit = new AuditLogger({ root: tmp, command: 'xcompiler_test' });
     await audit.start();
@@ -120,5 +143,43 @@ describe('AuditLogger jsonl flush', () => {
     expect(markdown).not.toContain('do-not-store');
     expect(jsonl).toContain('status=401');
     expect(jsonl).toContain('upstream denied the request');
+  });
+
+  it('retains repeated evidence arrays while distinguishing a real cycle', async () => {
+    const audit = new AuditLogger({ root: tmp, command: 'evidence' });
+    const selectors = ['tests/original.py'];
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    await audit.event('note', 'replay', { requestedSelectors: selectors, executedArgs: selectors, cyclic });
+    const event = JSON.parse(readFileSync(path.join(tmp, 'audit', 'audit.jsonl'), 'utf8').trim());
+    expect(event.data).toEqual({ requestedSelectors: selectors, executedArgs: selectors, cyclic: { self: '[Circular]' } });
+  });
+
+  it('redacts secrets inside serialized JSON without changing safe formatting', async () => {
+    const audit = new AuditLogger({ root: tmp, command: 'evidence' });
+    const safe = '{ "evidence": "already protected", "result": 1 }';
+    await audit.event('note', 'JSON evidence', { safe, nested: JSON.stringify({ password: 'fixture-secret',
+      content: 'authorization=fixture-token' }) });
+    const bytes = readFileSync(path.join(tmp, 'audit', 'audit.jsonl'), 'utf8');
+    expect(bytes).not.toContain('fixture-secret');
+    expect(bytes).not.toContain('fixture-token');
+    const saved = JSON.parse(bytes.trim()).data;
+    expect(saved.safe).toBe(safe);
+    expect(JSON.parse(saved.nested)).toEqual({ password: '[REDACTED]', content: 'authorization=[REDACTED]' });
+  });
+
+  it('retains own JSON prototype-named keys while redacting their nested credentials', async () => {
+    const audit = new AuditLogger({ root: tmp, command: 'xcompiler_test' });
+    await audit.start();
+    const data = JSON.parse('{"__proto__":{"detail":"keep","password":"test-only-secret"},"constructor":{"prototype":"keep too"}}') as Record<string, unknown>;
+    await audit.event('note', 'retained raw JSON keys', data, { persistence: 'required' });
+    const jsonl = readFileSync(path.join(tmp, 'audit', 'audit.jsonl'), 'utf8');
+    const event = jsonl.trim().split('\n').map((line) => JSON.parse(line))
+      .find((value) => value.message === 'retained raw JSON keys');
+    expect(Object.hasOwn(event.data, '__proto__')).toBe(true);
+    expect(event.data.__proto__).toEqual({ detail: 'keep', password: '[REDACTED]' });
+    expect(event.data.constructor).toEqual({ prototype: 'keep too' });
+    expect(jsonl).not.toContain('test-only-secret');
+    expect(readFileSync(path.join(tmp, 'audit', 'process_log.md'), 'utf8')).toContain('__proto__');
   });
 });

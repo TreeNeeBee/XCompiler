@@ -1,10 +1,13 @@
-import { ArchitectureModuleSchema } from '../src/core/plan.js';
+import { calibrationText } from '../src/agents/calibration_text.js';
+import { ArchitectureModuleSchema } from '../src/domain/planning/execution_plan.js';
+import { phaseDeliveryGate } from '../src/domain/quality/delivery_gate.js';
 import { describe, it, expect } from 'vitest';
 import { buildPlan } from '../src/agents/planner.js';
-import { lintPlan } from '../src/core/lint.js';
-import { PlanSchema } from '../src/core/plan.js';
-import { renderPlanMarkdown } from '../src/core/render.js';
-import type { Step } from '../src/core/plan.js';
+import { lintPlan } from '../src/domain/planning/plan_lint.js';
+import { PlanSchema } from '../src/domain/planning/execution_plan.js';
+import { renderPlanMarkdown } from '../src/application/planning/plan_renderer.js';
+import type { Step } from '../src/domain/planning/execution_plan.js';
+import { boundRuleBlock } from './support/compiler_rules.js';
 
 const baseStep = (over: Partial<Step>): Step =>
   ({
@@ -14,7 +17,6 @@ const baseStep = (over: Partial<Step>): Step =>
     title: 't',
     description: 'd',
     systemPrompt: 'sp'.repeat(20),
-    role: 'Planner',
     tools: ['write_file'],
     inputs: [],
     outputs: ['docs/01-requirement-analysis.md'],
@@ -25,6 +27,37 @@ const baseStep = (over: Partial<Step>): Step =>
   }) as Step;
 
 describe('buildPlan — Step id 规整', () => {
+  it('preserves ownership of a scenario inspection script while assigning executable cases to the paired source', () => {
+    const inspector = 'tests/tools/read_artifact.py';
+    const testFile = 'tests/acceptance_cases.py';
+    const gate = phaseDeliveryGate('P1');
+    gate.scenarios = [{ name: 'Inspect report', description: 'Read report rows', operation: 'read',
+      environment: 'controlled', expected: 'The report has rows', inspect: [{ command: 'python', args: [inspector] }] }];
+    const plan = buildPlan({ requirementDigest: 'Render a report', globalPrompt: 'Render',
+      dependencies: [], implementationPhases: [{ id: 'P1', status: 'current', title: 'Core', objective: 'Render',
+        scope: ['report'], deliverables: ['report'], dependsOn: [], deliveryGate: gate }],
+      steps: [baseStep({}), baseStep({ id: 'S008', phase: 'FUNCTIONAL_TEST', dependsOn: ['S001'],
+        outputs: [testFile, inspector] })] });
+    const source = plan.steps.find(step => step.phase === 'REQUIREMENT_ANALYSIS')!;
+    const verifier = plan.steps.find(step => step.phase === 'FUNCTIONAL_TEST')!;
+    expect(source.outputs).toContain(testFile);
+    expect(source.outputs).not.toContain(inspector);
+    expect(verifier.outputs).toContain(inspector);
+    expect(verifier.inputs).toContain(testFile);
+    expect(lintPlan(plan).filter(issue => issue.message.includes(inspector))).toEqual([]);
+
+    verifier.outputs = verifier.outputs.filter(file => file !== inspector);
+    expect(lintPlan(plan)).toContainEqual(expect.objectContaining({
+      level: 'error', message: expect.stringContaining(`Phase inspector ${inspector}`),
+    }));
+    source.outputs.push(inspector);
+    verifier.subTasks = [{ id: 'write-inspector', title: 'Create inspector',
+      description: 'Write the inspection program.', outputs: [inspector] }];
+    expect(lintPlan(plan)).toContainEqual(expect.objectContaining({
+      stepId: verifier.id, message: expect.stringContaining(`belongs to Step ${source.id}`),
+    }));
+  });
+
   it("把 'id_S009' 这种异常 id 修成 'S009'，并同步更新 dependsOn 引用", () => {
     const draft = {
       requirementDigest: 'r',
@@ -79,7 +112,7 @@ describe('buildPlan — Step id 规整', () => {
       globalPrompt: 'g',
       dependencies: ['vitest'],
       steps: [
-        baseStep({ id: 'S001', phase: 'CODE', role: 'Coder', outputs: ['src/main.ts'] }),
+        baseStep({ id: 'S001', phase: 'CODE', outputs: ['src/main.ts'] }),
       ],
     };
     const plan = buildPlan(draft, { language: 'typescript' });
@@ -90,7 +123,7 @@ describe('buildPlan — Step id 规整', () => {
     expect(plan.steps[0]?.outputs).toContain('tests/unit_s001.test.ts');
   });
 
-  it('校准 TypeScript greenfield 的 package.json 与测试文件产物归属', () => {
+  it('校准 TypeScript greenfield 的 package.json 与测试文件产物归属', async () => {
     const draft = {
       requirementDigest: 'TypeScript CLI report tool',
       globalPrompt: 'Read configured sources, generate a markdown report, and expose a CLI.',
@@ -129,20 +162,19 @@ describe('buildPlan — Step id 规整', () => {
         },
       ],
       steps: [
-        baseStep({ id: 'S001', phase: 'REQUIREMENT_ANALYSIS', role: 'Planner', outputs: ['docs/01-requirement-analysis.md', 'docs/tests/functional-test-plan.md'] }),
-        baseStep({ id: 'S002', phase: 'HIGH_LEVEL_DESIGN', role: 'Architect', outputs: ['docs/02-high-level-design.md', 'docs/tests/module-test-plan.md'], dependsOn: ['S001'] }),
-        baseStep({ id: 'S003', phase: 'DETAILED_DESIGN', role: 'Architect', outputs: ['docs/03-detailed-design.md', 'docs/tests/integration-test-plan.md'], dependsOn: ['S002'] }),
+        baseStep({ id: 'S001', phase: 'REQUIREMENT_ANALYSIS', outputs: ['docs/01-requirement-analysis.md', 'docs/tests/functional-test-plan.md'] }),
+        baseStep({ id: 'S002', phase: 'HIGH_LEVEL_DESIGN', outputs: ['docs/02-high-level-design.md', 'docs/tests/module-test-plan.md'], dependsOn: ['S001'] }),
+        baseStep({ id: 'S003', phase: 'DETAILED_DESIGN', outputs: ['docs/03-detailed-design.md', 'docs/tests/integration-test-plan.md'], dependsOn: ['S002'] }),
         baseStep({
           id: 'S004',
           phase: 'CODE',
-          role: 'Coder',
           outputs: ['src/record-reader.ts', 'tests/record-reader.test.ts', 'docs/tests/unit-test-plan.md', 'package.json', 'tsconfig.json'],
           dependsOn: ['S003'],
         }),
-        baseStep({ id: 'S005', phase: 'UNIT_TEST', role: 'Tester', outputs: ['docs/05-unit-test.md'], dependsOn: ['S004'] }),
-        baseStep({ id: 'S006', phase: 'INTEGRATION_TEST', role: 'Tester', outputs: ['docs/06-integration-test.md', 'tests/integration/report-cli.test.ts'], dependsOn: ['S005'] }),
-        baseStep({ id: 'S007', phase: 'MODULE_TEST', role: 'Tester', outputs: ['docs/07-module-test.md', 'tests/record-reader.test.ts'], dependsOn: ['S006'] }),
-        baseStep({ id: 'S008', phase: 'FUNCTIONAL_TEST', role: 'Tester', outputs: ['README.md', 'docs/quickstart.md', 'docs/08-functional-test.md'], dependsOn: ['S007'] }),
+        baseStep({ id: 'S005', phase: 'UNIT_TEST', outputs: ['docs/05-unit-test.md'], dependsOn: ['S004'] }),
+        baseStep({ id: 'S006', phase: 'INTEGRATION_TEST', outputs: ['docs/06-integration-test.md', 'tests/integration/report-cli.test.ts'], dependsOn: ['S005'] }),
+        baseStep({ id: 'S007', phase: 'MODULE_TEST', outputs: ['docs/07-module-test.md', 'tests/record-reader.test.ts'], dependsOn: ['S006'] }),
+        baseStep({ id: 'S008', phase: 'FUNCTIONAL_TEST', outputs: ['README.md', 'docs/quickstart.md', 'docs/08-functional-test.md'], dependsOn: ['S007'] }),
       ],
     };
 
@@ -153,10 +185,14 @@ describe('buildPlan — Step id 规整', () => {
 
     expect(hld?.outputs).toContain('package.json');
     expect(hld?.outputs).toContain('tsconfig.json');
-    expect(hld?.systemPrompt).toContain('TypeScript runtime/test contract');
-    expect(hld?.systemPrompt).toContain('"test": "vitest run"');
-    expect(hld?.systemPrompt).toContain('`tsconfig.json`');
-    expect(hld?.systemPrompt).toContain('禁止新增或要求 `jest`');
+    // The runtime/test contract is the TypeScript RuleList (0x00001001) bound to every TS execution;
+    // the plan no longer copies it into each Step.
+    expect(hld?.systemPrompt).not.toContain('TypeScript runtime/test contract');
+    const contract = (await boundRuleBlock({ role: 'system-architect', work: 'design.high-level',
+      stepWork: 'design.high-level', language: 'typescript' }, 'zh')).content;
+    expect(contract).toContain('"test": "vitest run"');
+    expect(contract).toContain('`tsconfig.json`');
+    expect(contract).toContain('禁止新增或要求 `jest`');
     expect(code?.outputs).not.toContain('package.json');
     expect(code?.outputs).not.toContain('tsconfig.json');
     expect(code?.outputs).not.toContain('tests/record-reader.test.ts');
@@ -172,14 +208,14 @@ describe('buildPlan — Step id 规整', () => {
       globalPrompt: 'g',
       dependencies: ['pytest'],
       steps: [
-        baseStep({ id: 'S001', phase: 'REQUIREMENT_ANALYSIS', role: 'Planner', outputs: ['docs/01-requirement-analysis.md'] }),
-        baseStep({ id: 'S002', phase: 'HIGH_LEVEL_DESIGN', role: 'Architect', outputs: ['docs/02-high-level-design.md'], dependsOn: ['S001'] }),
-        baseStep({ id: 'S003', phase: 'DETAILED_DESIGN', role: 'Architect', outputs: ['docs/03-detailed-design.md'], dependsOn: ['S002'] }),
-        baseStep({ id: 'S004', phase: 'CODE', role: 'Coder', outputs: ['src/main.py'], dependsOn: [] }),
-        baseStep({ id: 'S005', phase: 'UNIT_TEST', role: 'Tester', outputs: ['tests/test_main.py'], dependsOn: ['S004'] }),
-        baseStep({ id: 'S006', phase: 'INTEGRATION_TEST', role: 'Tester', outputs: ['tests/test_integration.py'], dependsOn: ['S005'] }),
-        baseStep({ id: 'S007', phase: 'MODULE_TEST', role: 'Tester', outputs: ['tests/test_module.py'], dependsOn: ['S006'] }),
-        baseStep({ id: 'S008', phase: 'FUNCTIONAL_TEST', role: 'Tester', outputs: ['README.md'], dependsOn: ['S007'] }),
+        baseStep({ id: 'S001', phase: 'REQUIREMENT_ANALYSIS', outputs: ['docs/01-requirement-analysis.md'] }),
+        baseStep({ id: 'S002', phase: 'HIGH_LEVEL_DESIGN', outputs: ['docs/02-high-level-design.md'], dependsOn: ['S001'] }),
+        baseStep({ id: 'S003', phase: 'DETAILED_DESIGN', outputs: ['docs/03-detailed-design.md'], dependsOn: ['S002'] }),
+        baseStep({ id: 'S004', phase: 'CODE', outputs: ['src/main.py'], dependsOn: [] }),
+        baseStep({ id: 'S005', phase: 'UNIT_TEST', outputs: ['tests/test_main.py'], dependsOn: ['S004'] }),
+        baseStep({ id: 'S006', phase: 'INTEGRATION_TEST', outputs: ['tests/test_integration.py'], dependsOn: ['S005'] }),
+        baseStep({ id: 'S007', phase: 'MODULE_TEST', outputs: ['tests/test_module.py'], dependsOn: ['S006'] }),
+        baseStep({ id: 'S008', phase: 'FUNCTIONAL_TEST', outputs: ['README.md'], dependsOn: ['S007'] }),
       ],
     };
     const plan = buildPlan(draft);
@@ -192,7 +228,7 @@ describe('buildPlan — Step id 规整', () => {
       requirementDigest: 'Build a complex reporting platform. Phase 1 core import, Phase 2 dashboard.',
       globalPrompt: 'g',
       dependencies: ['pytest'],
-      steps: [baseStep({ id: 'S001', phase: 'CODE', role: 'Coder', outputs: ['src/main.py'] })],
+      steps: [baseStep({ id: 'S001', phase: 'CODE', outputs: ['src/main.py'] })],
     };
     const plan = buildPlan(draft);
     expect(plan.complexityAssessment?.splitRecommended).toBe(true);
@@ -252,15 +288,15 @@ describe('buildPlan — Step id 规整', () => {
         },
       ],
       steps: [
-        baseStep({ id: 'S001', phase: 'HIGH_LEVEL_DESIGN', role: 'Architect', outputs: ['docs/02-high-level-design.md'] }),
-        baseStep({ id: 'S002', phase: 'CODE', role: 'Coder', outputs: ['src/api.py'], dependsOn: ['S001'] }),
-        baseStep({ id: 'S003', phase: 'MODULE_TEST', role: 'Tester', outputs: ['tests/test_api.py'], dependsOn: ['S002'] }),
+        baseStep({ id: 'S001', phase: 'HIGH_LEVEL_DESIGN', outputs: ['docs/02-high-level-design.md'] }),
+        baseStep({ id: 'S002', phase: 'CODE', outputs: ['src/api.py'], dependsOn: ['S001'] }),
+        baseStep({ id: 'S003', phase: 'MODULE_TEST', outputs: ['tests/test_api.py'], dependsOn: ['S002'] }),
       ],
     };
     const plan = buildPlan(draft);
     expect(plan.steps[0]?.systemPrompt).toContain('M001 api');
-    expect(plan.steps[1]?.systemPrompt).toContain('本 CODE Step 仅实现架构模块');
-    expect(plan.steps[2]?.systemPrompt).toContain('本 MODULE_TEST Step 只检查并运行');
+    expect(plan.steps[1]?.systemPrompt).toContain(calibrationText('en').stepContracts.code);
+    expect(plan.steps[2]?.systemPrompt).toContain(calibrationText('en').stepContracts.moduleTest);
   });
 
   it('把误放在 architectureModules.dependencies 的外部包迁移到顶层 dependencies', () => {
@@ -287,9 +323,9 @@ describe('buildPlan — Step id 规整', () => {
         },
       ],
       steps: [
-        baseStep({ id: 'S001', phase: 'HIGH_LEVEL_DESIGN', role: 'Architect', outputs: ['docs/02-high-level-design.md'] }),
-        baseStep({ id: 'S002', phase: 'CODE', role: 'Coder', outputs: ['src/fetcher.ts', 'src/cli.ts'], dependsOn: ['S001'] }),
-        baseStep({ id: 'S003', phase: 'MODULE_TEST', role: 'Tester', outputs: ['tests/fetcher.test.ts', 'tests/cli.test.ts'], dependsOn: ['S002'] }),
+        baseStep({ id: 'S001', phase: 'HIGH_LEVEL_DESIGN', outputs: ['docs/02-high-level-design.md'] }),
+        baseStep({ id: 'S002', phase: 'CODE', outputs: ['src/fetcher.ts', 'src/cli.ts'], dependsOn: ['S001'] }),
+        baseStep({ id: 'S003', phase: 'MODULE_TEST', outputs: ['tests/fetcher.test.ts', 'tests/cli.test.ts'], dependsOn: ['S002'] }),
       ],
     };
 
@@ -316,9 +352,9 @@ describe('buildPlan — Step id 规整', () => {
         },
       ],
       steps: [
-        baseStep({ id: 'S001', phase: 'HIGH_LEVEL_DESIGN', role: 'Architect', outputs: ['docs/02-high-level-design.md'] }),
-        baseStep({ id: 'S002', phase: 'CODE', role: 'Coder', outputs: ['src/templates/brief.md.hbs'], dependsOn: ['S001'] }),
-        baseStep({ id: 'S003', phase: 'MODULE_TEST', role: 'Tester', outputs: ['tests/template.test.ts'], dependsOn: ['S002'] }),
+        baseStep({ id: 'S001', phase: 'HIGH_LEVEL_DESIGN', outputs: ['docs/02-high-level-design.md'] }),
+        baseStep({ id: 'S002', phase: 'CODE', outputs: ['src/templates/brief.md.hbs'], dependsOn: ['S001'] }),
+        baseStep({ id: 'S003', phase: 'MODULE_TEST', outputs: ['tests/template.test.ts'], dependsOn: ['S002'] }),
       ],
     }, { language: 'typescript' });
 
@@ -338,7 +374,6 @@ describe('buildPlan — Step id 规整', () => {
         baseStep({
           id: 'S001',
           phase: 'CODE',
-          role: 'Coder',
           outputs: ['src/main.py'],
           subTasks: [
             {

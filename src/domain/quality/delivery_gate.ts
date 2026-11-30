@@ -39,13 +39,36 @@ export const DeliveryGateScenarioSchema = z.object({
   operation: z.string().min(1),
   environment: z.enum(['controlled', 'record-replay', 'live']),
   expected: z.string().min(1),
+  /**
+   * Workspace files the scenario reads. Each is a declared output of a Step that runs before CODE or
+   * of the functional-test Step, so the gate can check they exist and say who owes a missing one.
+   */
+  inputs: z.array(z.string().min(1)).optional(),
   execution: z.object({
     command: z.string().min(1),
     args: z.array(z.string()).default([]),
+    /** The exit code the expectation requires, when it is not 0 (for example a partial-failure code). */
+    expectExitCode: z.number().int().min(0).max(255).optional(),
   }).strict().optional(),
+  /**
+   * Commands run after the scenario that print what the expectation checks, when the result itself
+   * cannot be read as text (a spreadsheet, an image, an archive). Their output is the judge's evidence.
+   */
+  inspect: z.array(z.object({
+    command: z.string().min(1),
+    args: z.array(z.string()).default([]),
+  }).strict()).optional(),
 }).strict();
 
 export type DeliveryGateScenario = z.infer<typeof DeliveryGateScenarioSchema>;
+
+/** A directly invoked project script. Its arguments may be data files or options. */
+export function inspectorSourcePath(command: { command: string; args: readonly string[] }): string | undefined {
+  const file = (['python', 'python3', 'node'].includes(command.command) ? command.args[0] :
+    command.command.includes('/') ? command.command : undefined)?.replace(/^\.\//u, '');
+  return file && !file.startsWith('-') && !file.includes('\\') && !file.includes(':') && !file.includes('\0') &&
+    file.split('/').every(part => part && part !== '.' && part !== '..' && part !== '.git') ? file : undefined;
+}
 
 export const DeliveryGateSceneSchema = z.object({
   scenario: DeliveryGateScenarioSchema,
@@ -55,6 +78,16 @@ export const DeliveryGateSceneSchema = z.object({
   timedOut: z.boolean(),
   stdoutTail: z.string().optional(),
   stderrTail: z.string().optional(),
+  /** What each declared inspect command printed after the scenario ran. */
+  inspections: z.array(z.object({
+    command: z.string().min(1),
+    exitCode: z.number().int(),
+    timedOut: z.boolean(),
+    stdoutTail: z.string().optional(),
+    stderrTail: z.string().optional(),
+    /** Stable project files named in the inspector arguments or declared scenario inputs. */
+    observedFiles: z.array(z.object({ path: z.string().min(1), digest: z.string().regex(/^sha256:[a-f0-9]{64}$/u) }).strict()).optional(),
+  }).strict()).optional(),
 }).strict();
 
 export type DeliveryGateScene = z.infer<typeof DeliveryGateSceneSchema>;
@@ -86,13 +119,38 @@ interface ScenarioOutcomeVerdictBase {
 }
 
 export type ScenarioOutcomeVerdict = ScenarioOutcomeVerdictBase & (
-  | { ok: true; ticketType?: never; target?: never }
+  | { ok: true; ticketType?: never; target?: never; unverifiable?: never; planConflict?: never }
   | {
       ok: false;
       /** Bug for an incorrect implementation; CR when an accepted capability/contract must change. */
       ticketType: ScenarioTicketType;
       /** V-model owner of the implementation repair or accepted contract change. */
       target: ScenarioRepairTarget;
+      unverifiable?: never;
+      planConflict?: never;
+    }
+  | {
+      ok: false;
+      /**
+       * The evidence cannot show part of the expectation. That is the scenario's declaration to fix —
+       * it gives the judge nothing to read — not a defect any Step could repair.
+       */
+      unverifiable: true;
+      ticketType?: never;
+      target?: never;
+      planConflict?: never;
+    }
+  | {
+      ok: false;
+      /**
+       * The Phase's frozen requirement fixes something differently from the confirmed plan. The plan
+       * outranks it, so requirement analysis brings it back before anything else is judged: whatever
+       * the run showed was built on the wrong contract. `reason` names the point, quoting both.
+       */
+      planConflict: true;
+      ticketType: 'change-request';
+      target: 'requirement-analysis';
+      unverifiable?: never;
     }
 );
 
@@ -157,7 +215,36 @@ export const DELIVERY_GATE_FINDING_TARGETS = [
   'high-level-design',
   'detailed-design',
   'code',
+  'unit-test',
+  'integration-test',
+  'module-test',
+  'functional-test',
 ] as const;
+export type DeliveryGateFindingTarget = typeof DELIVERY_GATE_FINDING_TARGETS[number];
+
+/**
+ * The Step type each absolute target names; `current-step` and `paired-source` are relative to the
+ * reporting Step. Every router reads this one table: three routers each spelled the mapping as a
+ * chain whose last branch was CODE, so a target added to the enum would have reached CODE silently.
+ */
+export const FINDING_TARGET_STEP_TYPE = {
+  'requirement-analysis': 'REQUIREMENT_ANALYSIS',
+  'high-level-design': 'HIGH_LEVEL_DESIGN',
+  'detailed-design': 'DETAILED_DESIGN',
+  code: 'CODE',
+  'unit-test': 'UNIT_TEST',
+  'integration-test': 'INTEGRATION_TEST',
+  'module-test': 'MODULE_TEST',
+  'functional-test': 'FUNCTIONAL_TEST',
+} as const satisfies Record<Exclude<DeliveryGateFindingTarget, 'current-step' | 'paired-source'>, string>;
+
+export type AbsoluteFindingTarget = keyof typeof FINDING_TARGET_STEP_TYPE;
+
+/** The absolute target naming a Step type. */
+export function findingTargetForStepType(type: (typeof FINDING_TARGET_STEP_TYPE)[AbsoluteFindingTarget]): AbsoluteFindingTarget {
+  return (Object.keys(FINDING_TARGET_STEP_TYPE) as AbsoluteFindingTarget[])
+    .find((target) => FINDING_TARGET_STEP_TYPE[target] === type)!;
+}
 
 /**
  * One independently actionable problem discovered by a gate.
@@ -227,7 +314,7 @@ export function baselineDeliveryGate(
       'Validate that every declared deliverable and paired baseline test asset exists, is complete, and is reviewable.',
       stage === 'CODE'
         ? 'Execute the paired unit baseline tests and require them to pass before delivery.'
-        : 'Execute the paired baseline tests when product code exists; defer execution only on the initial pre-CODE pass and record that deferral explicitly.',
+        : 'Follow the Runtime baseline execution policy. When execution is deferred, validate the paired test assets statically and record the deferral.',
     ],
     validationTypes: ['deliverable-validation', 'baseline-test'],
     baselineExecutionPolicy: stage === 'CODE' ? 'required' : 'defer-until-code',

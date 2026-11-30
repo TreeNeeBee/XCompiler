@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { getPromptLocale, setLocale, setPromptTranslation, tFor } from '../src/i18n/index.js';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -12,7 +13,8 @@ import {
   writeFileTool,
 } from '../src/tools/fs.js';
 import { applyPatchTool, parseUnifiedDiff } from '../src/tools/patch.js';
-import { runTestsTool } from '../src/tools/sandbox.js';
+import { replaceInFileTool } from '../src/tools/edit.js';
+import { runProgramTool, runTestsTool, unresolvedProductImportHint } from '../src/tools/sandbox.js';
 import { addDependencyTool } from '../src/tools/deps.js';
 import type { ToolContext } from '../src/tools/types.js';
 
@@ -206,14 +208,15 @@ describe('write_file tool', () => {
     ctx.writeChunkBytes = 16;
     const tooLarge = await writeFileTool.run({ path: 'src/big.py', content: 'x'.repeat(17) }, ctx);
     expect(tooLarge.ok).toBe(false);
-    expect(tooLarge.error).toContain('chunk limit 16B');
+    // The refusal names the measured size against the limit, in the prompt language the model reads.
+    expect(tooLarge.error).toBe(tFor(getPromptLocale()).tools.writeFile.chunkTooLarge(17, 16));
 
     const ok = await writeFileTool.run({ path: 'src/big.py', content: 'x'.repeat(16) }, ctx);
     expect(ok.ok).toBe(true);
 
     const appendTooLarge = await appendFileTool.run({ path: 'src/big.py', content: 'y'.repeat(17) }, ctx);
     expect(appendTooLarge.ok).toBe(false);
-    expect(appendTooLarge.error).toContain('chunk limit 16B');
+    expect(appendTooLarge.error).toBe(tFor(getPromptLocale()).tools.appendFile.chunkTooLarge(17, 16));
   });
 
   it('rejects malformed write args with a clear tool error instead of throwing', async () => {
@@ -379,6 +382,21 @@ describe('read_file & list_dir', () => {
     expect(write.ok).toBe(false);
     expect(write.error).toContain('outside the project directory');
     expect(await fs.readFile(outsideFile, 'utf8')).toBe('secret = True\n');
+  });
+
+  // A link whose target does not exist yet resolved nowhere, so the write passed the check and created
+  // that target wherever the link pointed.
+  it('refuses a write through a link whose target does not exist yet', async () => {
+    const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-outside-'));
+    const outsideFile = path.join(outsideDir, 'created.py');
+    await ws.ensure('src');
+    await fs.symlink(outsideFile, ws.abs('src/dangling.py'));
+
+    const write = await writeFileTool.run({ path: 'src/dangling.py', content: 'leak = True\n' }, ctx);
+
+    expect(write.ok).toBe(false);
+    expect(write.error).toContain('outside the project directory');
+    await expect(fs.stat(outsideFile)).rejects.toThrow();
   });
 });
 
@@ -634,6 +652,79 @@ describe('runTestsTool / runPythonTool summary', () => {
     });
   });
 
+  // A live P2 left an inherited supplement that could not be imported. pytest names such a file on an
+  // ERROR line, not FAILED, so the run reported no failing test, and the Step that owns the file was
+  // handed off before every attempt, never given the chance to repair it.
+  it('names a test file that cannot be collected among the failures', async () => {
+    const { runTestsTool } = await import('../src/tools/sandbox.js');
+    const file = 'tests/verification/p1/functional-test/s008/test_risks.py';
+    const fakeCtx: ToolContext = {
+      ws,
+      sandbox: {
+        async runTests() {
+          return { exitCode: 2, timedOut: false, stderr: '', stdout: [
+            'collected 29 items / 1 error', '',
+            `_ ERROR collecting ${file} _`,
+            `${file}:58: in <module>`,
+            '    SIGNAL_HEADER = P1_SIGNAL_HEADER + J1939_HEADER',
+            "E   NameError: name 'P1_SIGNAL_HEADER' is not defined",
+            '=========================== short test summary info ============================',
+            `ERROR ${file} - NameError: name 'P1_SIGNAL_HEADER' is not defined`,
+            '!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!',
+            '=============================== 1 error in 0.07s ===============================',
+          ].join('\n') };
+        },
+        async runProgram() { throw new Error('not used'); },
+        async installDeps() { throw new Error('not used'); },
+      } as never,
+      allowedWrites: [],
+      stepId: 'S008',
+      language: 'python',
+    };
+    const r = await runTestsTool.run({ args: [file] }, fakeCtx);
+    expect(r.ok).toBe(false);
+    expect(r.data).toMatchObject({ failedTests: [file] });
+  });
+
+  const runWith = async (language: 'python' | 'typescript', stdout: string) => {
+    const { runTestsTool } = await import('../src/tools/sandbox.js');
+    return runTestsTool.run({}, { ws, allowedWrites: [], stepId: 'S008', language,
+      sandbox: { async runTests() { return { exitCode: 1, timedOut: false, stderr: '', stdout }; },
+        async runProgram() { throw new Error('not used'); }, async installDeps() { throw new Error('not used'); } } as never });
+  };
+
+  // The brief shows eight failing tests for reading, and the structured list had the same cut. A live
+  // Bug carried eight selectors for ten failures, and a ninth case in a baseline would have read as a
+  // failure confined to the Step's own supplements.
+  it('names every failing test, not only as many as a brief shows', async () => {
+    const cases = Array.from({ length: 10 }, (_, index) => `tests/verification/p1/unit-test/s005/test_s.py::test_${index}`);
+    const r = await runWith('python', [...cases.map((id) => `FAILED ${id} - AssertionError`), '10 failed in 0.20s'].join('\n'));
+    expect((r.data as { failedTests: string[] }).failedTests).toEqual(cases);
+  });
+
+  it('names a TypeScript test file that cannot be imported among the failures', async () => {
+    const r = await runWith('typescript', [
+      ' ❯ tests/broken.test.ts (0 test)', '⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯',
+      ' FAIL  tests/broken.test.ts [ tests/broken.test.ts ]',
+      "Error: Cannot find module '../src/missing' imported from /work/tests/broken.test.ts",
+      ' Test Files  1 failed | 1 passed (2)', '      Tests  1 passed (1)',
+    ].join('\n'));
+    expect(r.data).toMatchObject({ failedTests: ['tests/broken.test.ts'] });
+  });
+
+  // A module that is not installed is a dependency for whoever owns the manifest, as it was before
+  // collection errors were counted: named as the file's own failure, it kept a Step that cannot add
+  // a dependency repairing a test it could not fix.
+  it('leaves a test file that fails on a missing module out of the failures', async () => {
+    const file = 'tests/verification/p1/functional-test/s008/test_risks.py';
+    const r = await runWith('python', [
+      `_ ERROR collecting ${file} _`, "E   ModuleNotFoundError: No module named 'openpyxl'",
+      '=========================== short test summary info ============================',
+      `ERROR ${file} - ModuleNotFoundError: No module named 'openpyxl'`, '1 error in 0.07s',
+    ].join('\n'));
+    expect((r.data as { failedTests: string[] }).failedTests).toEqual([]);
+  });
+
   it('keeps summary terse on success (no stdout flood)', async () => {
     const { runTestsTool } = await import('../src/tools/sandbox.js');
     const fakeCtx: ToolContext = {
@@ -678,6 +769,31 @@ describe('runTestsTool / runPythonTool summary', () => {
     expect(r.summary).toBe('npm test exit=0 args=tests/unit/parser.test.ts');
   });
 
+  // A live Step's failing run carried `-p no:cacheprovider` and the gate's passing rerun did not; the
+  // run is identified by the tests Runtime chose, so the caller's options cannot split it in two.
+  it('records the tests a gated run ran, apart from the runner options its caller added', async () => {
+    const { runTestsTool } = await import('../src/tools/sandbox.js');
+    await ws.writeFile('tests/test_parser.py', 'def test_parser():\n    pass\n');
+    const fakeCtx: ToolContext = {
+      ws,
+      sandbox: {
+        async runTests() { return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 }; },
+        async runProgram() { throw new Error('not used'); },
+        async installDeps() { throw new Error('not used'); },
+      } as never,
+      allowedWrites: [],
+      stepId: 'S005',
+      language: 'python',
+      testGateArgs: ['tests/test_parser.py', '--cov=src', '--cov-branch', '--cov-report=json:coverage/coverage.json'],
+    };
+    const gated = await runTestsTool.run({ args: ['-q', '-p', 'no:cacheprovider'] }, fakeCtx);
+    expect(gated.data).toMatchObject({ selectors: ['tests/test_parser.py'] });
+    expect(gated.data?.effectiveArgs).toContain('no:cacheprovider');
+    // Without a gate the caller chose the tests, and nothing is claimed about them.
+    const free = await runTestsTool.run({ args: ['tests/test_parser.py'] }, { ...fakeCtx, testGateArgs: undefined });
+    expect(free.data).not.toHaveProperty('selectors');
+  });
+
   it('freezes verification supplements into the Runtime-owned test gate', async () => {
     await ws.writeFile(
       'tests/verification/p1/unit-test/s005/network-risk.test.ts',
@@ -715,6 +831,33 @@ describe('runTestsTool / runPythonTool summary', () => {
     ]);
   });
 
+  it('appends the inherited tests Runtime resolves at run time to the gate', async () => {
+    const { runTestsTool } = await import('../src/tools/sandbox.js');
+    let seenArgs: string[] = [];
+    const resolved: string[] = [];
+    const fakeCtx: ToolContext = {
+      ws,
+      sandbox: {
+        async runTests(args = []) {
+          seenArgs = args;
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 };
+        },
+        async runProgram() { throw new Error('not used'); },
+        async installDeps() { throw new Error('not used'); },
+      } as never,
+      allowedWrites: [],
+      stepId: 'S004',
+      language: 'python',
+      testGateArgs: ['tests/unit/test_cli_p2.py'],
+      inheritedGateTests: async () => [...resolved],
+    };
+    await ws.writeFile('tests/unit/test_cli_p2.py', 'def test_new():\n    assert True\n');
+    resolved.push('tests/unit/test_cli.py');
+
+    expect((await runTestsTool.run({}, fakeCtx)).ok).toBe(true);
+    expect(seenArgs).toEqual(['tests/unit/test_cli_p2.py', 'tests/unit/test_cli.py']);
+  });
+
   it('does not let explicit TypeScript selectors replace the Runtime-owned gate', async () => {
     const { runTestsTool } = await import('../src/tools/sandbox.js');
     let seenArgs: string[] = [];
@@ -734,9 +877,9 @@ describe('runTestsTool / runPythonTool summary', () => {
       testGateArgs: ['tests/module/parser.test.ts', '--coverage'],
     };
     const r = await runTestsTool.run({ args: ['run', 'tests/unit'] }, fakeCtx);
-    expect(r.ok).toBe(true);
-    expect(seenArgs).toEqual(['tests/module/parser.test.ts', '--coverage']);
-    expect(r.summary).toBe('npm test exit=0 args=tests/module/parser.test.ts --coverage');
+    expect(r).toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
+    expect(seenArgs).toEqual([]);
+    expect(r.error).toContain('tests/unit');
   });
 
   it('combines TypeScript runner flags with scoped default test args', async () => {
@@ -831,7 +974,7 @@ describe('runTestsTool / runPythonTool summary', () => {
     const fakeCtx: ToolContext = {
       ws,
       sandbox: {
-        async runTests(_args, extra) {
+        async runTests(_args: readonly string[], extra?: { cwd?: string }) {
           seenCwd = extra?.cwd ?? '';
           return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 };
         },
@@ -851,6 +994,290 @@ describe('runTestsTool / runPythonTool summary', () => {
     const denied = await runTestsTool.run({ cwd: outsideDir }, fakeCtx);
     expect(denied.ok).toBe(false);
     expect(denied.error).toContain('outside the project directory');
+  });
+});
+
+// The executor decides which failures a later call supersedes, and which correction to suggest, from
+// these codes. It used to match the tools' sentences, so rewording a message moved a Step between
+// completing and stalling.
+// These hints are read by the model, so they follow the prompt language like the tool descriptions.
+describe('run_tests and run_program hints follow the prompt language', () => {
+  afterEach(() => { setPromptTranslation(false); setLocale('en'); });
+
+  const exec = (exitCode: number, stderr = '') => async () => ({ exitCode, stdout: '', stderr, timedOut: false, durationMs: 1 });
+  const sandboxCtx = (overrides: Partial<ToolContext>, run: ReturnType<typeof exec>): ToolContext => ({
+    ws, allowedWrites: [], stepId: 'S005', language: 'python',
+    sandbox: { runTests: run, runProgram: run, async installDeps() { throw new Error('not used'); } } as never,
+    ...overrides,
+  });
+
+  const cases: Array<[string, () => Promise<string>, (locale: 'en' | 'zh') => string]> = [
+    ['unwritten declared tests', async () => (await runTestsTool.run({}, sandboxCtx({ testGateArgs: ['tests/unit/absent.test.ts'] }, exec(0)))).error!,
+      (l) => tFor(l).tools.runTests.declaredTestsUnwritten('tests/unit/absent.test.ts')],
+    ['options the gate does not pass on', async () => (await runTestsTool.run({ args: ['-k', 'x'] }, sandboxCtx({ testGateArgs: ['tests/unit/parser.test.ts'] }, exec(0)))).summary!,
+      (l) => tFor(l).tools.runTests.refusedOptions('-k x')],
+    ['a pytest run that reached no verdict', async () => (await runTestsTool.run({}, sandboxCtx({ testGateArgs: ['tests/unit/parser.test.ts'] }, exec(4)))).error!,
+      (l) => tFor(l).tools.runTests.pytestWithoutVerdict[4]],
+    ['an expected exit code out of range', async () => (await runProgramTool.run({ args: ['src/main.py'], expectExitCode: 300 }, sandboxCtx({}, exec(0)))).error!,
+      (l) => tFor(l).tools.runProgram.expectExitCodeInvalid('300')],
+    ['an expected exit code on a test runner', async () => (await runProgramTool.run({ args: ['-m', 'pytest'], expectExitCode: 1 }, sandboxCtx({}, exec(1)))).error!,
+      (l) => tFor(l).tools.runProgram.expectExitCodeForTestRunner],
+    ['an exit other than the declared one', async () => (await runProgramTool.run({ args: ['src/main.py'], expectExitCode: 2 }, sandboxCtx({}, exec(1)))).error!,
+      (l) => tFor(l).tools.runProgram.expectedExitMismatch(2, 1)],
+    ['an undeclared failure exit', async () => (await runProgramTool.run({ args: ['src/main.py'] }, sandboxCtx({}, exec(3)))).error!,
+      (l) => tFor(l).tools.runProgram.declareExpectedExit(3)],
+    ['a TypeScript runner that is not installed', async () => {
+      await ws.writeFile('package.json', '{}');
+      return (await runTestsTool.run({}, sandboxCtx({ language: 'typescript' }, exec(127, 'sh: vitest: command not found')))).error!;
+    }, (l) => tFor(l).tools.typescriptRunner.commandNotInstalled],
+    ['TypeScript sources CODE has not written yet', async () => {
+      await ws.writeFile('package.json', '{}');
+      return (await runProgramTool.run({ args: ['tsc', '--noEmit'] }, sandboxCtx({ language: 'typescript', phase: 'HIGH_LEVEL_DESIGN' }, exec(2, 'error TS18003: No inputs were found')))).error!;
+    }, (l) => tFor(l).tools.typescriptRunner.sourcesPending],
+    ['a TypeScript project without package.json', async () => (await runTestsTool.run({}, sandboxCtx({ language: 'typescript' }, exec(1, 'npm error')))).error!,
+      (l) => tFor(l).tools.typescriptRunner.manifestMissing(ws.root, 'tests')],
+  ];
+
+  it.each(cases)('explains %s in the prompt language', async (_case, call, expected) => {
+    for (const [translate, locale] of [[false, 'zh'], [true, 'en']] as const) {
+      setLocale('zh');
+      setPromptTranslation(translate);
+      await fs.rm(path.join(ws.root, 'package.json'), { force: true });
+      expect(await call()).toContain(expected(locale));
+    }
+  });
+
+  it('names the import prefix a test needs in the prompt language', () => {
+    const output = 'Error: Failed to load url ../src/models/record.ts (resolved id: x) in /repo/tests/unit/renderer/record.test.ts';
+    for (const [translate, locale] of [[false, 'zh'], [true, 'en']] as const) {
+      setLocale('zh');
+      setPromptTranslation(translate);
+      expect(unresolvedProductImportHint(output))
+        .toBe(tFor(locale).tools.runTests.importDepth('../src/models/record.ts', 'tests/unit/renderer/record.test.ts', 'tests/unit/renderer', '../../../'));
+    }
+  });
+});
+
+describe('a patch whose hunks carry no line ranges', () => {
+  // Models write context-only hunk headers ("@@ name", a bare "@@"); the parser reads none of them,
+  // and "no file diff parsed" left a live Step sending the same shape again and again.
+  it.each([['a named header', '@@ RE_SIGNAL'], ['a bare header', '@@']])('is refused with %s, saying what a hunk header needs', async (_case, header) => {
+    const r = await applyPatchTool.run({ patch: ['--- a/src/x.py', '+++ b/src/x.py', header, '-a = 1', '+a = 2', ''].join('\n') }, ctx);
+    expect(r).toMatchObject({ ok: false, code: 'invalid_args', error: tFor('en').tools.applyPatch.noFileDiff });
+  });
+});
+
+describe('file tools say why they failed with a code', () => {
+  it.each([
+    ['a missing file read', () => readFileTool.run({ path: 'src/absent.py' }, ctx), 'path_not_found'],
+    ['a missing directory listed', () => listDirTool.run({ path: 'absent-dir' }, ctx), 'path_not_found'],
+    ['a read with a blank path', () => readFileTool.run({ path: ' ' }, ctx), 'path_argument_missing'],
+    ['a write with no path', () => writeFileTool.run({ path: '', content: 'x' }, ctx), 'path_argument_missing'],
+    ['a write naming the workspace root', () => writeFileTool.run({ path: '.', content: 'x' }, ctx), 'path_argument_missing'],
+    ['a write outside the project', () => writeFileTool.run({ path: '../outside.py', content: 'x' }, ctx), 'path_outside_project'],
+    // Deliberately the wrong type: the case is a model sending a number for content.
+    ['a write whose content is not text', () => writeFileTool.run({ path: 'src/x.py', content: 1 as unknown as string }, ctx), 'content_argument_invalid'],
+    ['a dependency call without a package list', () => addDependencyTool.run({ packages: 'zod' as unknown as string[] }, ctx), 'invalid_args'],
+  ] as const)('reports %s', async (_case, call, code) => {
+    const result = await call();
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe(code);
+  });
+
+  it('reports a replacement whose find text occurs a different number of times', async () => {
+    await ws.ensure('src');
+    await ws.writeFile('src/x.py', 'old = 1\nold = 2\n');
+    const result = await replaceInFileTool.run({ path: 'src/x.py', find: 'old', replace: 'new' }, ctx);
+    expect(result).toMatchObject({ ok: false, code: 'replace_count_mismatch' });
+  });
+});
+
+describe('pytest coverage measured by the unit-test gate', () => {
+  // A live Python UNIT_TEST Step was required to reach line and branch coverage targets with no
+  // coverage tool in its environment. Each model-invented measurement (`--cov`, `python -m
+  // coverage`) failed and was counted as a failing suite. Runtime now asks pytest-cov for a JSON
+  // report and records what it says, so the number comes from the run rather than from the model.
+  const gateArgs = ['tests/unit/parser.test.ts', '--cov=src', '--cov-branch', '--cov-report=json:coverage/coverage.json'];
+  const totals = { num_statements: 200, covered_lines: 183, num_branches: 40, covered_branches: 29 };
+
+  function pythonCtx(run: (args: string[]) => Promise<{ exitCode: number; report?: unknown }>): ToolContext {
+    return {
+      ws,
+      sandbox: {
+        async runTests(args: string[] = []) {
+          const { exitCode, report } = await run(args);
+          if (report !== undefined) {
+            await ws.ensure('coverage');
+            await ws.writeFile('coverage/coverage.json', JSON.stringify(report));
+          }
+          return { exitCode, stdout: '', stderr: '', timedOut: false, durationMs: 1 };
+        },
+        async runProgram() { throw new Error('not used'); },
+        async installDeps() { throw new Error('not used'); },
+      } as never,
+      allowedWrites: [],
+      stepId: 'S005',
+      language: 'python',
+      testGateArgs: gateArgs,
+    };
+  }
+
+  it('records the line and branch coverage the passing run reported', async () => {
+    const r = await runTestsTool.run({}, pythonCtx(async () => ({ exitCode: 0, report: { totals } })));
+    expect(r.ok).toBe(true);
+    expect((r.data as { coverage?: unknown }).coverage).toEqual({ lines: 91.5, branches: 72.5 });
+    expect(r.summary).toContain('coverage lines=91.5% branches=72.5%');
+  });
+
+  it('counts a measured project with no branches as fully branch-covered', async () => {
+    const r = await runTestsTool.run({}, pythonCtx(async () => ({
+      exitCode: 0,
+      report: { totals: { num_statements: 10, covered_lines: 10, num_branches: 0, covered_branches: 0 } },
+    })));
+    expect((r.data as { coverage?: unknown }).coverage).toEqual({ lines: 100, branches: 100 });
+  });
+
+  it('does not credit a report an earlier run left behind', async () => {
+    await ws.ensure('coverage');
+    await ws.writeFile('coverage/coverage.json', JSON.stringify({ totals }));
+    const r = await runTestsTool.run({}, pythonCtx(async () => ({ exitCode: 0 })));
+    expect(r.ok).toBe(true);
+    expect((r.data as { coverage?: unknown }).coverage).toBeUndefined();
+    expect(r.summary).not.toContain('coverage lines=');
+  });
+
+  it('records no coverage for a failing run', async () => {
+    const r = await runTestsTool.run({}, pythonCtx(async () => ({ exitCode: 1, report: { totals } })));
+    expect(r.ok).toBe(false);
+    expect((r.data as { coverage?: unknown }).coverage).toBeUndefined();
+  });
+
+  it('keeps an output option together with its value', async () => {
+    // A live MODULE_TEST call passed `-p no:cacheprovider`; only option tokens survived, pytest got a
+    // bare `-p`, and the run ended on a usage error without running a test.
+    let seenArgs: string[] = [];
+    await runTestsTool.run(
+      { args: ['-v', '--no-header', '-p', 'no:cacheprovider', '--tb', 'short'] },
+      pythonCtx(async (args) => { seenArgs = args; return { exitCode: 0 }; }),
+    );
+    expect(seenArgs).toEqual([...gateArgs, '-v', '--no-header', '-p', 'no:cacheprovider', '--tb', 'short']);
+  });
+
+  it('refuses options that would narrow or skip the gate, and says so', async () => {
+    let seenArgs: string[] = [];
+    const result = await runTestsTool.run(
+      { args: ['-k', 'parser', '--collect-only', '-x', '-q'] },
+      pythonCtx(async (args) => { seenArgs = args; return { exitCode: 0 }; }),
+    );
+    expect(seenArgs).toEqual([...gateArgs, '-q']);
+    expect(result.summary).toContain('Runtime decides which tests this gate runs: -k parser, --collect-only, -x');
+  });
+
+  it('reports an out-of-gate selector after a standalone option without executing other tests', async () => {
+    let seenArgs: string[] = [];
+    const result = await runTestsTool.run(
+      { args: ['-v', 'tests/other/test_x.py'] },
+      pythonCtx(async (args) => { seenArgs = args; return { exitCode: 0 }; }),
+    );
+    expect(seenArgs).toEqual([]);
+    expect(result).toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
+    expect(result.error).toContain('tests/other/test_x.py');
+  });
+
+  it('keeps the gate coverage options when the model asks pytest-cov for its own', async () => {
+    let seenArgs: string[] = [];
+    await runTestsTool.run(
+      { args: ['--cov=app', '--cov-report=term', '-q'] },
+      pythonCtx(async (args) => { seenArgs = args; return { exitCode: 0 }; }),
+    );
+    expect(seenArgs).toEqual([...gateArgs, '-q']);
+  });
+
+  // The gate's own path can still lead elsewhere: a `coverage/` linking outside the project had
+  // Runtime delete the file there before the suite started, and pytest-cov would have written there.
+  it('refuses to run, clear or read a gate coverage report that resolves outside the project', async () => {
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-outside-cov-'));
+    await fs.writeFile(path.join(outside, 'coverage.json'), 'DO NOT DELETE');
+    await fs.symlink(outside, path.join(ws.root, 'coverage'));
+    let ran = false;
+    const r = await runTestsTool.run({}, pythonCtx(async () => { ran = true; return { exitCode: 0 }; }));
+    expect(r).toMatchObject({ ok: false, code: 'runtime_path_outside_project' });
+    expect(ran).toBe(false);
+    await expect(fs.readFile(path.join(outside, 'coverage.json'), 'utf8')).resolves.toBe('DO NOT DELETE');
+  });
+
+  it('does not read a coverage report whose directory was replaced by an outside link during the run', async () => {
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-outside-cov-'));
+    await fs.writeFile(path.join(outside, 'coverage.json'), JSON.stringify({ totals }));
+    const r = await runTestsTool.run({}, pythonCtx(async () => {
+      await fs.rm(path.join(ws.root, 'coverage'), { recursive: true, force: true });
+      await fs.symlink(outside, path.join(ws.root, 'coverage'));
+      return { exitCode: 0 };
+    }));
+    expect(r).toMatchObject({ ok: false, code: 'runtime_path_outside_project' });
+    expect((r.data as { coverage?: unknown } | undefined)?.coverage).toBeUndefined();
+    await expect(fs.readFile(path.join(outside, 'coverage.json'), 'utf8')).resolves.toContain('num_statements');
+  });
+
+  it('still measures through a coverage link that stays inside the project', async () => {
+    await ws.ensure('reports');
+    await fs.symlink(path.join(ws.root, 'reports'), path.join(ws.root, 'coverage'));
+    const r = await runTestsTool.run({}, pythonCtx(async () => ({ exitCode: 0, report: { totals } })));
+    expect(r.ok).toBe(true);
+    expect((r.data as { coverage?: unknown }).coverage).toEqual({ lines: 91.5, branches: 72.5 });
+  });
+
+  // A report path from the caller had Runtime delete that file before the sandboxed run started,
+  // and read it afterwards as the run's measurement — anywhere on the host, not only in the project.
+  it.each([
+    ['a relative path', 'a gate without coverage', false, true],
+    ['a relative path', 'no gate', false, false],
+    ['an absolute path', 'a gate without coverage', true, true],
+    ['an absolute path', 'no gate', true, false],
+  ] as const)('neither deletes nor reads a coverage report the caller names by %s under %s', async (
+    _path, _gate, absolute, gated,
+  ) => {
+    const outside = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-outside-')), 'report.json');
+    await fs.writeFile(outside, JSON.stringify({ totals }));
+    const report = absolute ? outside : path.relative(ws.root, outside);
+    const r = await runTestsTool.run(
+      { args: ['tests/unit/parser.test.ts', `--cov-report=json:${report}`] },
+      { ...pythonCtx(async () => ({ exitCode: 0 })), testGateArgs: gated ? ['tests/unit/parser.test.ts'] : undefined },
+    );
+    expect(r.ok).toBe(true);
+    await expect(fs.readFile(outside, 'utf8')).resolves.toContain('num_statements');
+    expect((r.data as { coverage?: unknown }).coverage).toBeUndefined();
+  });
+
+  // Narrowing has many spellings. Refusing the known ones let the rest through, and a subset's pass
+  // was then credited to the whole gate, clearing a failure in tests it never ran.
+  it.each([
+    [['-kpass']],
+    [['-o', 'python_functions=test_pass']],
+    [['--override-ini=python_files=test_pass.py']],
+    [['-xq']],
+    [['-p', 'no:python']],
+    [['--co']],
+    [['--runxfail']],
+  ])('does not pass %j on to the runner', async (requested) => {
+    let seenArgs: string[] = [];
+    const result = await runTestsTool.run(
+      { args: requested },
+      pythonCtx(async (args) => { seenArgs = args; return { exitCode: 0 }; }),
+    );
+    expect(seenArgs).toEqual(gateArgs);
+    expect(result.summary).toContain(`Runtime decides which tests this gate runs: ${requested.join(' ')}`);
+  });
+
+  it('passes output options on however they are spelled', async () => {
+    const requested = ['-vq', '-rA', '--tb=short', '--color', 'yes', '-pno:cacheprovider', '--durations', '5', '--no-header'];
+    let seenArgs: string[] = [];
+    const result = await runTestsTool.run(
+      { args: requested },
+      pythonCtx(async (args) => { seenArgs = args; return { exitCode: 0 }; }),
+    );
+    expect(seenArgs).toEqual([...gateArgs, ...requested]);
+    expect(result.summary).not.toContain('Not passed to the runner');
   });
 });
 

@@ -1,3 +1,5 @@
+import type { Locale } from '../i18n/index.js';
+import { calibrationText } from './calibration_text.js';
 import {
   PHASES,
   REQUIRED_V_MODEL_PHASES,
@@ -8,21 +10,22 @@ import {
   type ProjectType,
   type Step,
   type StepSubtask,
-} from '../core/plan.js';
+} from '../domain/planning/execution_plan.js';
 import {
   DOC_NAMES,
   PHASE_DOC,
   deliveryDocsForIteration,
   phaseDocForIteration,
+  promotedUserDocs,
   testPlanDocForIteration,
-} from '../core/docs.js';
-import { architectureImplementationPaths, pathCoveredByOutputs } from '../core/architecture.js';
-import { getLanguageProfile } from '../core/language.js';
+} from '../domain/planning/document_contract.js';
+import { architectureImplementationPaths, pathCoveredByOutputs } from '../domain/planning/architecture_policy.js';
+import { getLanguageProfile } from '../application/execution/language_support.js';
 import {
   isExecutableTestPath,
   isRuntimeOwnedVerificationTestPath,
   verificationSupplementRoot,
-} from '../core/test_assets.js';
+} from '../domain/quality/test_assets.js';
 import {
   baselineDeliveryGate,
   type DevelopmentDeliveryGateStage,
@@ -85,7 +88,9 @@ export const HALLUCINATED_PACKAGE_MAP: Record<string, string> = {
 };
 
 /** 强制保证存在的依赖（按出现顺序追加，不会覆盖已有版本约束）。 */
-const REQUIRED_PACKAGES = ['pytest'];
+// The runtime's own test gates run pytest and, at UNIT_TEST, measure coverage through pytest-cov
+// (the counterpart of TypeScript's @vitest/coverage-v8): every Python project carries both.
+const REQUIRED_PACKAGES = ['pytest', 'pytest-cov'];
 
 /**
  * 清洗 Plan 顶层 Python `dependencies`：
@@ -204,15 +209,31 @@ function canonicalTestPlanAlias(path: string): string | undefined {
  *  - 若有 Step 把 docs/topic.md 列为 outputs，则移除（topic.md 仅由 xcompiler build 写入）。
  */
 export function calibrateDocPaths(steps: Step[], projectType: ProjectType = 'application'): Step[] {
-  const remap = (p: string): string => DOC_PATH_ALIASES[p] ?? canonicalTestPlanAlias(p) ?? p;
+  const remap = (p: string): string =>
+    DOC_PATH_ALIASES[p] ?? canonicalTestPlanAlias(p) ?? canonicalPhaseDocAlias(p) ?? p;
   const dropTopic = (p: string): boolean => p !== DOC_NAMES.topic;
-  return steps.map((s) => {
+  // Paths a plan named for a canonical document under another name, per iteration. The Step text says
+  // where to write as much as `outputs` does, so a name corrected in one has to be corrected in the other.
+  const renamed = new Map<string, Map<string, string>>();
+  const calibrated = steps.map((s) => {
     const iterationId = s.iterationId ?? 'P1';
-    let inputs = dedup((s.inputs ?? []).map((p) => iterationScopedInput(remap(p), s.phase, iterationId)));
+    const corrections = renamed.get(iterationId) ?? new Map<string, string>();
+    renamed.set(iterationId, corrections);
+    const rename = (p: string, scoped: (path: string) => string): string => {
+      const next = iterationQualifiedDoc(p, iterationId) ?? scoped(remap(p));
+      // Only a name that is no canonical root document is a misnaming. A canonical root path scoped to
+      // this iteration stays as written in text, where it may deliberately mean the earlier Phase's copy.
+      if (next !== p && !CANONICAL_DOC_PATHS.has(p)) corrections.set(p, next);
+      return next;
+    };
+    let inputs = dedup((s.inputs ?? []).map((p) => rename(p, (path) => iterationScopedInput(path, s.phase, iterationId))));
     if (s.phase === 'REQUIREMENT_ANALYSIS' && !inputs.includes(DOC_NAMES.topic)) {
       inputs = [DOC_NAMES.topic, ...inputs];
     }
-    let outputs = dedup((s.outputs ?? []).map((p) => iterationScopedDoc(remap(p), s.phase, iterationId)).filter(dropTopic));
+    let outputs = dedup((s.outputs ?? []).map((p) => rename(p, (path) => iterationScopedDoc(path, s.phase, iterationId))).filter(dropTopic));
+    const subTasks = s.subTasks?.map((task) => renameSubtaskOutputs(task, (path) =>
+      rename(path, (canonical) => iterationScopedDoc(canonical, s.phase, iterationId))));
+    if (subTasks) s = { ...s, subTasks };
     outputs = outputs.filter((out) => {
       const ownerPhase = testPlanOwnerPhase(out, iterationId);
       return !ownerPhase || ownerPhase === s.phase;
@@ -228,12 +249,109 @@ export function calibrateDocPaths(steps: Step[], projectType: ProjectType = 'app
       outputs = [...outputs, testPlanDoc];
     }
     if (s.phase === 'FUNCTIONAL_TEST') {
-      const requiredDocs = [...deliveryDocsForIteration(projectType, iterationId)];
+      // A later Phase also writes the user documents its delivery promotes to the root. Plan lint does not
+      // require them, so plans made before this was added still load.
+      const requiredDocs = [...new Set([
+        ...deliveryDocsForIteration(projectType, iterationId),
+        ...promotedUserDocs(projectType, iterationId).map((doc) => doc.source),
+      ])];
       outputs = [...requiredDocs, ...outputs.filter((out) => !requiredDocs.includes(out))];
       return { ...s, inputs, outputs, acceptance: withOutcomeAssertionRequirement(s.acceptance) };
     }
     return { ...s, inputs, outputs };
   });
+  return calibrated.map((step) => renameInStepText(step, renamed.get(step.iterationId ?? 'P1') ?? new Map()));
+}
+
+const PHASE_DOC_KINDS: Readonly<Record<string, Step['phase']>> = {
+  'requirement-analysis': 'REQUIREMENT_ANALYSIS',
+  'high-level-design': 'HIGH_LEVEL_DESIGN',
+  'detailed-design': 'DETAILED_DESIGN',
+  'unit-test': 'UNIT_TEST',
+  'integration-test': 'INTEGRATION_TEST',
+  'module-test': 'MODULE_TEST',
+  'functional-test': 'FUNCTIONAL_TEST',
+};
+
+const TEST_PLAN_PHASES: Readonly<Record<string, Step['phase']>> = {
+  [DOC_NAMES.functionalTestPlan]: 'FUNCTIONAL_TEST',
+  [DOC_NAMES.integrationTestPlan]: 'INTEGRATION_TEST',
+  [DOC_NAMES.moduleTestPlan]: 'MODULE_TEST',
+  [DOC_NAMES.unitTestPlan]: 'UNIT_TEST',
+};
+
+const CANONICAL_DOC_PATHS: ReadonlySet<string> = new Set(Object.values(DOC_NAMES));
+
+/** A Phase document whatever its number prefix (`docs/02-requirement-analysis.md`): its canonical path. */
+function canonicalPhaseDocAlias(path: string): string | undefined {
+  const match = path.replace(/\\/g, '/').match(/^docs\/(?:\d{1,2}[-_])?([a-z]+(?:[-_][a-z]+)*)\.md$/iu);
+  const phase = match ? PHASE_DOC_KINDS[match[1]!.toLowerCase().replace(/_/gu, '-')] : undefined;
+  return phase ? PHASE_DOC[phase] : undefined;
+}
+
+/**
+ * A later Phase's copy of a canonical document named with its iteration — `docs/p2-01-requirement-analysis.md`,
+ * `docs/02-requirement-analysis-p2.md`, `docs/p2-tests/functional-test-plan.md` — as that iteration's canonical path.
+ *
+ * Left alone, such a name stood beside the canonical path calibration adds, so the Step had two documents
+ * for one: the model wrote and cited the one it named, and the contract checks accept only the canonical one.
+ */
+function iterationQualifiedDoc(path: string, iterationId: string): string | undefined {
+  if (iterationId === 'P1') return undefined;
+  const token = iterationId.toLowerCase();
+  // The iteration's own directory names the iteration too: `docs/iterations/P2/02-requirement-analysis.md`
+  // is P2's requirement analysis under a wrong number, exactly as `docs/p2-02-requirement-analysis.md` is.
+  const unscoped = path.replace(new RegExp(`^docs/iterations/${token}/`, 'iu'), 'docs/');
+  const stripped = unscoped.split('/').map((segment) => {
+    if (segment.toLowerCase() === token) return '';
+    return segment
+      .replace(new RegExp(`^${token}[-_]`, 'iu'), '')
+      .replace(new RegExp(`[-_]${token}(?=\\.md$|$)`, 'iu'), '');
+  }).filter((segment) => segment.length > 0).join('/');
+  if (stripped === path) return undefined;
+  const canonical = DOC_PATH_ALIASES[stripped] ?? canonicalTestPlanAlias(stripped) ?? canonicalPhaseDocAlias(stripped)
+    ?? (CANONICAL_DOC_PATHS.has(stripped) ? stripped : undefined);
+  if (!canonical) return undefined;
+  const phase = Object.entries(PHASE_DOC).find(([, doc]) => doc === canonical)?.[0] as Step['phase'] | undefined;
+  if (phase) return phaseDocForIteration(phase, iterationId);
+  const testPhase = TEST_PLAN_PHASES[canonical];
+  if (testPhase) return testPlanDocForIteration(testPhase, iterationId);
+  return promotedUserDocs('library', iterationId).find((doc) => doc.target === canonical)?.source;
+}
+
+function renameSubtaskOutputs(task: StepSubtask, rename: (path: string) => string): StepSubtask {
+  return {
+    ...task,
+    ...(task.outputs ? { outputs: dedup(task.outputs.map(rename)) } : {}),
+    ...(task.subTasks ? { subTasks: task.subTasks.map((child) => renameSubtaskOutputs(child, rename)) } : {}),
+  };
+}
+
+/** Rewrites every mention of a corrected document name in the Step's own text. */
+function renameInStepText(step: Step, corrections: ReadonlyMap<string, string>): Step {
+  if (corrections.size === 0) return step;
+  // Raw planner Steps reach here before their text is backfilled, so a missing field stays missing.
+  const rewrite = <T,>(text: T): T => typeof text !== 'string' ? text : [...corrections].reduce((current, [from, to]) =>
+    current.replace(new RegExp(`(?<![\\w./-])${escapeRegExp(from)}(?![\\w/-])`, 'gu'), to), text as string) as T;
+  const rewriteTask = (task: StepSubtask): StepSubtask => ({
+    ...task,
+    title: rewrite(task.title),
+    description: rewrite(task.description),
+    ...(task.acceptance !== undefined ? { acceptance: rewrite(task.acceptance) } : {}),
+    ...(task.subTasks ? { subTasks: task.subTasks.map(rewriteTask) } : {}),
+  });
+  return {
+    ...step,
+    title: rewrite(step.title),
+    description: rewrite(step.description),
+    systemPrompt: rewrite(step.systemPrompt),
+    acceptance: rewrite(step.acceptance),
+    ...(step.subTasks ? { subTasks: step.subTasks.map(rewriteTask) } : {}),
+  };
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
 /**
@@ -419,6 +537,7 @@ export function calibrateLanguageStepOwnership(
     language: Language;
     intent?: string;
     architectureModules?: ArchitectureModule[];
+    inspectors?: ReadonlySet<string>;
   },
 ): Step[] {
   const profile = getLanguageProfile(args.language);
@@ -451,7 +570,7 @@ export function calibrateLanguageStepOwnership(
     if (!sourcePhase) continue;
     const kept: string[] = [];
     for (const output of step.outputs) {
-      if (isExecutableTestPath(output, args.language)) {
+      if (isExecutableTestPath(output, args.language, args.inspectors)) {
         movedTests.push({ from: step, output, sourcePhase });
       } else {
         kept.push(output);
@@ -551,18 +670,6 @@ export function calibrateStepIds(steps: Step[]): Step[] {
 // =============================================================================
 // 4. Step 形状补齐（兜底 schema 必填项）
 // =============================================================================
-
-/** 阶段 → 默认 role 兜底。 */
-const PHASE_DEFAULT_ROLE: Record<string, string> = {
-  REQUIREMENT_ANALYSIS: 'Planner',
-  HIGH_LEVEL_DESIGN: 'Architect',
-  DETAILED_DESIGN: 'Architect',
-  CODE: 'Coder',
-  UNIT_TEST: 'Tester',
-  INTEGRATION_TEST: 'Tester',
-  MODULE_TEST: 'Tester',
-  FUNCTIONAL_TEST: 'Tester',
-};
 
 /** 把 LLM 偶尔写错的 role 别名规范到合法白名单。 */
 const ROLE_ALIASES: Record<string, string> = {
@@ -760,19 +867,19 @@ function inferPhase(rawPhase: unknown, role: string, outputs: string[]): string 
 
 /**
  * 补齐 Step schema 必填项，避免因 LLM 漏字段导致 Plan 整盘失败：
- *  - role 缺失 / 非法 → 用 PHASE_DEFAULT_ROLE 兜底；ROLE_ALIASES 做大小写&同义词修正
+ *  - 模型若仍输出 role，只作为推断缺失 phase 的提示；Step 不再携带 role
  *  - acceptance 缺失 / 空 → 用 description 截断或固定模板兜底
  *  - systemPrompt 长度不足 → 补齐到至少 20 字符
  *  - title / description 缺失 → 用阶段名兜底，避免空字符串
  *  - tools / inputs / outputs / dependsOn 缺失 → 默认空数组
  *  - maxAttempts 非正整数 -> 重置为 3
  */
-export function calibrateStepShape(steps: Step[]): Step[] {
+export function calibrateStepShape(steps: Step[], locale: Locale = 'en'): Step[] {
   return steps.map((raw) => {
     const s = raw as unknown as Record<string, unknown>;
     const outputs = Array.isArray(s.outputs) ? (s.outputs as string[]) : [];
 
-    // role 先粗算一遍（用于 phase 推断兜底）
+    // A role the model may still emit is only a hint for inferring a missing phase; Steps carry no role.
     let role = typeof s.role === 'string' ? s.role.trim() : '';
     if (!VALID_ROLES.has(role)) {
       const alias = ROLE_ALIASES[role.toLowerCase()];
@@ -784,25 +891,17 @@ export function calibrateStepShape(steps: Step[]): Step[] {
     const title = (typeof s.title === 'string' && s.title.trim()) || `${phase} Step`;
     const description = (typeof s.description === 'string' && s.description.trim()) || title;
 
-    // role 最终兜底：合法但与阶段职责不匹配也按 phase 默认收敛，避免 DLD=Coder 这类职能漂移。
-    const phaseDefaultRole = PHASE_DEFAULT_ROLE[phase] ?? 'Coder';
-    if (!VALID_ROLES.has(role) || role !== phaseDefaultRole) {
-      role = phaseDefaultRole;
-    }
 
     // acceptance 兜底
     let acceptance = typeof s.acceptance === 'string' ? s.acceptance.trim() : '';
     if (!acceptance) {
-      acceptance = `${title} 完成，所有声明的 outputs 文件存在且内容非空。`;
+      acceptance = calibrationText(locale).defaultAcceptance(title);
     }
 
     // systemPrompt 兜底（schema 仅要求 min(1)，但 xcompiler_run 期望真实有效的提示词）
     let systemPrompt = typeof s.systemPrompt === 'string' ? s.systemPrompt.trim() : '';
     if (systemPrompt.length < 20) {
-      systemPrompt =
-        `${phase} 阶段任务：${title}。${description}` +
-        `\n范围：仅完成本 Step 声明的 outputs。` +
-        `\n验收：${acceptance}`;
+      systemPrompt = calibrationText(locale).defaultSystemPrompt(phase, title, description, acceptance);
     }
 
     return {
@@ -812,7 +911,6 @@ export function calibrateStepShape(steps: Step[]): Step[] {
       title,
       description,
       systemPrompt,
-      role: role as Step['role'],
       tools: ensureEssentialToolRefs({
         phase: phase as Step['phase'],
         tools: Array.isArray(s.tools) ? (s.tools as string[]) : [],
@@ -936,8 +1034,12 @@ export function calibrateArchitectureStepMappings(
         .filter((owner): owner is string => Boolean(owner));
       dependsOn = dedup([...dependsOn, ...testedOwners]);
       const inputs = dedup([...ownedStep.inputs, ...testedModules.flatMap((module) => module.testPaths)]);
+      // Module cases are authored in HIGH_LEVEL_DESIGN. Keep the verifier's subtasks, and align
+      // their output declarations with the input ownership already established for these cases.
+      const moduleInputs = moduleTestPaths.filter(file => pathCoveredByOutputs(file, inputs));
+      const subTasks = ownedStep.subTasks?.map(task => removeSubtaskOutputs(task, moduleInputs));
       return withModuleSubTasks(
-        { ...ownedStep, dependsOn, inputs },
+        { ...ownedStep, dependsOn, inputs, subTasks },
         testedModules,
         'MODULE_TEST',
       );
@@ -945,6 +1047,14 @@ export function calibrateArchitectureStepMappings(
 
     return { ...ownedStep, dependsOn };
   });
+}
+
+function removeSubtaskOutputs(task: StepSubtask, paths: readonly string[]): StepSubtask {
+  return {
+    ...task,
+    ...(task.outputs ? { outputs: task.outputs.filter(output => !paths.includes(output)) } : {}),
+    ...(task.subTasks ? { subTasks: task.subTasks.map(child => removeSubtaskOutputs(child, paths)) } : {}),
+  };
 }
 
 function dedupModules(modules: ArchitectureModule[]): ArchitectureModule[] {
@@ -1037,8 +1147,10 @@ function flattenSubTaskTexts(tasks: StepSubtask[]): string[] {
  * 在自己的隔离目录按风险补充测试、冻结并执行完整集合。若缺少 UNIT_TEST 宏 Step，
  * 则补充一个遵循相同门禁的验证 Step；基线测试文件仍由 CODE 阶段拥有。
  */
-export function calibratePlanCoverage(steps: Step[], language: Language = 'python'): Step[] {
-  const withPairedTestAssets = ensurePairedTestAssets(steps, language);
+export function calibratePlanCoverage(
+  steps: Step[], language: Language = 'python', locale: Locale = 'en', inspectors?: ReadonlySet<string>,
+): Step[] {
+  const withPairedTestAssets = ensurePairedTestAssets(steps, language, locale, inspectors);
   const stepById = new Map(withPairedTestAssets.map((s) => [s.id, s] as const));
   const codeExtensions = getLanguageProfile(language).codeExtensions;
   const isInitOnly = (s: Step): boolean => {
@@ -1105,7 +1217,7 @@ export function calibratePlanCoverage(steps: Step[], language: Language = 'pytho
       phase: 'UNIT_TEST',
     });
     const testOutputs = uncovered.map((codeStep) => {
-      const existing = codeStep.outputs.find((output) => isExecutableTestPath(output, language));
+      const existing = codeStep.outputs.find((output) => isExecutableTestPath(output, language, inspectors));
       if (existing) return existing;
       const testOutput = uniqueRunnableTestPath(codeStep, 'UNIT_TEST', language, usedPaths);
       usedPaths.add(testOutput);
@@ -1113,29 +1225,23 @@ export function calibratePlanCoverage(steps: Step[], language: Language = 'pytho
       return testOutput;
     });
 
-    const targetTitles = uncovered.map((c) => `${c.id} (${c.title})`).join('、');
+    const text = calibrationText(locale);
+    const targetTitles = uncovered.map((c) => `${c.id} (${c.title})`).join(text.listSeparator);
+    const covered = uncovered.map((c) => c.id).join(' / ');
+    const runner = tsMode ? 'npm test / Vitest' : 'pytest';
     syntheticSteps.push({
       id: newId,
       iterationId,
       phase: 'UNIT_TEST',
-      title: `自动补齐单元测试：覆盖 ${uncovered.map((c) => c.id).join(' / ')}`,
-      description:
-        `Planner 未为 ${targetTitles} 显式生成 UNIT_TEST Step，由 calibration 自动追加。` +
-        `Tester 独立检查 CODE 基线，按风险补充、冻结并执行完整测试集合。`,
-      systemPrompt:
-        `本 Step 是 calibration 自动追加的 UNIT_TEST 验证兜底，覆盖以下 CODE Step：${targetTitles}。\n` +
-        `范围：读取并审查 ${testOutputs.join(', ')}；只允许在 ${supplementalRoot} 新增风险补充测试，` +
-        `冻结“基线 + 补充”集合后运行测试，并写 ${unitTestDoc ?? 'UNIT_TEST report'}；` +
-        `禁止修改配对基线测试与 src/**。\n` +
-        `验收：测试完整性检查通过，冻结集合在 ${tsMode ? 'npm test / Vitest' : 'pytest'} 下全部通过。`,
-      role: 'Tester',
+      title: text.syntheticUnitTest.title(covered),
+      description: text.syntheticUnitTest.description(targetTitles),
+      systemPrompt: text.syntheticUnitTest.systemPrompt({ targetTitles, testOutputs: testOutputs.join(', '),
+        supplementalRoot, report: unitTestDoc ?? 'UNIT_TEST report', runner }),
       tools: ['skill:test-execution', 'skill:record-replay-fixtures'],
       inputs: dedup(uncovered.flatMap((c) => c.outputs)),
       outputs: unitTestDoc ? [unitTestDoc] : [],
       dependsOn: uncovered.map((c) => c.id),
-      acceptance: tsMode
-        ? `Vitest 基线与风险补充测试完整、冻结且全部通过，验证报告覆盖 ${uncovered.map((c) => c.id).join(' / ')}。`
-        : `pytest 基线与风险补充测试完整、冻结且全部通过，验证报告覆盖 ${uncovered.map((c) => c.id).join(' / ')}。`,
+      acceptance: text.syntheticUnitTest.acceptance(tsMode ? 'Vitest' : 'pytest', covered),
       maxAttempts: 3,
     });
   }
@@ -1154,10 +1260,10 @@ export function calibratePlanCoverage(steps: Step[], language: Language = 'pytho
     };
   });
 
-  return ensurePairedTestAssets([...rewired, ...syntheticSteps], language);
+  return ensurePairedTestAssets([...rewired, ...syntheticSteps], language, locale, inspectors);
 }
 
-function ensurePairedTestAssets(steps: Step[], language: Language): Step[] {
+function ensurePairedTestAssets(steps: Step[], language: Language, locale: Locale, inspectors?: ReadonlySet<string>): Step[] {
   const out = steps.map((step) => ({
     ...step,
     inputs: dedup(step.inputs.filter((path) => !isRuntimeOwnedVerificationTestPath(path))),
@@ -1185,19 +1291,19 @@ function ensurePairedTestAssets(steps: Step[], language: Language): Step[] {
       if (sourceSteps.length === 0) continue;
 
       const movedFromTests = testSteps.flatMap((step) =>
-        step.outputs.filter((output) => isExecutableTestPath(output, language)),
+        step.outputs.filter((output) => isExecutableTestPath(output, language, inspectors)),
       );
       for (const testStep of testSteps) {
         testStep.outputs = testStep.outputs.filter(
-          (output) => !isExecutableTestPath(output, language),
+          (output) => !isExecutableTestPath(output, language, inspectors),
         );
       }
 
       const sourceAssets = sourceSteps.flatMap((step) =>
-        step.outputs.filter((output) => isExecutableTestPath(output, language)),
+        step.outputs.filter((output) => isExecutableTestPath(output, language, inspectors)),
       );
       const declaredInputs = testSteps.flatMap((step) =>
-        step.inputs.filter((input) => isExecutableTestPath(input, language)),
+        step.inputs.filter((input) => isExecutableTestPath(input, language, inspectors)),
       );
       let testAssets = dedup([...sourceAssets, ...movedFromTests, ...declaredInputs]);
       const owner = sourceSteps[0]!;
@@ -1215,19 +1321,11 @@ function ensurePairedTestAssets(steps: Step[], language: Language): Step[] {
       const sourceMarker = 'V-model paired test authoring contract';
       for (const sourceStep of sourceSteps) {
         if (!sourceStep.systemPrompt.includes(sourceMarker)) {
-          sourceStep.systemPrompt +=
-            `\n\n${sourceMarker}（强制）：本 ${sourcePhase} 阶段必须依据当前阶段契约创建并维护` +
-            `配对 ${testPhase} 的可执行测试，测试路径为 ${testAssets.join(', ')}；` +
-            `测试应在后续 ${testPhase} 阶段运行，不得把编写工作推迟到验证阶段。` +
-            `测试必须导入或执行 Plan 声明的真实产品模块与公开接口；禁止在测试文件内复制业务类型、` +
-            `类、算法、渲染器、解析器或调度逻辑来构造不依赖产品代码的自测通过。` +
-            `这些测试可以引用将在 CODE 阶段实现、当前尚不存在的 sourcePaths；` +
-            `REQUIREMENT_ANALYSIS/HIGH_LEVEL_DESIGN/DETAILED_DESIGN 禁止为此提前创建 src/** stub、占位实现或产品代码。` +
-            (sourcePhase === 'DETAILED_DESIGN'
-              ? `每个集成测试必须实际引用至少两个参与集成的已声明产品源码（Plan 仅声明一个源码时除外）。`
-              : '');
-          sourceStep.acceptance +=
-            ` 配对 ${testPhase} 测试用例存在、内容非空，并与本阶段的测试计划和验收契约一致。`;
+          // The marker stays English in every language: it is how a re-calibration finds its own block.
+          const contract = calibrationText(locale).pairedAuthoring;
+          sourceStep.systemPrompt += `\n\n${sourceMarker}${contract.prompt({ sourcePhase, testPhase,
+            testAssets: testAssets.join(', '), integration: sourcePhase === 'DETAILED_DESIGN' })}`;
+          sourceStep.acceptance += contract.acceptance(testPhase);
         }
         sourceStep.tools = ensureEssentialToolRefs(sourceStep);
       }
@@ -1237,18 +1335,10 @@ function ensurePairedTestAssets(steps: Step[], language: Language): Step[] {
         testStep.inputs = dedup([...testStep.inputs, ...testAssets]);
         const supplementalRoot = verificationSupplementRoot(testStep);
         if (!testStep.systemPrompt.includes(validationMarker)) {
-          testStep.systemPrompt +=
-            `\n\n${validationMarker}（强制）：本 ${testPhase} 阶段先检查 ${testAssets.join(', ')} ` +
-            `与配对测试计划的完整性和一致性，执行风险分析；只允许在 ${supplementalRoot} ` +
-            `新增本阶段拥有的聚焦补充测试，禁止修改配对基线测试和 src/**。` +
-            `补充完成后冻结“基线 + 补充”测试集，再使用 ${testCommand} 完整执行。` +
-            `涉及外部数据时使用 Record/Replay 保持可复现；真实用户场景由 Phase 交付门禁统一执行。` +
-            `每个独立问题写入 qualityAssessment.findings，并提供同一问题重现时稳定复用的机器 code；基线测试缺陷使用 test-defect + paired-source，` +
-            `补充测试缺陷使用 test-defect + current-step，` +
-            `已接受契约仍有效但实现错误时使用 product-defect，已接受能力或契约必须调整时使用 change-request；` +
-            `状态码、超时、异常和空结果只作为证据，不能直接决定二者。测试不完整使用 test-incomplete，依赖问题使用 dependency。`;
-          testStep.acceptance +=
-            ` 基线与风险补充测试已冻结并由 ${testCommand} 执行成功；本阶段未改写基线测试或产品代码。`;
+          const contract = calibrationText(locale).independentAcceptance;
+          testStep.systemPrompt += `\n\n${validationMarker}${contract.prompt({ testPhase,
+            testAssets: testAssets.join(', '), supplementalRoot, testCommand })}`;
+          testStep.acceptance += contract.acceptance(testCommand);
         }
         testStep.tools = ensureEssentialToolRefs(testStep);
       }
@@ -1289,7 +1379,8 @@ function uniqueRunnableTestPath(
 // positive, and one of them held the exact diagnosis for a defect that later took a manual
 // investigation to find. They simply never reached a model.
 //
-// That knowledge belongs in the Debug Wiki (`src/core/debug_wiki.ts`, `debug-wiki/wiki/**`), which
+// That knowledge belongs in the Debug Wiki (`src/infrastructure/knowledge/file_debug_wiki.ts`,
+// `debug-wiki/wiki/**`), which
 // is retrieved for real and beats a static table on every axis that matters here: it matches on the
 // DebugBrief rather than on raw prose, it records use and confidence so a bad entry decays, and it
 // presents itself to the model as a hypothesis rather than as a command. The general rules were

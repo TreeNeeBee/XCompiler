@@ -14,7 +14,7 @@
 |---|---|---|
 | **LLM 服务** | OpenRouter API key（默认 Free mode）**或** 任一 OpenAI-compatible endpoint；Ollama 可作为本地备选 | XCompiler 的所有 Agent 推理 |
 | **Git** | 任意现代版本 | XCompiler 在 workspace 内做 snapshot/revert（每个 Step 一次提交）|
-| **Python 3.11+** | （仅 `sandbox=subprocess` 必需，docker 模式可省）| 沙盒内运行 pip / pytest |
+| **Python 3.11+** | （仅 `sandbox=subprocess` 必需，docker 模式可省）| 沙盒内运行 pip / pytest；单元测试阶段用 pytest-cov 测覆盖率（随工程依赖安装到沙盒，无需在主机安装） |
 
 > **网络要求**：沙盒在 `pip install -r requirements.txt` 时需要可达的 PyPI 镜像。建议在 shell 注入：
 > `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`（或阿里云、内网 mirror）。
@@ -48,10 +48,17 @@ cp .env.example .env
 cp config.example.yaml config.yaml
 # 关键字段（详见 README.md 与 docs/openrouter.md）：
 #   llm.providers.<name>.type: openai | ollama
-#   llm.roles.{Planner|Architect|Coder|Tester|Debugger}: provider 名数组
+#   llm.pools.{management|planning|design|coding|testing}: provider 名数组
+#   llm.fallbacks: 角色默认池共用的可选 provider 名数组
 #   agent.sandboxes.python.mode / agent.sandboxes.typescript.mode: subprocess | docker
 #   agent.max_rounds_per_step / max_debug_rounds_per_step
 ```
+
+0.4 开发分支使用具名模型池，旧的 `llm.roles` 和 `llm.role_fallbacks` 配置需要改写。
+五个默认池都必须存在且非空；多个角色可以共用同一个池，池中的 provider 必须先在
+`llm.providers` 定义。角色默认池包含全局 `fallbacks`，Router 按有效评分选择允许的候选。
+执行者的 `modelPool` 显式覆盖则只使用覆盖池，不继承全局 fallback，即使覆盖池与默认池同名也是如此；
+它需要的备用 provider 应直接写进覆盖池。Debug 不再单独配置模型池，而是沿用 Step 执行者的池。
 
 ### 1.3 构建并安装为全局命令
 
@@ -135,8 +142,9 @@ npm run package:all
 dist/pkg/
 ├── xcompiler-linux-x64/
 │   ├── xcompiler                      # ELF 64-bit, x86_64
-│   ├── README.md  LICENSE  NOTICE
+│   ├── README.md  LICENSE  NOTICE  VERSION
 │   ├── config.example.yaml  .env.example
+│   ├── rules/  skills/  debug-wiki/  docs/
 ├── xcompiler-linux-x64.tar.gz         # 打包发布用
 ├── xcompiler-linux-arm64/
 │   ├── xcompiler                      # ELF 64-bit, aarch64
@@ -149,8 +157,15 @@ dist/pkg/
 ├── xcompiler-win-x64/
 │   ├── xcompiler.exe                  # PE32+, x86_64 — ⚠️ v0.1.0 未在 Windows 实机验证
 │   └── ...
-└── xcompiler-win-x64.zip              # 需要本机有 zip 命令；否则只产生目录
+├── xcompiler-win-x64.zip              # 需要本机有 zip 命令
+└── SHA256SUMS                         # 覆盖目录中的全部压缩包
 ```
+
+单文件可执行程序随包携带 `rules/`、`debug-wiki/`、`skills/`，运行时从可执行文件所在目录读取；未设置 `XC_PATH` 时，debug wiki 的工作副本也写在该目录的 `.xcompiler/debug-wiki`。重新打包会替换整个目录，要长期保留 debug wiki 积累的修复经验，运行时设置 `XC_PATH`（例如 `~/.xc`）。
+
+`dist/pkg` 保存最近一次完整构建的产物。可逐个目标打包，只有构建输入相同、归档校验通过的旧目标才会保留。所有本次目标通过签名、适用的冒烟检查和归档校验后，才替换输出目录。打包失败时保留上一次完整输出。
+
+原生包与 npm 包都从 `package.json` 的 `files` 读取发布资源清单。新增随包发布的 Rule、Skill 或 Debug Wiki 页面时，把文件路径加入清单。
 
 > **macOS Apple Silicon 原生目标为 macos-arm64**；`npm run package` 会在 Apple Silicon Mac 上自动选择该目标。
 > 关键点：

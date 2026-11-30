@@ -1,8 +1,10 @@
-import { createObjectEnvelope } from '../../domain/objects/object_envelope.js';
+import { createObjectEnvelope, reviseObjectEnvelope } from '../../domain/objects/object_envelope.js';
+import { VERIFICATION_STEP_TYPES, type Step } from '../../domain/steps/step.js';
 import type { ObjectId } from '../../domain/identity/object_id.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import {
   TicketSchema,
+  isDiagnosisWithdrawn,
   sameFailureIdentity,
   workStepId,
   type BugTicket,
@@ -21,6 +23,7 @@ import { createDomainEvent } from '../observability/domain_event_factory.js';
 import type { PersistedDomainObject } from '../../domain/objects/persisted.js';
 import { GovernanceService } from './governance_service.js';
 import { TicketWorkflow } from './ticket_workflow.js';
+import { TicketModelFeedbackService } from './ticket_model_feedback.js';
 
 export class TicketRegistrationService {
   private readonly roles: RoleRegistry;
@@ -38,7 +41,7 @@ export class TicketRegistrationService {
   async register(ticketId: ObjectId): Promise<Ticket> {
     const ticket = await this.requireTicket(ticketId);
     if (ticket.registeredAt) {
-      if (ticket.type !== 'bug' || ticket.duplicateOfTicketId) return ticket;
+      if (ticket.type !== 'bug' || ticket.duplicateOfTicketId || isDiagnosisWithdrawn(ticket)) return ticket;
       return this.checkAndParkDuplicate(ticket, await this.projectManager(ticket.projectId));
     }
     const creator = await this.roles.require(ticket.creatorActorId);
@@ -50,11 +53,11 @@ export class TicketRegistrationService {
       {
         eventType: 'created',
         initiatorActorId: creator.id,
-        initiatorRole: creator.role,
+        initiatorRole: creator.roleId,
         reasonCode: pmIntake ? 'pm.problem_report_materialized' : 'ticket.created_by_context_owner',
         reason: pmIntake
           ? `Project Manager created ${ticket.type} from a validated external problem report.`
-          : `${creator.role} created ${ticket.type} with source context.`,
+          : `${creator.roleId} created ${ticket.type} with source context.`,
         correlationId: ticket.source.correlationId,
         causationId: ticket.source.causationId,
         occurredAt: ticket.submittedAt,
@@ -62,7 +65,7 @@ export class TicketRegistrationService {
       {
         eventType: 'submitted',
         initiatorActorId: creator.id,
-        initiatorRole: creator.role,
+        initiatorRole: creator.roleId,
         reasonCode: pmIntake ? 'pm.problem_report_accepted' : 'ticket.submitted_to_pm',
         reason: pmIntake
           ? 'Project Manager accepted the report into the Phase Ticket workflow.'
@@ -82,10 +85,15 @@ export class TicketRegistrationService {
         occurredAt: now,
       },
     ]);
-    const registered = TicketSchema.parse({ ...built.ticket, registeredAt: now });
+    const candidate = TicketSchema.parse({ ...built.ticket, registeredAt: now });
+    const feedback = ticket.type === 'bug' && await this.findOriginalBug(ticket)
+      ? { ticket: candidate, events: [] }
+      : await new TicketModelFeedbackService(this.repository).registration(candidate);
+    const registered = feedback.ticket;
     await this.repository.commit([
       ...built.events,
       registered,
+      ...feedback.events,
       createDomainEvent({
         projectId: ticket.projectId,
         aggregate: { id: ticket.id, objectType: 'ticket' },
@@ -106,23 +114,7 @@ export class TicketRegistrationService {
 
   /** PM compares registered Bugs before assignment and records the selected routing outcome. */
   private async checkAndParkDuplicate(incoming: BugTicket, pm: ActorRegistration): Promise<BugTicket> {
-    const earlier = (candidate: BugTicket) =>
-      candidate.submittedAt < incoming.submittedAt ||
-      (candidate.submittedAt === incoming.submittedAt && candidate.id < incoming.id);
-    const original = (await this.tickets.list())
-      .filter((ticket): ticket is BugTicket =>
-        ticket.type === 'bug' &&
-        ticket.id !== incoming.id &&
-        ticket.projectId === incoming.projectId &&
-        ticket.registeredAt !== undefined &&
-        ticket.duplicateOfTicketId === undefined &&
-        ticket.state !== 'closed' &&
-        ticket.state !== 'cancelled' &&
-        ticket.failure.targetStepId === incoming.failure.targetStepId &&
-        sameFailureIdentity(ticket.failure.identity, incoming.failure.identity) &&
-        earlier(ticket))
-      .sort((left, right) =>
-        left.submittedAt.localeCompare(right.submittedAt) || left.id.localeCompare(right.id))[0];
+    const original = await this.findOriginalBug(incoming);
     if (!original) return incoming;
     const now = new Date().toISOString();
     const governance = await this.governance.prepareDecision({
@@ -158,12 +150,74 @@ export class TicketRegistrationService {
     ]);
   }
 
+  private async findOriginalBug(incoming: BugTicket): Promise<BugTicket | undefined> {
+    const earlier = (candidate: BugTicket) =>
+      candidate.submittedAt < incoming.submittedAt ||
+      (candidate.submittedAt === incoming.submittedAt && candidate.id < incoming.id);
+    return (await this.tickets.list())
+      .filter((ticket): ticket is BugTicket =>
+        ticket.type === 'bug' &&
+        ticket.id !== incoming.id &&
+        ticket.projectId === incoming.projectId &&
+        ticket.registeredAt !== undefined &&
+        ticket.duplicateOfTicketId === undefined &&
+        ticket.state !== 'closed' &&
+        ticket.state !== 'cancelled' &&
+        ticket.failure.targetStepId === incoming.failure.targetStepId &&
+        sameFailureIdentity(ticket.failure.identity, incoming.failure.identity) &&
+        earlier(ticket))
+      .sort((left, right) =>
+        left.submittedAt.localeCompare(right.submittedAt) || left.id.localeCompare(right.id))[0];
+  }
+
   async registerProjectTickets(projectId: ObjectId): Promise<Ticket[]> {
+    await this.migrateProjectReporters(projectId);
     const objects = await this.repository.list({ objectType: 'ticket', projectId });
     const tickets = objects.filter((object): object is Ticket => object.objectType === 'ticket');
     const registered: Ticket[] = [];
     for (const ticket of tickets) registered.push(await this.register(ticket.id));
     return registered;
+  }
+
+  /** Explicit, append-only migration of the pre-reporter format; never a closure verdict. */
+  async migrateProjectReporters(projectId: ObjectId): Promise<number> {
+    const objects = await this.repository.list({ objectType: 'ticket', projectId });
+    let count = 0;
+    for (const object of objects) {
+      if (object.objectType !== 'ticket' || object.type === 'change-request' || object.reporterActorId) continue;
+      if (object.state === 'closed' || object.state === 'cancelled') continue;
+      const ticket = await this.requireTicket(object.id);
+      if (ticket.reporterActorId) continue;
+      const legacyDevelopmentBug = ticket.type === 'bug' &&
+        !VERIFICATION_STEP_TYPES.some((type) => type === ticket.failure.failedStepType);
+      const reporterActorId = legacyDevelopmentBug
+        ? await this.discovererActorIdForStep(ticket.verificationContract.verificationStepId)
+        : ticket.creatorActorId;
+      const reporter = await this.roles.require(reporterActorId);
+      if (reporter.projectId !== projectId) throw new Error(`Reporter for ${ticket.name} belongs to another Project`);
+      const pm = await this.projectManager(projectId);
+      const built = await this.traces.build(ticket, [{
+        eventType: 'correction', initiatorActorId: pm.id, initiatorRole: pm.roleId,
+        reasonCode: 'ticket.reporter_migrated',
+        reason: legacyDevelopmentBug
+          ? 'Legacy development-created Bug: acceptance assigned to its original verification Step; creator and evidence preserved.'
+          : 'Legacy Ticket: acceptance assigned to its original creator.',
+        evidenceRefs: [ticket.creatorActorId, reporterActorId],
+        correlationId: ticket.source.correlationId, causationId: ticket.id,
+      }]);
+      const migrated = TicketSchema.parse({
+        ...built.ticket, ...reviseObjectEnvelope(ticket), reporterActorId,
+      });
+      await this.repository.commit([...built.events, migrated, createDomainEvent({
+        projectId, aggregate: { id: ticket.id, objectType: 'ticket' },
+        eventType: 'ticket.reporter_migrated',
+        payload: { creatorActorId: ticket.creatorActorId, reporterActorId, legacyDevelopmentBug },
+        phaseId: ticket.phaseId, ticketId: ticket.id, correlationId: ticket.source.correlationId,
+        causationId: ticket.id, objectRevision: migrated.revision,
+      })]);
+      count += 1;
+    }
+    return count;
   }
 
   /**
@@ -190,7 +244,7 @@ export class TicketRegistrationService {
         const built = await this.traces.build(ticket, [{
           eventType: 'queued',
           initiatorActorId: pm.id,
-          initiatorRole: pm.role,
+          initiatorRole: pm.roleId,
           reasonCode: 'pm.delivery_gate_batch_order',
           reason: `${ticket.name} waits for ${predecessor.name} so corrective V-model chains do not overlap.`,
           evidenceRefs: [predecessor.id],
@@ -209,6 +263,16 @@ export class TicketRegistrationService {
     return registered;
   }
 
+  /** Capacity is the only dispatch refusal which may leave a ready Ticket in the queue. */
+  async capacityBlockers(ticket: Ticket, step: Step): Promise<ActorRegistration[]> {
+    const current = await this.assignmentForRouting(ticket, step);
+    if (current?.reusable) return [];
+    if (ticket.state !== 'deliver') return this.roles.capacityBlockers(ticket, step);
+    if (!ticket.reporterActorId) return []; // Normal routing reports the missing reporter.
+    const { actor, reason } = await this.roles.ineligibilityOf(ticket.reporterActorId, ticket, step, { ignoreCapacity: true });
+    return !reason && actor.activeAssignmentIds.length >= actor.capacity ? [actor] : [];
+  }
+
   async routeAndAssign(
     ticketId: ObjectId,
     options: {
@@ -223,6 +287,11 @@ export class TicketRegistrationService {
     } = {},
   ): Promise<{ ticket: Ticket; assignment: TicketAssignment }> {
     let ticket = await this.register(ticketId);
+    if (ticket.state === 'rejected') throw new Error(`Rejected Ticket ${ticket.name} is held by Project Manager for diagnosis review`);
+    if (isDiagnosisWithdrawn(ticket)) {
+      throw new Error(`Withdrawn Ticket ${ticket.name} cannot be assigned`);
+    }
+    if (ticket.state === 'deliver' && !ticket.reporterActorId) throw new Error(`Ticket ${ticket.name} needs reporter migration before acceptance`);
     if (ticket.duplicateOfTicketId) {
       throw new Error(
         `Duplicate Ticket ${ticket.name} follows ${ticket.duplicateOfTicketId} and must not be assigned`,
@@ -231,23 +300,21 @@ export class TicketRegistrationService {
     const routingStepId = options.forStepId ?? workStepId(ticket);
     const stepObject = routingStepId ? await this.repository.read(routingStepId) : undefined;
     const step = stepObject?.objectType === 'step' ? stepObject : undefined;
-    let releasedAssignment: TicketAssignment | undefined;
-    if (ticket.activeAssignmentId) {
-      const existing = await this.repository.read(ticket.activeAssignmentId);
-      if (existing.objectType !== 'ticket-assignment') {
-        throw new Error(`Ticket ${ticket.name} active assignment is invalid`);
+    const current = await this.assignmentForRouting(ticket, step, options.administrative === true);
+    if (current?.reusable) {
+      const { assignment, owner } = current;
+      if (!options.administrative && assignment.capacityConsumed && !owner.activeAssignmentIds.includes(assignment.id)) {
+        await this.repository.commit([reviseActor(owner, { activeAssignmentIds: [...owner.activeAssignmentIds, assignment.id] })]);
       }
-      const owner = await this.roles.resolve(existing.assigneeActorId);
-      // A Change Request keeps propagating into Steps owned by other roles; when the current owner
-      // cannot perform the next application, PM releases and re-routes instead of failing the Ticket.
-      const blocked = this.roles.ineligibility(owner, ticket, step, { ignoreAssignmentId: existing.id });
-      if (!blocked) return { ticket, assignment: existing };
-      releasedAssignment = existing;
+      return { ticket, assignment };
     }
+    const releasedAssignment = current?.assignment;
     const parentAssignment = options.inheritedFromTicketId
       ? await this.assignmentForTicket(options.inheritedFromTicketId)
       : undefined;
-    const assignee = parentAssignment
+    const assignee = ticket.state === 'deliver'
+      ? await this.reporterFor(ticket, step, options.administrative === true)
+      : parentAssignment
       ? await this.requireEligibleInheritedOwner(ticket, parentAssignment.assigneeActorId, step)
       : await this.roles.route(ticket, step, { ignoreCapacity: options.administrative === true });
     const pm = await this.projectManager(ticket.projectId);
@@ -267,7 +334,7 @@ export class TicketRegistrationService {
       capacityConsumed: !parentAssignment && options.administrative !== true,
       state: 'accepted',
       requiredCapabilities: routingRequirement(ticket, step).capabilities,
-      reason: `Selected ${assignee.role} by capability, readiness, capacity, quality, and stable tie-break.`,
+      reason: `Selected ${assignee.roleId} by capability, readiness, capacity, quality, and stable tie-break.`,
       proposedAt: now,
       acceptedAt: now,
     });
@@ -276,7 +343,7 @@ export class TicketRegistrationService {
         ? [{
             eventType: 'reassigned' as const,
             initiatorActorId: pm.id,
-            initiatorRole: pm.role,
+            initiatorRole: pm.roleId,
             assignmentId: releasedAssignment.id,
             fromOwnerActorId: releasedAssignment.assigneeActorId,
             toOwnerActorId: assignee.id,
@@ -293,7 +360,7 @@ export class TicketRegistrationService {
       {
         eventType: 'routed',
         initiatorActorId: pm.id,
-        initiatorRole: pm.role,
+        initiatorRole: pm.roleId,
         assignmentId: assignment.id,
         toOwnerActorId: assignee.id,
         reasonCode: 'pm.capability_route',
@@ -304,7 +371,7 @@ export class TicketRegistrationService {
       {
         eventType: 'assignment_proposed',
         initiatorActorId: pm.id,
-        initiatorRole: pm.role,
+        initiatorRole: pm.roleId,
         assignmentId: assignment.id,
         toOwnerActorId: assignee.id,
         toAssignmentState: 'proposed',
@@ -316,7 +383,7 @@ export class TicketRegistrationService {
       {
         eventType: 'accepted',
         initiatorActorId: assignee.id,
-        initiatorRole: assignee.role,
+        initiatorRole: assignee.roleId,
         assignmentId: assignment.id,
         toOwnerActorId: assignee.id,
         fromAssignmentState: 'proposed',
@@ -329,12 +396,13 @@ export class TicketRegistrationService {
     ]);
     ticket = TicketSchema.parse({
       ...built.ticket,
+      ...(ticket.type === 'change-request' && ticket.state !== 'deliver' ? { reporterActorId: assignee.id } : {}),
       assignmentIds: [...ticket.assignmentIds, assignment.id],
       activeAssignmentId: assignment.id,
     });
     const routingOptions = (await this.roles.routingActors(ticket.projectId))
-      .filter(({ actor, definition }) =>
-        actor.state === 'active' && definition.supportedTicketTypes.includes(ticket.type))
+      .filter(({ actor, profile }) =>
+        actor.state === 'active' && profile.supportedTicketTypes.includes(ticket.type))
       .map(({ actor }) => actor.name);
     const routingDecision = await this.governance.prepareDecision({
       projectId: ticket.projectId,
@@ -435,9 +503,7 @@ export class TicketRegistrationService {
   async discovererActorIdForStep(stepId: ObjectId): Promise<ObjectId> {
     const object = await this.repository.read(stepId);
     if (object.objectType !== 'step') throw new Error(`Object ${stepId} is not a Step`);
-    const actor = (await this.roles.actors(object.projectId)).find(
-      (candidate) => candidate.role === object.role && candidate.state === 'active',
-    );
+    const actor = await this.roles.workOwnerFor(object);
     if (!actor) throw new Error(`Step ${object.name} has no active discovering actor`);
     return actor.id;
   }
@@ -459,23 +525,36 @@ export class TicketRegistrationService {
 
   private async projectManager(projectId: ObjectId): Promise<ActorRegistration> {
     const actors = await this.roles.actors(projectId);
-    const pm = actors.find((actor) => actor.role === 'project-manager' && actor.state === 'active');
+    const pm = actors.find((actor) => actor.roleId === 'project-manager' && actor.state === 'active');
     if (!pm) throw new Error(`Project ${projectId} has no active Project Manager`);
     return pm;
   }
 
   private assertCreationAuthority(ticket: Ticket, creator: ActorRegistration): void {
     const pmIntake = ticket.source.kind === 'pm-intake';
-    const pmOwned = ticket.type === 'epic' || ticket.type === 'story' || pmIntake;
-    if (pmOwned && creator.role !== 'project-manager') {
+    const pmOwned = ticket.type === 'epic' || ticket.type === 'story' || (pmIntake && creator.roleId === 'project-manager' && ticket.type !== 'bug');
+    if (pmOwned && creator.roleId !== 'project-manager') {
       throw new Error(`${ticket.type} ${ticket.name} must be created by Project Manager`);
     }
-    if (!pmOwned && creator.role === 'project-manager') {
+    if (!pmOwned && creator.roleId === 'project-manager') {
       throw new Error(`${ticket.type} ${ticket.name} must be created by its context-owning source, not Project Manager`);
     }
     if (creator.projectId !== ticket.projectId) {
       throw new Error(`Ticket ${ticket.name} creator belongs to another Project`);
     }
+  }
+
+  private async assignmentForRouting(ticket: Ticket, step?: Step, ignoreCapacity = false) {
+    if (!ticket.activeAssignmentId) return undefined;
+    const assignment = await this.repository.read(ticket.activeAssignmentId);
+    if (assignment.objectType !== 'ticket-assignment') throw new Error(`Ticket ${ticket.name} active assignment is invalid`);
+    const owner = await this.roles.resolve(assignment.assigneeActorId);
+    // A Change Request may resume on another Step. Reuse its assignment only if its owner
+    // can do the current work, counting an already-reserved slot only once.
+    const reusable = assignment.state === 'accepted' &&
+      (ticket.state !== 'deliver' || assignment.assigneeActorId === ticket.reporterActorId) &&
+      !this.roles.ineligibility(owner, ticket, step, { ignoreAssignmentId: assignment.id, ignoreCapacity });
+    return { assignment, owner: owner.actor, reusable };
   }
 
   private async assignmentForTicket(ticketId: ObjectId): Promise<TicketAssignment> {
@@ -488,22 +567,21 @@ export class TicketRegistrationService {
     return object;
   }
 
+  private async reporterFor(ticket: Ticket, step: Parameters<RoleRegistry['eligible']>[1], administrative: boolean) {
+    const { actor, reason } = await this.roles.ineligibilityOf(ticket.reporterActorId!, ticket, step, { ignoreCapacity: administrative });
+    if (reason) throw new Error(`Reporter ${actor.name} cannot accept ${ticket.name}: ${reason}`);
+    return actor;
+  }
+
   private async requireEligibleInheritedOwner(
     ticket: Ticket,
     actorId: ObjectId,
     step: Parameters<RoleRegistry['eligible']>[1],
   ): Promise<ActorRegistration> {
-    const { actor, definition } = await this.roles.resolve(actorId);
-    const required = new Set(ticket.requiredCapabilities);
     // Deliberately not a capacity check: an inherited assignment consumes none, so refusing a parent
     // owner who is already at capacity would strand its own sub-Ticket.
-    if (
-      actor.state !== 'active' ||
-      actor.role !== ticket.role ||
-      !definition.supportedTicketTypes.includes(ticket.type) ||
-      (step && definition.supportedStepTypes.length > 0 && !definition.supportedStepTypes.includes(step.type)) ||
-      [...required].some((capability) => !definition.capabilities.includes(capability))
-    ) {
+    const { actor, reason } = await this.roles.ineligibilityOf(actorId, ticket, step, { ignoreCapacity: true });
+    if (reason) {
       throw new Error(`Parent Ticket owner ${actor.name} cannot inherit ${ticket.name}`);
     }
     return actor;

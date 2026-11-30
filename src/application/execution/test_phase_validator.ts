@@ -1,21 +1,23 @@
+import { getPromptLocale, tFor } from '../../i18n/index.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Workspace } from '../../workspace/workspace.js';
-import { testPlanDocForIteration } from '../../core/docs.js';
+import { testPlanDocForIteration } from '../../domain/planning/document_contract.js';
 import {
   V_MODEL_TEST_TO_SOURCE_PHASE,
   type Plan,
   type Step,
-} from '../../core/plan.js';
+} from '../../domain/planning/execution_plan.js';
 import {
   inspectPairedSourceTests,
   type PairedSourceTestInspection,
-} from '../../core/paired_test_contract.js';
+} from './paired_test_contract.js';
 import {
   pairedTestAssetPaths,
+  planInspectorPaths,
   verificationSupplementRoot,
   verificationSupplementUpwardPrefix,
-} from '../../core/test_assets.js';
+} from '../../domain/quality/test_assets.js';
 import {
   hasExecutableTestDeclaration,
   isTestFilePath,
@@ -29,6 +31,11 @@ export interface PairedTestAssetInspection {
   testPlanPath?: string;
   missing: string[];
   invalid: string[];
+  /**
+   * This Step's own supplements that are not executable tests. They never fail the entry inspection:
+   * only this Step may repair them, and it can only do so once it runs.
+   */
+  invalidSupplements: string[];
   /** Structured baseline evidence retained for deterministic Runtime KPI measurement. */
   sourceContracts: PairedSourceTestInspection[];
   failureLog: string;
@@ -39,7 +46,7 @@ export class TestPhaseValidator {
   constructor(private readonly workspace: Workspace) {}
 
   testArgs(plan: Plan, step: Step): string[] {
-    return pairedTestAssetPaths(plan.steps, step, plan.language)
+    return pairedTestAssetPaths(plan.steps, step, plan.language, planInspectorPaths(plan))
       .map((testPath) => normalizeGitPath(testPath));
   }
 
@@ -65,9 +72,10 @@ export class TestPhaseValidator {
     const invalid: string[] = [];
     const sourceContracts: PairedSourceTestInspection[] = [];
     const supplementalRoot = this.supplementalRoot(step);
+    const inspectors = planInspectorPaths(plan);
     const illegallyOwnedTests = step.outputs
       .map((output) => normalizeGitPath(output))
-      .filter((output) => isTestFilePath(output) && !output.startsWith(supplementalRoot));
+      .filter((output) => isTestFilePath(output) && !inspectors.has(output) && !output.startsWith(supplementalRoot));
 
     if (testArgs.length === 0) invalid.push(`${step.phase} has no executable paired baseline test`);
     if (illegallyOwnedTests.length > 0) {
@@ -87,13 +95,7 @@ export class TestPhaseValidator {
         invalid.push(`${file}: no executable test case declaration found`);
       }
     }
-    for (const file of supplementalTestArgs) {
-      const content = await this.workspace.readFile(file).catch(() => '');
-      if (!content.trim()) invalid.push(`${file}: empty supplemental test`);
-      else if (!hasExecutableTestDeclaration(content, plan.language)) {
-        invalid.push(`${file}: no executable supplemental test case declaration found`);
-      }
-    }
+    const invalidSupplements = await this.invalidSupplementsOf(plan, supplementalTestArgs);
     const sourcePhase = V_MODEL_TEST_TO_SOURCE_PHASE[
       step.phase as keyof typeof V_MODEL_TEST_TO_SOURCE_PHASE
     ];
@@ -113,6 +115,7 @@ export class TestPhaseValidator {
       testPlanPath,
       missing,
       invalid,
+      invalidSupplements,
       sourceContracts,
       failureLog: ok ? '' : [
         `${step.id} ${step.phase} delivery-gate entry inspection failed.`,
@@ -134,6 +137,30 @@ export class TestPhaseValidator {
     };
   }
 
+  /**
+   * This Step's supplements that are not executable tests.
+   *
+   * Checked apart from the baseline because the owners differ. Failing the entry inspection on them
+   * handed a defect only this Step could repair to its paired source, which may not write there,
+   * while this Step never got a turn: a live UNIT_TEST Step whose earlier attempt had left two probe
+   * scripts in its supplement root failed three attempts in a second without a model call.
+   */
+  async invalidSupplements(plan: Plan, step: Step): Promise<string[]> {
+    return this.invalidSupplementsOf(plan, await this.supplementalTestArgs(plan, step));
+  }
+
+  private async invalidSupplementsOf(plan: Plan, supplements: readonly string[]): Promise<string[]> {
+    const invalid: string[] = [];
+    for (const file of supplements) {
+      const content = await this.workspace.readFile(file).catch(() => '');
+      if (!content.trim()) invalid.push(`${file}: empty supplemental test`);
+      else if (!hasExecutableTestDeclaration(content, plan.language)) {
+        invalid.push(`${file}: no executable supplemental test case declaration found`);
+      }
+    }
+    return invalid;
+  }
+
   private async supplementalTestArgs(plan: Plan, step: Step): Promise<string[]> {
     const root = this.supplementalRoot(step);
     const files: string[] = [];
@@ -144,6 +171,19 @@ export class TestPhaseValidator {
       .filter((file) => plan.language === 'typescript' ? /\.(?:test|spec)\.tsx?$/u.test(file) : true)
       .sort();
   }
+}
+
+/**
+ * What this Step has to do about supplements that are not tests. There is no tool that deletes a
+ * file, and an emptied one is still invalid, so the action named is the one the Step can take.
+ */
+export function renderInvalidSupplementRepair(
+  supplementRoot: string,
+  invalidSupplements: readonly string[],
+  language: Plan['language'],
+): string {
+  // The model reads this, so it follows the prompt language.
+  return tFor(getPromptLocale()).prompts.invalidSupplementRepair(supplementRoot, invalidSupplements, language);
 }
 
 async function walk(abs: string, rel: string, out: string[]): Promise<void> {

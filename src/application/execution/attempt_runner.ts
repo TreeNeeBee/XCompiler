@@ -1,17 +1,26 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { ExecutionTurnRequestConfigurationError, type ExecutionPromptContext, type ExecutionTurnRequestPortFactory } from './execution_turn_request.js';
 import type { AuditLogger } from '../../audit/audit.js';
 import type { WorkspaceKind } from '../../domain/workspace/change_set.js';
-import { stepContextFingerprint, xcompilerBuildId } from '../../core/build_identity.js';
+import { stepContextFingerprint, xcompilerBuildId } from '../identity/build_identity.js';
 import { resolveFileTreeService } from '../workspace/file_tree_resolver.js';
 import {
+  isOutputMutationTool,
   StepExecutor,
   type AdvisoryFailureRule,
   type ExecutorRunResult,
   type ToolCallRecord,
 } from '../../agents/executor.js';
 import { ensureEssentialToolRefs } from '../../agents/calibration.js';
-import { buildDebugBrief, buildFailureSignature, type DebugBrief } from '../../core/debug_brief.js';
+import { buildDebugBrief, buildFailureSignature, type DebugBrief } from './debug_brief.js';
 import type { DomainLog } from '../../domain/observability/records.js';
-import { DebugWiki, defaultDebugWikiPath, type DebugWikiMatch } from '../../core/debug_wiki.js';
+import {
+  EmptyDebugWiki,
+  type DebugWikiMatch,
+  type DebugWikiPort,
+} from '../knowledge/debug_wiki.js';
 import {
   ContextAssembler,
   type AssembledContext,
@@ -22,33 +31,47 @@ import {
   computeStepAllowedWrites,
   stepContextChars,
 } from './execution_context.js';
+import { earlierPhaseTestOwners } from './earlier_phase_test_owners.js';
 import {
+  contractBasisDocuments, inheritedTestAssets, isExecutableTestPath, requiresContractBasisJudgement,
+  type TestAssetOwnerStep,
+} from '../../domain/quality/test_assets.js';
+import type { Phase } from '../../domain/phases/phase.js';
+import { resolveContractBasis, type ContractBasisResolution, type ContractBasisSources } from './contract_basis.js';
+import { ContractBasisJudgementError, oversizedContractBasisEvidence, type ContractBasisJudge } from './contract_basis_judge.js';
+import {
+  renderInvalidSupplementRepair,
   TestPhaseValidator,
   type PairedTestAssetInspection,
 } from './test_phase_validator.js';
 import {
   inspectPairedSourceTests,
   mergePairedSourceTestQuality,
-} from '../../core/paired_test_contract.js';
+} from './paired_test_contract.js';
 import { normalizeGitPath } from './v_model_policy.js';
-import { TEST_FIXTURE_DIR } from '../../core/external_dependency_contract.js';
-import { getLanguageProfile, type LanguageProfile } from '../../core/language.js';
-import { inspectLanguageProjectContract } from '../../core/language_project_contract.js';
-import type { Plan, Step as ExecutionStep } from '../../core/plan.js';
-import type { StageQualityAssessment } from '../../core/quality_gate.js';
-import { STEP_TYPE_ORDER, type Step, type StepType } from '../../domain/steps/step.js';
+import { ticketContextSnapshot } from './ticket_prompt_context.js';
+import { TEST_FIXTURE_DIR } from '../../domain/quality/external_dependency.js';
+import { getLanguageProfile, type LanguageProfile } from './language_support.js';
+import { inspectLanguageProjectContract } from './language_project_contract.js';
+import type { Language, Plan, Step as ExecutionStep } from '../../domain/planning/execution_plan.js';
+import type { StageQualityAssessment } from '../../domain/quality/stage_quality.js';
+import { STEP_TYPE_ORDER, VERIFICATION_TO_SOURCE_STEP, type Step, type StepType, type VerificationStepType } from '../../domain/steps/step.js';
 import {
   TicketSchema,
   appendTicketCommit,
+  appendTicketContractBases,
   type BugTicket,
   type Ticket,
   type TicketCommit,
+  type TicketContractBasis,
   type TicketWorkspaceBinding,
 } from '../../domain/tickets/ticket.js';
+import { testSelectorPath } from '../../domain/tickets/failure_identity.js';
+import { originalBugTestSelectors } from '../project_management/bug_verification.js';
 import { reviseObjectEnvelope } from '../../domain/objects/object_envelope.js';
 import { QualityAssessmentService } from './quality_assessment_service.js';
 import type { QualityAssessment } from '../../domain/quality/quality.js';
-import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
+import { FINDING_TARGET_STEP_TYPE, type DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
 import type { Changelist } from '../../domain/evidence/evidence.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import { DomainAuditTrail } from '../observability/domain_audit_trail.js';
@@ -64,6 +87,9 @@ import {
   EditGuard,
   resolveWriteChunkBytes,
   isAllowedWrite,
+  type ContractBasisGate,
+  type ContractBasisProposal,
+  type ContractBasisVerdict,
   type ToolContext,
   type ToolExecutionReporter,
   type ToolPermissionRequester,
@@ -71,13 +97,24 @@ import {
 } from '../../tools/index.js';
 import type { Workspace } from '../../workspace/workspace.js';
 import type { GitService } from '../../workspace/git.js';
-import { isCancellationError } from '../../core/cancellation.js';
+import { isCancellationError } from '../../util/cancellation.js';
+import { AuditPersistenceError } from '../../audit/errors.js';
 import {
   classifyFailure,
+  failureMissingOutputs,
+  isEvidencePersistenceFailure,
+  priorAttemptFailure,
   type AttemptFailure,
   type AttemptFailureKind,
 } from './failure_classification.js';
-import { collectTestOutcomes, type TestOutcome } from './test_outcome.js';
+import {
+  collectTestOutcomes, collectVerificationRuns, unresolvedTestFailures, type TestOutcome,
+} from './test_outcome.js';
+import { acceptedContractChanges } from './accepted_contract_changes.js';
+import { getPromptLocale, tFor } from '../../i18n/index.js';
+import { planContractFor } from './plan_contract.js';
+import { roleProfile, type RoleId } from '../../domain/workflow/role.js';
+import { defaultRoleForStep, stepWork, type WorkId } from '../../domain/workflow/work.js';
 import type { RecordReplayController } from '../record_replay/controller.js';
 import {
   reconcileMeasuredQualityAssessment,
@@ -100,6 +137,8 @@ import {
   extractWorkspacePaths,
 } from './debug_context_snippets.js';
 import { resolveCorrectionChainOrigin } from './correction_provenance.js';
+import { moveIntoRuntimeTemp, stepAttemptTempDir, workingChanges } from '../../workspace/runtime_temp.js';
+import { runtimeOwnedFile } from '../../domain/workspace/runtime_owned_file.js';
 
 export {
   prioritizeAttemptFailureEvidence,
@@ -167,6 +206,9 @@ export interface AttemptRunnerOptions {
   /** Keeps ChangeSet recovery metadata aligned with commits made in its working copy. */
   recordChangeSetRevision?: (ticketId: Ticket['id'], revision: string) => Promise<void>;
   router: LLMRouter;
+  executionRequests?: ExecutionTurnRequestPortFactory;
+  /** Confirms a citation at the levels where a real citation alone proves too little. */
+  judgeContractBasis?: ContractBasisJudge;
   audit: AuditLogger;
   repository: DomainObjectRepositoryPort;
   plugins: PluginHost;
@@ -180,13 +222,7 @@ export interface AttemptRunnerOptions {
   requestPermission?: ToolPermissionRequester;
   onToolEvent?: ToolExecutionReporter;
   terminalOutput?: boolean;
-  debugWikiPath?: string;
-  /**
-   * Project-scoped Debug Wiki root, under container state. Without it findings would accumulate in
-   * the shared installation tier, where one project's build quirk becomes a retrieval candidate for
-   * every unrelated project.
-   */
-  projectDebugWikiPath?: string;
+  debugWiki?: DebugWikiPort;
   recordReplay?: RecordReplayController;
   abortSignal?: AbortSignal;
   /** Character budget for the assembled context block. Unset means no trimming. */
@@ -224,6 +260,8 @@ export interface AttemptResult {
   changedFiles: string[];
   changes?: Changelist['entries'];
   commit?: string;
+  /** Revision inspected by a retained CR diagnosis, including an unchanged attempt. */
+  diagnosisRevision?: string;
   /** Candidate inherited by any corrective Ticket routed from this rejected attempt. */
   workspaceBinding?: TicketWorkspaceBinding;
   solutionPlan?: string;
@@ -240,7 +278,7 @@ export class DomainAttemptRunner {
   private readonly registry: ToolRegistry;
   private readonly skills: SkillRegistry;
   private readonly quality: QualityAssessmentService;
-  private readonly wiki: DebugWiki;
+  private readonly wiki: DebugWikiPort;
   private readonly context: ContextAssembler;
   private readonly profile: LanguageProfile;
   private readonly traces: DomainAuditTrail;
@@ -251,11 +289,7 @@ export class DomainAttemptRunner {
     this.skills = options.skills ?? buildDefaultSkills();
     this.quality = new QualityAssessmentService(options.repository);
     this.traces = new DomainAuditTrail(options.repository);
-    this.wiki = new DebugWiki(
-      options.debugWikiPath ?? defaultDebugWikiPath(),
-      // Findings about this codebase go to the project tier; the installation tiers stay shared.
-      { projectPath: options.projectDebugWikiPath },
-    );
+    this.wiki = options.debugWiki ?? new EmptyDebugWiki();
     this.profile = getLanguageProfile(language);
     this.knowledge = new VerifiedBugKnowledgeService(options.repository, this.wiki, this.profile.id);
     this.context = new ContextAssembler(options.repository, {
@@ -281,6 +315,7 @@ export class DomainAttemptRunner {
   }
 
   async run(input: AttemptInput): Promise<AttemptResult> {
+    if (!this.options.executionRequests) throw new ExecutionTurnRequestConfigurationError();
     return this.runAttempt(input);
   }
 
@@ -378,16 +413,25 @@ export class DomainAttemptRunner {
       // live Debugger spent 26 attempts re-fixing an import error the Ticket was created for, which
       // an earlier round had already fixed, while the assertion actually failing never reached it.
       const { assembled, debugBrief } = await this.assembleContext(input);
-      const debugContext = input.ticket.type === 'bug'
+      const debugContext = input.ticket.type === 'bug' && input.mode !== 'verification'
         ? debugContextFrom(input.ticket, debugBrief!, assembled.debugWikiMatches)
         : undefined;
-      const retryFeedback = input.ticket.type === 'bug'
-        ? await this.latestAttemptFailure(input)
+      const previousAttempt = input.ticket.type === 'bug'
+        ? await this.latestFailureLog(input)
         : undefined;
+      const retryFeedback = previousAttempt
+        ? renderAttemptRetryFeedback(previousAttempt, input.executionStep.phase)
+        : undefined;
+      const previousFailure = priorAttemptFailure(previousAttempt?.data.structuredFailure);
+      const previousMissingOutputs = failureMissingOutputs(previousAttempt?.data.structuredFailure);
+      // The Bug's opening failure and the attempt since: either one owing outputs makes this an output repair.
+      const missingOutputs = input.ticket.type === 'bug'
+        ? [...new Set([...failureMissingOutputs(input.ticket.failure), ...previousMissingOutputs])]
+        : [];
       wikiMatches = assembled.debugWikiMatches;
-      if (wikiMatches.length > 0 && input.ticket.type === 'bug') {
+      if (debugContext && wikiMatches.length > 0) {
         await this.wiki.recordUse(wikiMatches.map((match) => match.entry.id), {
-          brief: debugContext!.brief,
+          brief: debugContext.brief,
           ticketId: input.ticket.id,
           stepId: input.domainStep.id,
           phase: input.executionStep.phase,
@@ -397,7 +441,20 @@ export class DomainAttemptRunner {
         });
       }
 
-      const environment = await this.buildEnvironment(scope, input, debugContext?.suggestions);
+      const environment = await this.buildEnvironment(scope, input, baseline, debugContext?.suggestions);
+      if (verificationInspection && verificationInspection.invalidSupplements.length > 0) {
+        // The defects found in the current candidate are part of what this attempt must repair.
+        environment.snippets.unshift({
+          source: 'runtime',
+          priority: 'required',
+          path: `.xcompiler/verification/${input.domainStep.name}-supplements.md`,
+          content: renderInvalidSupplementRepair(
+            this.testValidator(scope).supplementalRoot(input.executionStep),
+            verificationInspection.invalidSupplements,
+            input.plan.language,
+          ),
+        });
+      }
       if (environment.baselineGateExecution.mode !== 'not-applicable') {
         if (environment.verificationScope.testArgs.length === 0) {
           const failureLog = `${input.domainStep.name} declares no executable paired baseline test asset.`;
@@ -442,10 +499,16 @@ export class DomainAttemptRunner {
           },
         );
       }
+      // A retry repairs the latest failure, so its brief, not the opening one, names the category.
+      // It is built from that failure's log, whose typed failure decides the category: Rule
+      // applicability reads it, and the rendered retry text it would otherwise be parsed from is prose.
+      const retryBrief = previousAttempt ? briefForAttemptFailure(previousAttempt, input.executionStep.phase) : undefined;
+      const activeBrief = retryBrief ?? debugContext?.brief;
       const result = await environment.executor.run({
         step: input.executionStep,
         stepName: input.domainStep.name,
-        executionRole: input.mode === 'debug' ? 'Debugger' : input.domainStep.agent,
+        work: attemptIdentity(input, this.profile.id).work,
+        role: attemptIdentity(input, this.profile.id).role,
         baselineTestExecution: environment.baselineGateExecution.mode === 'defer'
           ? 'defer'
           : 'execute',
@@ -453,6 +516,7 @@ export class DomainAttemptRunner {
         tools: environment.tools,
         ctx: environment.context,
         contextSnippets: environment.snippets,
+        project: { intent: input.plan.intent, projectType: input.plan.projectType },
         ticket: input.ticket,
         changeRequest: input.ticket.type === 'change-request' ? input.ticket : undefined,
         enhancement: input.ticket.type === 'enhancement' ? input.ticket : undefined,
@@ -462,20 +526,16 @@ export class DomainAttemptRunner {
           reason: retryFeedback
             ? 'The previous repair attempt produced newer failure evidence. Continue from the current workspace state and that evidence; do not restart the original repair.'
             : input.ticket.failure.summary,
+          ...(previousFailure ? { previousFailure } : {}),
+          ...(missingOutputs.length > 0 ? { missingOutputs } : {}),
           failureLog: prioritizeAttemptFailureEvidence(
             input.ticket.failure.message,
             retryFeedback,
           ),
-          debugBrief: retryFeedback
-            ? buildDebugBrief({
-                reason: 'The latest attempt for this Bug failed after partial progress.',
-                failureLog: retryFeedback,
-                phase: input.executionStep.phase,
-                targetPhase: input.executionStep.phase,
-              }).summary
-            : debugContext?.brief.summary,
+          debugBrief: activeBrief?.summary,
+          ...(activeBrief ? { failureCategory: activeBrief.category } : {}),
           suggestions: debugContext?.suggestions,
-          repairRequired: true,
+          repairRequired: input.mode !== 'verification',
           verificationScope: environment.verificationScope.inheritedFromTicket
             ? {
                 stepId: environment.verificationScope.verificationStepId!,
@@ -500,32 +560,37 @@ export class DomainAttemptRunner {
         } : undefined,
         layeredContext: assembled.text,
         globalPrompt: input.plan.globalPrompt,
-        roleIdentity: input.assignee && {
-          rolePrompt: input.assignee.definition.rolePrompt,
-          capabilityPrompt: input.assignee.definition.capabilityPrompt,
-          prohibitions: input.assignee.definition.prohibitions,
-        },
+        planContract: planContractFor(input.plan),
+        acceptedContractChanges: await acceptedContractChanges(this.options.repository, {
+          projectId: input.domainStep.projectId, phaseId: input.domainStep.phaseId,
+        }),
+        // Transitional: the Step work's guidance until M-D moves it into the RuleChain work segment.
         languageProfile: this.profile,
       });
       if (!result.success) {
-        const failure = result.toolCalls.some((call) => call.tool === 'run_tests' && !call.ok)
+        const failedTests = unresolvedTestFailures(result.toolCalls);
+        const lastTestFailure = failedTests.at(-1);
+        const failure = lastTestFailure
           ? {
               kind: 'execution' as const,
               category: 'test' as const,
               code: 'test_command_failed',
-              message: result.error ?? 'Test command failed.',
+              message: lastTestFailure.error ?? lastTestFailure.summary ?? result.error ?? 'Test command failed.',
               retryable: true,
               switchProvider: false,
+              details: { testFailures: failedTests, ...(result.failure ? { executorFailure: result.failure } : {}) },
             }
-          : classifyFailure(result.error);
+          : result.failure ?? classifyFailure(result.error);
         const failureKind = failure.kind;
+        // A stalled turn never applied the retrieved solution, so it is no evidence against it.
         if (
           failureKind === 'execution' &&
-          input.ticket.type === 'bug' &&
+          failure.code !== 'agent_execution_stalled' &&
+          debugContext &&
           wikiMatches.length > 0
         ) {
           await this.wiki.recordFailure(wikiMatches.map((match) => match.entry.id), {
-            brief: debugContext!.brief,
+            brief: debugContext.brief,
             ticketId: input.ticket.id,
             stepId: input.domainStep.id,
             phase: input.executionStep.phase,
@@ -541,6 +606,7 @@ export class DomainAttemptRunner {
           failureKind,
           failure,
           executor: result,
+          changeRequestDisposition: result.changeRequestDisposition,
           dependencyRequest: dependencyRequestFrom(result.toolCalls),
           wikiEntryIds: wikiMatches.map((match) => match.entry.id),
         });
@@ -553,6 +619,62 @@ export class DomainAttemptRunner {
         result,
       );
       if (deliveredContractFailure) return deliveredContractFailure;
+
+      const unregistered = await this.unregisteredInheritedChanges(scope, input, baseline);
+      if (unregistered.length > 0) {
+        const failureLog = tFor(getPromptLocale()).tools.contractBasis.unregisteredChange(unregistered.join(', '));
+        return await this.failAttempt(scope, baseline, input, {
+          reason: `${input.domainStep.name} changed inherited tests without a contract basis: ${unregistered.join(', ')}`,
+          failureLog,
+          failure: {
+            kind: 'execution',
+            category: 'quality',
+            code: 'inherited_test_change_unregistered',
+            message: failureLog,
+            retryable: true,
+            switchProvider: false,
+            details: { paths: unregistered },
+          },
+          executor: result,
+          wikiEntryIds: wikiMatches.map((match) => match.entry.id),
+        });
+      }
+
+      // A verification Step's own supplements are checked once it has run, never before: it is the
+      // only Step that may repair them. What it leaves invalid stays its work, not its source's.
+      const unrepairedSupplements = isVerification(input.domainStep)
+        ? await this.testValidator(scope).invalidSupplements(input.plan, input.executionStep)
+        : [];
+      if (unrepairedSupplements.length > 0) {
+        const failureLog = renderInvalidSupplementRepair(
+          this.testValidator(scope).supplementalRoot(input.executionStep),
+          unrepairedSupplements,
+          input.plan.language,
+        );
+        return await this.failAttempt(scope, baseline, input, {
+          reason: `${input.domainStep.type} verification supplements are not executable tests`,
+          failureLog,
+          failure: {
+            kind: 'execution',
+            category: 'test',
+            code: 'supplement_tests_invalid',
+            message: failureLog,
+            retryable: true,
+            switchProvider: false,
+          },
+          gateFindings: unrepairedSupplements.map((detail): DeliveryGateFinding => ({
+            category: 'test-incomplete',
+            code: 'supplement_asset_invalid',
+            summary: detail,
+            evidence: [failureLog],
+            target: 'current-step',
+            affectedArtifacts: [detail.split(':', 1)[0] ?? detail],
+            dependencyPackages: [],
+          })),
+          executor: result,
+          wikiEntryIds: wikiMatches.map((match) => match.entry.id),
+        });
+      }
 
       const pairedTestInspection = await inspectPairedSourceTests(
         scope.workspace,
@@ -597,11 +719,22 @@ export class DomainAttemptRunner {
           },
         );
       }
+      const downstreamFindings = environment.baselineGateExecution.mode === 'defer' &&
+        input.mode === 'debug' && input.ticket.type === 'bug'
+        ? sourceDeliveryDownstreamFindings(input, scopedAssessment?.findings ?? [])
+        : [];
+      const localAssessment = scopedAssessment && downstreamFindings.length > 0
+        ? { ...scopedAssessment, findings: scopedAssessment.findings?.filter(finding => !downstreamFindings.includes(finding)) }
+        : scopedAssessment;
+      const changeRequest = input.mode === 'change-request' && input.ticket.type === 'change-request' ? input.ticket : undefined;
+      const lastWrite = result.toolCalls.reduce((index, call, current) =>
+        call.ok && isOutputMutationTool(call.tool) ? current : index, -1);
+      const verificationRuns = changeRequest ? collectVerificationRuns(result.toolCalls, lastWrite) : undefined;
       const assessment = await this.recordAssessment(
         input.domainStep,
-        scopedAssessment
-          ? mergePairedSourceTestQuality(scopedAssessment, pairedTestInspection)
-          : scopedAssessment,
+        localAssessment ? mergePairedSourceTestQuality(localAssessment, pairedTestInspection) : localAssessment,
+        environment.baselineGateExecution.mode === 'defer' ? 'source-delivery' : 'full-step',
+        verificationRuns,
       );
       if (!assessment.passed) {
         const qualityFailure = renderQualityAssessmentFailure(assessment);
@@ -609,6 +742,7 @@ export class DomainAttemptRunner {
           reason: `Quality gate failed: ${qualityFailure.summary}`,
           failureLog: qualityFailure.detail,
           assessment,
+          gateFindings: [...assessment.findings, ...downstreamFindings],
           failure: {
             kind: 'execution',
             category: 'quality',
@@ -616,6 +750,43 @@ export class DomainAttemptRunner {
             message: qualityFailure.detail,
             retryable: true,
             switchProvider: false,
+          },
+          executor: result,
+          wikiEntryIds: wikiMatches.map((match) => match.entry.id),
+        });
+      }
+      if (downstreamFindings.length > 0) {
+        await this.options.audit.event('note', `${input.domainStep.name} retains downstream defects for corrective handoff`, {
+          messageId: 'domain.source_delivery_downstream_findings',
+          projectId: input.domainStep.projectId,
+          phaseId: input.domainStep.phaseId,
+          stepId: input.domainStep.id,
+          ticketId: input.ticket.id,
+          qualityAssessmentId: assessment.id,
+          findings: downstreamFindings,
+        });
+      }
+      // A CODE Step that delivers the program's entry has to deliver one that starts. Its unit tests
+      // import the modules directly and never run the entry, so a broken one would otherwise first
+      // fail at functional acceptance, several Steps later, as a Bug routed back here.
+      const entryLaunch = input.executionStep.phase === 'CODE'
+        ? await this.profile.probeEntry(scope.workspace, scope.sandbox)
+        : undefined;
+      if (entryLaunch && !entryLaunch.ok && entryLaunch.entry && input.executionStep.outputs.includes(entryLaunch.entry)) {
+        const detail = `${entryLaunch.command} exit=${entryLaunch.exitCode}${entryLaunch.timedOut ? ' (timed out)' : ''}\n` +
+          (entryLaunch.stderrTail || entryLaunch.stdoutTail);
+        return await this.failAttempt(scope, baseline, input, {
+          reason: `Entry point ${entryLaunch.entry} does not start: ${entryLaunch.command}`,
+          failureLog: detail,
+          assessment,
+          failure: {
+            kind: 'execution',
+            category: 'quality',
+            code: 'entrypoint_launch_failed',
+            message: detail,
+            retryable: true,
+            switchProvider: false,
+            details: { entry: entryLaunch.entry, command: entryLaunch.command, exitCode: entryLaunch.exitCode },
           },
           executor: result,
           wikiEntryIds: wikiMatches.map((match) => match.entry.id),
@@ -635,13 +806,12 @@ export class DomainAttemptRunner {
             ticketId: input.ticket.id,
             stageValidation: 'passed',
             baselineExecution: environment.baselineGateExecution.mode === 'defer'
-              ? environment.baselineGateExecution.reason === 'initial-pre-code'
-                ? 'skipped-initial-pre-code'
-                : 'skipped-pre-code-correction'
+              ? `skipped-${environment.baselineGateExecution.reason}`
               : baselineCalls.length > 0
                 ? 'passed'
                 : 'not-configured',
             baselineEvidence: baselineCalls.map((call) => call.summary ?? call.error ?? call.tool),
+            ...(entryLaunch?.ok ? { entryLaunch: entryLaunch.command } : {}),
           },
         );
       }
@@ -665,26 +835,40 @@ export class DomainAttemptRunner {
         wikiEntryIds: wikiMatches.map((match) => match.entry.id),
         executor: result,
         testOutcomes: collectTestOutcomes(result.toolCalls, input.domainStep.type),
-        gateFindings: [],
+        gateFindings: downstreamFindings,
       };
     } catch (error) {
       if (isAttemptCancellation(error, this.options.abortSignal)) {
         await scope.git.revertTo(baseline);
         throw error;
       }
-      // A thrown error on our own execution path carries a message this runtime authored.
-      const failure = classifyFailure(error, { trustProviderText: true });
-      return this.failAttempt(scope, baseline, input, {
-        reason: error instanceof Error ? error.message : String(error),
-        failureLog: error instanceof Error ? error.stack ?? error.message : String(error),
-        failureKind: failure.kind,
-        failure,
-        wikiEntryIds: wikiMatches.map((match) => match.entry.id),
-      });
+      const classified = classifyFailure(error, { trustProviderText: true });
+      // Project test failures reach the verifier as structured tool results. An unclassified
+      // exception escaping the Runtime has no evidence for a generated-project Bug.
+      const failure: AttemptFailure = input.mode === 'verification' && classified.code === 'unclassified_execution_failure'
+        ? { ...classified, kind: 'infrastructure', code: 'framework_execution_failed', retryable: false }
+        : classified;
+      try {
+        return await this.failAttempt(scope, baseline, input, {
+          reason: error instanceof Error ? error.message : String(error),
+          failureLog: error instanceof Error ? error.stack ?? error.message : String(error),
+          failureKind: failure.kind,
+          failure,
+          wikiEntryIds: wikiMatches.map((match) => match.entry.id),
+        });
+      } catch (interruptionError) {
+        if (error instanceof AuditPersistenceError) {
+          throw new AuditPersistenceError(error.failure, {
+            cause: new AggregateError([error, interruptionError], 'Evidence failure interruption could not be persisted'),
+            record: error.record,
+          });
+        }
+        throw interruptionError;
+      }
     }
   }
 
-  private async buildEnvironment(scope: ExecutionScope, input: AttemptInput, debugSuggestions?: string) {
+  private async buildEnvironment(scope: ExecutionScope, input: AttemptInput, attemptBaseline: string, debugSuggestions?: string) {
     const incremental = input.mode !== 'normal';
     const verificationScope = resolveAttemptVerificationScope(
       input.plan,
@@ -717,46 +901,44 @@ export class DomainAttemptRunner {
     const activeSkillNames = expanded.activatedSkills.map((skill) => skill.name);
     if (debugSuggestions) expanded.hints.push(`[debug-wiki] ${debugSuggestions}`);
     const resolvedToolNames = [...expanded.resolvedToolNames];
-    if (
-      (verificationScope.inheritedFromTicket || baselineGateExecution.mode === 'execute') &&
-      verificationScope.testArgs.length > 0 &&
-      this.registry.get('run_tests')
-    ) {
+    const reporterTestSelectors = input.mode === 'verification' && input.ticket.type === 'bug' &&
+      input.ticket.state === 'deliver' && input.ticket.verificationContract.kind === 'test-gate' &&
+      input.ticket.verificationContract.verificationStepId === input.domainStep.id &&
+      input.ticket.verificationContract.verificationStepType === input.domainStep.type &&
+      input.assignee?.actor.id === input.ticket.reporterActorId && input.ticket.reporterActorId !== undefined
+      ? originalBugTestSelectors(input.ticket)
+      : [];
+    const needsGateTool = (verificationScope.inheritedFromTicket || baselineGateExecution.mode === 'execute') &&
+      verificationScope.testArgs.length > 0;
+    if ((needsGateTool || reporterTestSelectors.length > 0) && this.registry.get('run_tests')) {
       resolvedToolNames.push('run_tests');
     }
     const toolNames = [...new Set(resolvedToolNames)].filter((name) =>
-      baselineGateExecution.mode !== 'defer' || name !== 'run_tests'
+      (baselineGateExecution.mode !== 'defer' || name !== 'run_tests') &&
+      (input.mode !== 'verification' || ['read_file', 'list_dir', 'code_search', 'run_tests'].includes(name))
     );
-    const baseWrites = incremental
-      ? computeIncrementalAllowedWrites(
-          input.plan,
-          input.executionStep,
-          this.profile,
-          input.ticket,
-        )
-      : computeStepAllowedWrites(input.executionStep);
     const supplementalTestRoot = isVerification(input.domainStep)
       ? this.testValidator(scope).supplementalRoot(input.executionStep)
       : undefined;
-    const allowedWrites = [...new Set([
-      ...baseWrites,
-      ...(supplementalTestRoot ? [supplementalTestRoot, `${TEST_FIXTURE_DIR}/`] : []),
-    ])];
+    const allowedWrites = input.mode === 'verification' ? [] : await this.attemptAllowedWrites(scope, input);
+    const earlierTestOwners = await this.earlierTestOwners(input);
+    const inheritedTests = inheritedTestAssets(input.domainStep.type, earlierTestOwners, input.plan.language);
     const retryFeedback = await this.latestAttemptFailure(input);
     const rewriteExistingFiles = input.mode === 'debug'
       ? await this.failureEvidenceRewriteTargets(scope, input, allowedWrites, retryFeedback)
       : [];
+    const identity = attemptIdentity(input, this.profile.id);
+    const modelPool = this.options.router.resolvePool(identity.modelPool, {
+      inheritFallbacks: input.assignee?.actor.modelPool === undefined,
+    });
     const budgetContext = {
       phase: input.executionStep.phase,
-      role: input.mode === 'debug' ? 'Debugger' as const : input.domainStep.agent,
       debug: input.mode === 'debug',
       tools: toolNames,
       outputs: input.executionStep.outputs,
       allowedWrites,
       contextChars: stepContextChars(input.plan, input.executionStep),
-      contextWindowTokens: this.options.router.primaryContextWindow?.(
-        input.mode === 'debug' ? 'Debugger' : input.domainStep.agent,
-      ),
+      contextWindowTokens: this.options.router.primaryContextWindow?.(modelPool),
     };
     const window = resolveSkillOperationWindow({
       contextWindowTokens: budgetContext.contextWindowTokens,
@@ -786,8 +968,17 @@ export class DomainAttemptRunner {
       feedbackCharBudget: window.feedbackCharBudget,
       readChunkBytes: window.readChunkBytes,
       writeChunkBytes: resolveWriteChunkBytes(window.writeChunkBytes, budgetContext),
+      baselineExecutionDeferred: baselineGateExecution.mode === 'defer' && input.mode === 'debug' && input.ticket.type === 'bug',
       testGateArgs: resolveAttemptTestArgs(verificationScope, input.plan.language),
+      originalBugTestSelectors: reporterTestSelectors,
+      captureVerificationEvidence: input.mode === 'change-request',
+      captureBugVerificationCases: input.ticket.type === 'bug' &&
+        input.ticket.verificationContract.verificationStepId === input.domainStep.id,
       supplementalTestRoot,
+      inheritedTestAssets: inheritedTests,
+      inheritedGateTests: this.inheritedGateTests(scope, input, earlierTestOwners, attemptBaseline),
+      contractBasisDocuments: inheritedTests.length > 0 ? contractBasisDocuments(input.domainStep.type, input.plan.phaseId) : undefined,
+      contractBasisGate: this.contractBasisGate(scope, input, earlierTestOwners, attemptBaseline),
       preserveExistingFiles: shouldPreserveExistingFiles(input.mode),
       rewriteExistingFiles,
       requestPermission: this.options.requestPermission,
@@ -815,10 +1006,12 @@ export class DomainAttemptRunner {
     );
     return {
       executor: new StepExecutor({
-        llm: this.options.router.for(
-          input.mode === 'debug' ? 'Debugger' : input.domainStep.agent,
-          { providerPool: input.assignee?.actor.llmBinding?.providerPool },
-        ),
+        request: this.options.executionRequests?.({
+          projectId: input.domainStep.projectId, phaseId: input.domainStep.phaseId,
+          stepId: input.domainStep.id, ticketId: input.ticket.id, executionId: randomUUID(),
+          ...identity, ...modelPool,
+          actorId: input.assignee?.actor.id, assignmentId: input.ticket.activeAssignmentId,
+        }),
         signal: this.options.abortSignal,
         streamOutput: this.options.terminalOutput === true,
         maxRounds: rounds,
@@ -837,7 +1030,7 @@ export class DomainAttemptRunner {
     scope: ExecutionScope,
     input: AttemptInput,
     retryFeedback?: string,
-  ): Promise<Array<{ path: string; content: string }>> {
+  ): Promise<NonNullable<ExecutionPromptContext['contextSnippets']>> {
     const candidates = new Set([
       ...input.executionStep.inputs,
       ...(input.mode === 'normal' ? [] : input.executionStep.outputs),
@@ -846,19 +1039,18 @@ export class DomainAttemptRunner {
       'docs/02-high-level-design.md',
       'docs/03-detailed-design.md',
     ]);
-    // Top of the stack first, then the Ticket. The renderer caps each snippet, so whichever comes
-    // first is what survives: a live Bug's Ticket carried 43KB of the pytest output from the day it
-    // was opened, the cap kept the first 3000 characters of that, and the failure actually in hand
-    // reached the model only as a one-line summary further down. The Ticket still travels — its
-    // state, acceptance and routing are needed — with the prose that crowded them out bounded.
-    const snippets: Array<{ path: string; content: string }> = [];
+    const snippets: NonNullable<ExecutionPromptContext['contextSnippets']> = [];
     if (retryFeedback) {
       snippets.push({
+        source: 'runtime',
+        priority: 'required',
         path: `.xcompiler/retry/${input.ticket.name}.md`,
         content: retryFeedback,
       });
     }
     snippets.push({
+      source: 'runtime',
+      priority: 'required',
       path: `.xcompiler/objects/ticket/${input.ticket.id}.json`,
       content: JSON.stringify(ticketContextSnapshot(input.ticket), null, 2),
     });
@@ -888,15 +1080,20 @@ export class DomainAttemptRunner {
     }
     if ((input.plan.architectureModules?.length ?? 0) > 0) {
       snippets.push({
+        source: 'runtime',
+        priority: 'required',
         path: '.xcompiler/architecture-contract.json',
         content: JSON.stringify({ architectureModules: input.plan.architectureModules }, null, 2),
       });
     }
     const downstream = buildDownstreamContextSnippet(input.plan, input.executionStep);
-    if (downstream) snippets.push({ path: `.xcompiler/downstream/${input.domainStep.name}.md`, content: downstream });
+    if (downstream) snippets.push({
+      source: 'runtime', priority: 'supporting',
+      path: `.xcompiler/downstream/${input.domainStep.name}.md`, content: downstream,
+    });
     for (const candidate of candidates) {
       if (!candidate || candidate.endsWith('/') || !(await scope.workspace.exists(candidate))) continue;
-      snippets.push({ path: candidate, content: await scope.workspace.readFile(candidate) });
+      snippets.push({ source: 'workspace', path: candidate, content: await scope.workspace.readFile(candidate) });
     }
     return snippets;
   }
@@ -938,18 +1135,16 @@ export class DomainAttemptRunner {
   }
 
   private async latestAttemptFailure(input: AttemptInput): Promise<string | undefined> {
-    const failures = [];
-    for (const logId of input.ticket.logIds) {
-      const object = await this.options.repository.read(logId);
-      if (object.objectType !== 'log' || object.level !== 'error') continue;
-      if (object.data.stepId !== input.domainStep.id) continue;
-      failures.push(object);
-    }
-    const selected = selectActionableAttemptFailure(failures);
+    const selected = await this.latestFailureLog(input);
     return selected ? renderAttemptRetryFeedback(selected, input.executionStep.phase) : undefined;
   }
 
-  private async recordAssessment(step: Step, value?: StageQualityAssessment): Promise<QualityAssessment> {
+  private async recordAssessment(
+    step: Step,
+    value?: StageQualityAssessment,
+    scope: QualityAssessment['scope'] = 'full-step',
+    verificationRuns?: QualityAssessment['verificationRuns'],
+  ): Promise<QualityAssessment> {
     const metrics = [
       ...(value?.completion === undefined ? [] : [{ metric: 'completion', value: value.completion }]),
       ...(value?.upstreamAlignment === undefined ? [] : [{ metric: 'upstreamAlignment', value: value.upstreamAlignment }]),
@@ -957,7 +1152,9 @@ export class DomainAttemptRunner {
     ];
     return this.quality.assessStep({
       step,
+      scope,
       metrics,
+      verificationRuns,
       // A precondition the Step does not own is recorded, not held against it. It reaches the gate
       // as evidence so the assessment still shows why the Step could go no further.
       evidence: [
@@ -1109,12 +1306,313 @@ export class DomainAttemptRunner {
     }
   }
 
+  /** What this attempt may write: its own outputs, and a verifier's supplement and fixture roots. */
+  private async attemptAllowedWrites(scope: ExecutionScope, input: AttemptInput): Promise<string[]> {
+    const inherited = inheritedTestAssets(input.domainStep.type, await this.earlierTestOwners(input), input.plan.language);
+    const baseWrites = input.mode !== 'normal'
+      ? computeIncrementalAllowedWrites(input.plan, input.executionStep, this.profile, input.ticket, inherited)
+      : computeStepAllowedWrites(input.executionStep, inherited);
+    const supplementalTestRoot = isVerification(input.domainStep)
+      ? this.testValidator(scope).supplementalRoot(input.executionStep)
+      : undefined;
+    return [...new Set([
+      ...baseWrites,
+      ...(supplementalTestRoot ? [supplementalTestRoot, `${TEST_FIXTURE_DIR}/`] : []),
+    ])];
+  }
+
+  private earlierTestOwners(input: AttemptInput): Promise<TestAssetOwnerStep[]> {
+    return earlierPhaseTestOwners(this.options.repository, input.domainStep.phaseId);
+  }
+
+  /**
+   * The earlier Phases' tests the gate runs, resolved when run_tests runs. A test Step runs its level
+   * complete — the source level's earlier baselines and its own earlier supplements; a development
+   * Step runs, beside its own baselines, the inherited tests it has changed in this attempt and those
+   * the Bug it repairs names. Without the latter its gate passes while the Bug stands, and a live
+   * Step took that pass as the repair.
+   */
+  private inheritedGateTests(
+    scope: ExecutionScope,
+    input: AttemptInput,
+    earlier: readonly TestAssetOwnerStep[],
+    attemptBaseline?: string,
+  ): () => Promise<string[]> {
+    const { language } = input.plan;
+    const type = input.domainStep.type;
+    const existing = async (paths: readonly string[]) =>
+      (await Promise.all(paths.map(async (file) => (await scope.workspace.exists(file) ? [file] : [])))).flat();
+    if (isVerification(input.domainStep)) {
+      const level = [
+        ...inheritedTestAssets(VERIFICATION_TO_SOURCE_STEP[type as VerificationStepType], earlier, language),
+        ...inheritedTestAssets(type, earlier, language),
+      ];
+      return () => existing(level);
+    }
+    const owned = inheritedTestAssets(type, earlier, language);
+    const reported = input.ticket.type === 'bug'
+      ? input.ticket.verificationContract.testSelectors.map(testSelectorPath)
+      : [];
+    return async () => existing([...new Set([...reported, ...await this.ticketChangedFiles(scope, input, attemptBaseline)])]
+      .filter((file) => isAllowedWrite(file, owned) && isExecutableTestPath(file, language)));
+  }
+
+  /**
+   * Every file this Ticket has changed on this Step, deleted ones included. Measured from its first
+   * baseline, not the working tree alone: a failed attempt's candidate is committed and kept for the
+   * next one, and the working tree would lose what it changed.
+   */
+  private async ticketChangedFiles(scope: ExecutionScope, input: AttemptInput, attemptBaseline?: string): Promise<string[]> {
+    const base = ticketBaseRevision(input, attemptBaseline);
+    const committed = base
+      ? await scope.git.raw().raw(['-c', 'core.quotePath=false', 'diff', '--no-renames', '--name-only', base])
+      : '';
+    const working = (await scope.git.raw().status()).files.map((file) => file.path);
+    return [...new Set([...committed.split('\n').map((line) => line.trim()).filter(Boolean), ...working].map(normalizeGitPath))];
+  }
+
+  /** Refuses a write to an inherited test without a contract this Step may cite, and records the ones it may. */
+  private contractBasisGate(
+    scope: ExecutionScope,
+    input: AttemptInput,
+    earlier: readonly TestAssetOwnerStep[],
+    attemptBaseline: string,
+  ): ContractBasisGate | undefined {
+    const step = input.domainStep;
+    const inherited = inheritedTestAssets(step.type, earlier, input.plan.language);
+    if (inherited.length === 0) return undefined;
+    const base = ticketBaseRevision(input, attemptBaseline)!;
+    const sources: ContractBasisSources = {
+      documents: contractBasisDocuments(step.type, input.plan.phaseId),
+      baseRevision: base,
+      readAtBase: (document) => scope.git.raw().raw(['show', `${base}:${document}`]).then((text) => text, () => undefined),
+      acceptedChanges: async () => Promise.all((await acceptedContractChanges(this.options.repository, {
+        projectId: step.projectId, phaseId: step.phaseId,
+      })).map(async ({ source }) => {
+        const ticket = await this.options.repository.read(source.ticketId);
+        const delta = ticket.objectType === 'ticket' && ticket.type === 'change-request' ? ticket.contractDelta : undefined;
+        return { ticketId: source.ticketId, affectedArtifacts: delta?.affectedArtifacts ?? [],
+          contract: [delta?.summary, ...(delta?.after ?? [])].filter(Boolean).join('\n') };
+      })),
+    };
+    const text = tFor(getPromptLocale()).tools.contractBasis;
+    return {
+      checkTurn: async (proposals) => {
+        // Normalized first: a path that walks back into an inherited test is that test.
+        const writes = proposals.map((proposal) => {
+          const touched = (proposal?.targets ?? []).map((target) => path.posix.normalize(target))
+            .filter((target) => isAllowedWrite(target, inherited));
+          return proposal && touched.length > 0 ? { proposal, touched } : undefined;
+        });
+        // The citation itself is checked write by write: each one names its own clause.
+        const resolutions = await Promise.all(writes.map((write) => write && resolveContractBasis(write.proposal.basis, write.touched, sources)));
+        // Writes that share a test become one change, so one test is never left half rewritten; a
+        // write touching two tests joins what was written to each, in the order the turn wrote it.
+        let groups: number[][] = [];
+        writes.forEach((write, index) => {
+          if (!write) return;
+          const linked = groups.filter((members) => members.some((member) => writes[member]!.touched.some((file) => write.touched.includes(file))));
+          groups = [...groups.filter((members) => !linked.includes(members)), [...linked.flat(), index].sort((left, right) => left - right)];
+        });
+        const verdicts: (ContractBasisVerdict | undefined)[] = proposals.map(() => undefined);
+        for (const group of groups) {
+          const refused = group.map((index) => resolutions[index]!).find((resolution) => !resolution.ok);
+          if (refused && !refused.ok) {
+            for (const index of group) {
+              const own = resolutions[index]!;
+              verdicts[index] = { error: own.ok ? text.refusedWithChange(writes[index]!.touched.join(', '), refused.error) : own.error };
+            }
+            continue;
+          }
+          const accepted = group.map((index) => ({ index, ...writes[index]!, resolved: resolutions[index] as Extract<ContractBasisResolution, { ok: true }> }));
+          if (requiresContractBasisJudgement(step.type)) {
+            const refusal = await this.judgeContractBasis(scope, sources, accepted, (test) => this.readAsDelivered(scope, input, test));
+            if (refusal) {
+              for (const index of group) verdicts[index] = refusal;
+              continue;
+            }
+          }
+          // The judge approved what the writes make together, so only that result carries the basis:
+          // registered write by write, what a turn left when a later write failed carried it too.
+          const outstanding = new Set(accepted.map(({ index }) => index));
+          const registerGroup = async () => {
+            const recordedAt = new Date().toISOString();
+            await this.recordContractBases(input, (await Promise.all(accepted.flatMap(({ touched, resolved }) => touched.map(async (file) => {
+              const contentHash = await fileContentHash(scope, file);
+              return contentHash ? [{ path: file, reason: resolved.reason, citation: resolved.citation, contentHash,
+                attempt: step.attempts, stepId: step.id, recordedAt }] : [];
+            })))).flat());
+          };
+          for (const { index } of accepted) {
+            verdicts[index] = {
+              record: async () => {
+                if (!outstanding.delete(index) || outstanding.size > 0) return;
+                await registerGroup();
+              },
+            };
+          }
+        }
+        return verdicts;
+      },
+    };
+  }
+
+  /**
+   * Asks the judge whether the citation truly supersedes the test. Anything short of a yes refuses the
+   * write: no judge, and a judge that said nothing usable, are not permission to change delivered
+   * behaviour. A provider that failed is thrown on, because that is an outage, not a verdict.
+   */
+  private async judgeContractBasis(
+    scope: ExecutionScope,
+    sources: ContractBasisSources,
+    writes: readonly { proposal: ContractBasisProposal; touched: readonly string[]; resolved: Extract<ContractBasisResolution, { ok: true }> }[],
+    readAsDelivered: (test: string) => Promise<DeliveredTest>,
+  ): Promise<{ error: string } | undefined> {
+    const text = tFor(getPromptLocale()).tools.contractBasis;
+    const { judgeContractBasis } = this.options;
+    if (!judgeContractBasis) return { error: text.judgementUnavailable };
+    const changes = writes.map(({ proposal }) => {
+      const { contractBasis: _basis, ...change } = proposal.args;
+      return { tool: proposal.tool, ...change };
+    });
+    const distinct = (values: readonly string[]) => [...new Set(values)].join('\n');
+    const requirements = sources.documents[0] ? await sources.readAtBase(sources.documents[0]) : undefined;
+    for (const test of [...new Set(writes.flatMap(({ touched }) => touched))]) {
+      const delivered = await readAsDelivered(test);
+      // Without the delivered version nothing says which assertions the milestone holds, so nothing is judged.
+      if (delivered.kind === 'unknown') return { error: text.deliveredVersionUnreadable(test) };
+      const testAsDelivered = delivered.kind === 'delivered' ? delivered.text : undefined;
+      // What earlier turns already changed: without it, a rename after the assertion had moved read as a
+      // rename that moved nothing.
+      const testBeforeChange = await scope.workspace.readFile(test).catch(() => undefined);
+      const judgement = {
+        test, reason: distinct(writes.map(({ resolved }) => resolved.reason)),
+        citedContract: distinct(writes.map(({ resolved }) => resolved.citedContract)),
+        proposedChange: JSON.stringify(changes),
+        ...(testAsDelivered !== undefined ? { testAsDelivered } : {}),
+        ...(testBeforeChange !== undefined ? { testBeforeChange } : {}),
+        ...(requirements !== undefined ? { requirements } : {}),
+      };
+      const oversized = oversizedContractBasisEvidence(judgement);
+      if (oversized) return { error: text.evidenceTooLarge(test, oversized) };
+      const verdict = await judgeContractBasis(judgement, this.options.abortSignal).catch((error: unknown) => {
+        if (error instanceof ContractBasisJudgementError) return undefined;
+        throw error;
+      });
+      if (!verdict) return { error: text.judgementUnavailable };
+      if (!verdict.supersedes) return { error: text.notSuperseded(test, verdict.reason) };
+    }
+    return undefined;
+  }
+
+  /**
+   * The test as the last delivered Phase left it: the milestone a later Phase must not regress.
+   *
+   * Read at the Phase that first declared the test, a Phase in between that changed and delivered it did
+   * not count: what it had added read as content added later, which the judge is told is not protected.
+   * A Phase delivered before deliveries were recorded falls back to where this Phase began: the common
+   * ancestor of the baselines its Tickets started from.
+   *
+   * Three answers, kept apart. The delivered text. `absent` when that delivery verifiably holds no such
+   * file, so the test is new. `unknown` when no delivered revision can be read at all — never taken for
+   * "nothing was delivered", which would leave every assertion unprotected.
+   */
+  private async readAsDelivered(scope: ExecutionScope, input: AttemptInput, test: string): Promise<DeliveredTest> {
+    const project = await this.options.repository.read(input.domainStep.projectId);
+    if (project.objectType !== 'project') return { kind: 'unknown' };
+    const phases = (await Promise.all(project.phaseIds.map((id) => this.options.repository.read(id))))
+      .filter((object): object is Phase => object.objectType === 'phase');
+    const current = phases.findIndex((phase) => phase.id === input.domainStep.phaseId);
+    const milestone = phases.slice(0, Math.max(current, 0)).reverse()
+      .find((phase) => phase.state === 'closed' || phase.state === 'delivered');
+    if (!milestone) return { kind: 'unknown' };
+    let revision = milestone.deliveredRevision;
+    if (!revision) {
+      const baselines = [...new Set((await this.options.repository.list({ objectType: 'ticket', projectId: project.id }))
+        .filter((object): object is Ticket => object.objectType === 'ticket' && object.phaseId === input.domainStep.phaseId)
+        .flatMap((ticket) => ticket.commits.filter((commit) => commit.kind === 'baseline').map((commit) => commit.revision)))];
+      revision = baselines.length > 1
+        ? (await scope.git.raw().raw(['merge-base', '--octopus', ...baselines]).catch(() => '')).trim() || undefined
+        : baselines[0];
+    }
+    if (!revision) return { kind: 'unknown' };
+    const git = scope.git.raw();
+    // Listing fails for a revision Git does not hold and answers nothing for a file that revision lacks.
+    const listed = await git.raw(['-c', 'core.quotePath=false', 'ls-tree', '--name-only', revision, '--', test]).catch(() => undefined);
+    if (listed === undefined) return { kind: 'unknown' };
+    if (!listed.trim()) return { kind: 'absent' };
+    const text = await git.raw(['show', `${revision}:${test}`]).catch(() => undefined);
+    return text === undefined ? { kind: 'unknown' } : { kind: 'delivered', text };
+  }
+
+  private async recordContractBases(input: AttemptInput, bases: readonly TicketContractBasis[]): Promise<void> {
+    const current = await this.options.repository.read(input.ticket.id);
+    if (current.objectType !== 'ticket') throw new Error(`Object ${input.ticket.id} is not a Ticket`);
+    const updated = appendTicketContractBases(current, bases);
+    await this.options.repository.update(TicketSchema.parse({ ...updated, ...reviseObjectEnvelope(updated) }), updated.state);
+    await this.options.audit.event('note', `${input.domainStep.name} registered a contract basis for ${bases.map((basis) => basis.path).join(', ')}`, {
+      messageId: 'domain.contract_basis_registered',
+      projectId: input.domainStep.projectId,
+      phaseId: input.domainStep.phaseId,
+      stepId: input.domainStep.id,
+      ticketId: input.ticket.id,
+      bases,
+    });
+  }
+
+  /**
+   * Inherited tests this Ticket changed without a registered basis. The write gate cannot see a change
+   * made by a program the Step ran, and a delivery must not rest on it alone.
+   */
+  private async unregisteredInheritedChanges(scope: ExecutionScope, input: AttemptInput, attemptBaseline: string): Promise<string[]> {
+    const inherited = inheritedTestAssets(input.domainStep.type, await this.earlierTestOwners(input), input.plan.language);
+    if (inherited.length === 0) return [];
+    const changed = (await this.ticketChangedFiles(scope, input, attemptBaseline)).filter((file) => isAllowedWrite(file, inherited));
+    if (changed.length === 0) return [];
+    const current = await this.options.repository.read(input.ticket.id);
+    if (current.objectType !== 'ticket') throw new Error(`Object ${input.ticket.id} is not a Ticket`);
+    // A Ticket whose base predates another Ticket's merge counts that change as its own, so what any
+    // Ticket of this Phase registered counts too. The path alone is still not enough: a registration
+    // covers the content its write left, never whatever changed the file since.
+    const phaseTickets = (await this.options.repository.list({ objectType: 'ticket', projectId: input.domainStep.projectId }))
+      .filter((object): object is Ticket => object.objectType === 'ticket' && object.phaseId === input.domainStep.phaseId);
+    const registered = new Set([current, ...phaseTickets].flatMap((ticket) =>
+      ticket.contractBases.map((basis) => `${basis.path}\0${basis.contentHash}`)));
+    const covered = await Promise.all(changed.map(async (file) => registered.has(`${file}\0${await fileContentHash(scope, file)}`)));
+    return changed.filter((_file, index) => !covered[index]);
+  }
+
+  /**
+   * Moves what running the product or its tests left outside this Step's writable scope into the
+   * runtime temp directory, so it never enters the project's history. The tools cannot write there,
+   * so anything found there was produced by a run. A live functional-test Step committed the
+   * workbook its CLI wrote, which a Phase gate then overwrote in the canonical working copy.
+   */
+  private async setAsideRunOutputs(scope: ExecutionScope, input: AttemptInput): Promise<void> {
+    const allowed = await this.attemptAllowedWrites(scope, input);
+    const strays = (await workingChanges(scope.git.raw())).filter((change) =>
+      !isAllowedWrite(change.path, allowed) && !isRuntimeMaintained(change.path, input.plan.language));
+    if (strays.length === 0) return;
+    const tempDir = stepAttemptTempDir(input.domainStep.name, input.domainStep.attempts);
+    const moved = await moveIntoRuntimeTemp(scope.workspace, scope.git.raw(), strays, tempDir);
+    await this.options.audit.event('note', `${input.domainStep.name} run outputs set aside in ${tempDir}`, {
+      messageId: 'domain.run_outputs_set_aside',
+      projectId: input.domainStep.projectId,
+      phaseId: input.domainStep.phaseId,
+      stepId: input.domainStep.id,
+      ticketId: input.ticket.id,
+      tempDir,
+      paths: moved,
+    });
+  }
+
   private async recordTicketCommit(
     scope: ExecutionScope,
     input: AttemptInput,
     kind: TicketCommit['kind'],
     summary: string,
   ): Promise<string> {
+    await this.setAsideRunOutputs(scope, input);
     const revision = await scope.git.snapshot(
       input.domainStep.id,
       input.domainStep.attempts,
@@ -1179,6 +1677,9 @@ export class DomainAttemptRunner {
     const commit = preserveCandidate
       ? await this.recordTicketCommit(scope, input, 'attempt', 'rejected candidate')
       : undefined;
+    const diagnosisRevision = failure.changeRequestDisposition?.reasonCategory === 'diagnosis-contradicted'
+      ? commit ?? (changedFiles.length === 0 ? baseline : undefined)
+      : undefined;
     // Same question as the file-tree gate, and it must have the same answer: the scope says which
     // working copy it is, rather than two roots being compared through a resolver that does not
     // follow symlinks.
@@ -1209,17 +1710,22 @@ export class DomainAttemptRunner {
       phase: input.executionStep.phase,
       targetPhase: input.executionStep.phase,
       typedFailure: classified,
+      missingOutputs: failureMissingOutputs(classified),
     });
     const failureSignature = buildFailureSignature(brief, classified.code);
-    await this.options.audit.event('note', `attempt failed for ${input.domainStep.name}: ${failure.reason}`, {
-      messageId: 'domain.attempt_failed',
-      projectId: input.domainStep.projectId,
-      phaseId: input.domainStep.phaseId,
-      stepId: input.domainStep.id,
-      stepName: input.domainStep.name,
-      ticketId: input.ticket.id,
-      reason: failure.reason,
-    });
+    // The canonical trace below records this interruption; do not retry a failed audit sink.
+    const auditUnavailable = isEvidencePersistenceFailure(classified);
+    if (!auditUnavailable) {
+      await this.options.audit.event('note', `attempt failed for ${input.domainStep.name}: ${failure.reason}`, {
+        messageId: 'domain.attempt_failed',
+        projectId: input.domainStep.projectId,
+        phaseId: input.domainStep.phaseId,
+        stepId: input.domainStep.id,
+        stepName: input.domainStep.name,
+        ticketId: input.ticket.id,
+        reason: failure.reason,
+      });
+    }
     await this.traces.recordLog({
       projectId: input.domainStep.projectId,
       subject: { id: input.ticket.id, objectType: 'ticket' },
@@ -1233,6 +1739,8 @@ export class DomainAttemptRunner {
         failureLog: failure.failureLog,
         failureCategory: brief.category,
         structuredFailure: classified,
+        changeRequestDisposition: failure.changeRequestDisposition,
+        diagnosisRevision,
         testOutcomes,
         failureSignature,
         // Which build produced this failure. The retry policy uses it to tell "the same failure
@@ -1250,20 +1758,24 @@ export class DomainAttemptRunner {
       correlationId: input.ticket.source.correlationId,
       causationId: input.ticket.source.causationId,
     });
-    await this.options.audit.event('note', `structured failure classified for ${input.domainStep.name}`, {
-      messageId: 'domain.attempt_failure_classified',
-      stepId: input.domainStep.id,
-      ticketId: input.ticket.id,
-      failure: classified,
-      testOutcomes,
-      gateFindings: failure.gateFindings ?? failure.assessment?.findings ?? [],
-      workspaceDisposition: preserveCandidate && (!isCanonical || workspaceBinding)
-        ? 'candidate-preserved'
-        : 'rolled-back',
-      candidateRevision: commit,
-      workspaceBinding,
-      changedFiles,
-    });
+    if (!auditUnavailable) {
+      await this.options.audit.event('note', `structured failure classified for ${input.domainStep.name}`, {
+        messageId: 'domain.attempt_failure_classified',
+        stepId: input.domainStep.id,
+        ticketId: input.ticket.id,
+        failure: classified,
+        changeRequestDisposition: failure.changeRequestDisposition,
+        diagnosisRevision,
+        testOutcomes,
+        gateFindings: failure.gateFindings ?? failure.assessment?.findings ?? [],
+        workspaceDisposition: preserveCandidate && (!isCanonical || workspaceBinding)
+          ? 'candidate-preserved'
+          : 'rolled-back',
+        candidateRevision: commit,
+        workspaceBinding,
+        changedFiles,
+      });
+    }
     return {
       ok: false,
       changedFiles,
@@ -1272,6 +1784,7 @@ export class DomainAttemptRunner {
       workspaceBinding,
       wikiEntryIds: [],
       ...failure,
+      diagnosisRevision,
       failure: classified,
       failureKind,
       testOutcomes,
@@ -1343,17 +1856,41 @@ export function deliveredManifest(changedFiles: readonly string[], manifestFile:
   return changedFiles.some((file) => file === manifestFile || file.endsWith(`/${manifestFile}`));
 }
 
+/** What a file holds now, in the form the ledger keeps; undefined for a file that no longer exists. */
+async function fileContentHash(scope: ExecutionScope, file: string): Promise<string | undefined> {
+  const bytes = await fs.readFile(scope.workspace.abs(file)).catch(() => undefined);
+  return bytes ? `sha256:${createHash('sha256').update(bytes).digest('hex')}` : undefined;
+}
+
+/** A test as the last delivered Phase left it, a test that delivery does not hold, or no readable delivery. */
+type DeliveredTest = { kind: 'delivered'; text: string } | { kind: 'absent' } | { kind: 'unknown' };
+
+/** Where this Ticket's work on this Step began: its first attempt's baseline, once one is recorded. */
+function ticketBaseRevision(input: AttemptInput, attemptBaseline?: string): string | undefined {
+  return input.ticket.commits.find((commit) => commit.kind === 'baseline' && commit.stepId === input.domainStep.id)?.revision
+    ?? attemptBaseline;
+}
+
 function findingBelongsToStep(finding: DeliveryGateFinding, step: Step): boolean {
   if (finding.target === 'current-step') return true;
   if (finding.target === 'paired-source') return false;
-  const targetType: StepType = finding.target === 'requirement-analysis'
-    ? 'REQUIREMENT_ANALYSIS'
-    : finding.target === 'high-level-design'
-      ? 'HIGH_LEVEL_DESIGN'
-      : finding.target === 'detailed-design'
-        ? 'DETAILED_DESIGN'
-        : 'CODE';
-  return step.type === targetType;
+  return step.type === FINDING_TARGET_STEP_TYPE[finding.target];
+}
+
+/** Only evidence tied to a named downstream owner's outputs can leave the source gate. */
+function sourceDeliveryDownstreamFindings(input: AttemptInput, findings: readonly DeliveryGateFinding[]): DeliveryGateFinding[] {
+  const sourceOrder = STEP_TYPE_ORDER[input.domainStep.type];
+  return findings.filter(finding => {
+    if (finding.category !== 'product-defect' && finding.category !== 'test-defect') return false;
+    if (finding.target === 'current-step' || finding.target === 'paired-source') return false;
+    const target = FINDING_TARGET_STEP_TYPE[finding.target];
+    if (STEP_TYPE_ORDER[target] <= sourceOrder) return false;
+    const owner = input.plan.steps.find(step => step.phase === target && step.iterationId === input.executionStep.iterationId);
+    return owner !== undefined && finding.affectedArtifacts.length > 0 && finding.affectedArtifacts.every(artifact =>
+      !path.posix.isAbsolute(artifact) && !path.win32.isAbsolute(artifact) &&
+      !artifact.includes('\\') && !artifact.split('/').includes('..') &&
+      isAllowedWrite(artifact, owner.outputs) && !isAllowedWrite(artifact, input.executionStep.outputs));
+  });
 }
 
 function dependencyRequestFrom(
@@ -1377,45 +1914,6 @@ function gitChangeOperation(index: string, workingDirectory: string): Changelist
   return 'update';
 }
 
-/** Prose fields on a Ticket that carry a captured failure rather than a description of one. */
-const TICKET_PROSE_FIELDS = ['description', 'summary', 'message', 'failureLog', 'finding'] as const;
-
-/**
- * How much of one captured failure the Ticket may carry into the prompt.
- *
- * Counting records is not enough on its own: one live Bug held a single 43KB pytest dump, so a
- * per-record cap is what actually bounds it. Head and tail are both kept because a pytest run puts
- * the first error at the top and the summary of what failed at the bottom, and either half alone
- * reads as a different failure.
- */
-const TICKET_PROSE_BUDGET = 1200;
-
-export function ticketContextSnapshot<T>(ticket: T): T {
-  return trimTicketProse(ticket, new Set<unknown>()) as T;
-}
-
-function trimTicketProse(value: unknown, seen: Set<unknown>): unknown {
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value)) return value.map((item) => trimTicketProse(item, seen));
-  if (value === null || typeof value !== 'object') return value;
-  if (seen.has(value)) return value;
-  seen.add(value);
-  const out: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = typeof item === 'string' && (TICKET_PROSE_FIELDS as readonly string[]).includes(key)
-      ? clampProse(item)
-      : trimTicketProse(item, seen);
-  }
-  return out;
-}
-
-function clampProse(text: string): string {
-  if (text.length <= TICKET_PROSE_BUDGET) return text;
-  const head = text.slice(0, Math.floor(TICKET_PROSE_BUDGET * 0.6));
-  const tail = text.slice(-Math.floor(TICKET_PROSE_BUDGET * 0.4));
-  return `${head}\n... [ticket history trimmed ${text.length - head.length - tail.length} chars]\n${tail}`;
-}
-
 function debugBriefFor(ticket: BugTicket, step: ExecutionStep) {
   return buildDebugBrief({
     reason: ticket.failure.summary,
@@ -1423,6 +1921,7 @@ function debugBriefFor(ticket: BugTicket, step: ExecutionStep) {
     phase: step.phase,
     targetPhase: step.phase,
     typedFailure: ticket.failure,
+    missingOutputs: failureMissingOutputs(ticket.failure),
   });
 }
 
@@ -1445,6 +1944,15 @@ export function advisoryFailuresForStage(type: StepType): AdvisoryFailureRule[] 
   return [{ tool: 'run_program', errorIncludes: 'TS18003' }];
 }
 
+/**
+ * Files Runtime or the sandbox maintains outside any Step's scope: the ignore file, the files Runtime
+ * owns, and the lockfiles a dependency install rewrites. Setting these aside would undo Runtime's work.
+ */
+function isRuntimeMaintained(file: string, language: Language): boolean {
+  return file === '.gitignore' || file === 'package-lock.json' || file === 'npm-shrinkwrap.json' ||
+    runtimeOwnedFile(file, language) !== undefined;
+}
+
 function debugContextFrom(ticket: BugTicket, brief: DebugBrief, matches: DebugWikiMatch[]) {
   return {
     brief,
@@ -1458,4 +1966,17 @@ function debugContextFrom(ticket: BugTicket, brief: DebugBrief, matches: DebugWi
           : `- ${match.entry.id} status=${match.entry.status} confidence=${match.confidence?.toFixed(2) ?? 'unknown'}: ${match.entry.solution}`),
     ].join('\n'),
   };
+}
+
+/**
+ * The work, speaking role and model pool of one attempt. The assignment decides who and with which
+ * model; the attempt mode decides the work. Neither the plan nor a model chooses them.
+ */
+function attemptIdentity(input: AttemptInput, language: Language): { work: WorkId; role: RoleId; roleVersion: string; modelPool: string } {
+  const work: WorkId = input.mode === 'debug'
+    ? 'repair.debug'
+    : input.mode === 'change-request' ? 'change.apply' : stepWork(input.domainStep.type);
+  const role = input.assignee?.actor.roleId ?? defaultRoleForStep(input.domainStep.type, language);
+  return { work, role, roleVersion: input.assignee?.actor.roleVersion ?? roleProfile(role).version,
+    modelPool: input.assignee?.actor.modelPool ?? roleProfile(role).defaultPool };
 }

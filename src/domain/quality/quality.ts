@@ -3,6 +3,7 @@ import { ObjectEnvelopeSchema } from '../objects/object_envelope.js';
 import { ObjectIdSchema } from '../identity/object_id.js';
 import { ObjectRefSchema } from '../objects/object_ref.js';
 import { DeliveryGateFindingSchema } from './delivery_gate.js';
+import { PhaseGateExecutionSchema } from './phase_gate_execution.js';
 
 export const KPI_COMPARATORS = ['gte', 'lte', 'eq'] as const;
 
@@ -29,12 +30,26 @@ export const KpiObservationSchema = z.object({
 
 export type KpiObservation = z.infer<typeof KpiObservationSchema>;
 
+const VerificationRunSchema = z.object({
+  runner: z.enum(['vitest', 'pytest']),
+  cwd: z.string().min(1),
+  selectors: z.array(z.string().min(1)).min(1),
+  /** Selectors with positive test-body and teardown evidence from the runner. */
+  executedSelectors: z.array(z.string().min(1)).min(1).optional(),
+  exitCode: z.literal(0),
+  callId: z.string().min(1).optional(),
+}).strict();
+
+export type VerificationRun = z.infer<typeof VerificationRunSchema>;
+
 export const QualityAssessmentSchema = ObjectEnvelopeSchema.extend({
   objectType: z.literal('quality-assessment'),
   subject: ObjectRefSchema,
   observations: z.array(KpiObservationSchema),
   score: z.number().min(0).max(1),
   passed: z.boolean(),
+  /** Source delivery does not prove the downstream product or the original Bug's failed gate. */
+  scope: z.enum(['full-step', 'source-delivery']).default('full-step'),
   gaps: z.array(z.string().min(1)).default([]),
   /**
    * Structural KPIs this attempt could not observe at all.
@@ -47,6 +62,10 @@ export const QualityAssessmentSchema = ObjectEnvelopeSchema.extend({
    */
   unavailableMetrics: z.array(z.string().min(1)).default([]),
   evidence: z.array(z.string().min(1)).default([]),
+  /** Retained Runtime-owned test scope. Absence means a historical assessment has no scope record. */
+  verificationRuns: z.array(VerificationRunSchema).optional(),
+  /** The precise gate configuration and project candidate evaluated by the Phase audit. */
+  phaseGateExecution: PhaseGateExecutionSchema.optional(),
   /** Independent gate findings retained until each has been converted into its own Ticket. */
   findings: z.array(DeliveryGateFindingSchema).default([]),
 }).strict();

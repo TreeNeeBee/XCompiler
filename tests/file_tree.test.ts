@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ReadWriteLock } from '../src/core/rwlock.js';
+import { ReadWriteLock } from '../src/util/rwlock.js';
 import {
   applyFileTreeChange,
   isIgnoredTreePath,
@@ -20,7 +20,7 @@ import {
   upsertFileManifest,
 } from '../src/application/workspace/file_manifest.js';
 import type { PersistedDomainObject } from '../src/domain/objects/persisted.js';
-import { PLAN_VERSION } from '../src/core/plan.js';
+import { PLAN_VERSION } from '../src/domain/planning/execution_plan.js';
 import { STEP_TYPES } from '../src/domain/steps/step.js';
 
 const entry = (over: Partial<FileTreeEntry> & { path: string }): FileTreeEntry => ({
@@ -153,7 +153,6 @@ describe('FileTreeService', () => {
     objects = new Map();
     const tree = FileTreeService.create({
       projectId: '019fd0e5-5210-7e03-9b5e-4876a0541efd' as never,
-      workspaceRoot: root,
     });
     objects.set(tree.id, tree);
     service = new FileTreeService(repository as never, root, tree.id);
@@ -375,7 +374,7 @@ describe('file tree registration', () => {
     const { DomainObjectRepository } = await import(
       '../src/infrastructure/repository/domain_object_repository.js');
     const { ProjectContainer } = await import('../src/workspace/project_container.js');
-    const { compileProjectGraph } = await import('../src/domain/planning/compiler.js');
+    const { materializeProjectGraph } = await import('../src/application/planning/project_graph_persistence_service.js');
     const { ProjectGraphPersistenceService } = await import(
       '../src/application/planning/project_graph_persistence_service.js');
 
@@ -384,7 +383,7 @@ describe('file tree registration', () => {
       const container = new ProjectContainer(containerRoot);
       const repository = new DomainObjectRepository(container.state);
       await repository.load();
-      const graph = compileProjectGraph({ draft: minimalPlan(), topic: 't', projectName: 'p' });
+      const graph = materializeProjectGraph({ draft: minimalPlan(), topic: 't', projectName: 'p' });
       await new ProjectGraphPersistenceService(repository).persistGraph(graph);
 
       const tree = FileTreeService.create({ projectId: graph.project.id });

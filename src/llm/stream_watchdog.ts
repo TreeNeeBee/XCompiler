@@ -30,9 +30,54 @@ export function detectCyclicTokenLoop(aggregate: string): boolean {
         break;
       }
     }
-    if (ok) return true;
+    if (ok) return !isMarkdownTableSeparator(aggregate, ref);
   }
   return false;
+}
+
+/** A repeated delimiter can complete one row, bounded by the preceding header's width. */
+function isMarkdownTableSeparator(aggregate: string, repeated: string): boolean {
+  // Repeating a whole table or a horizontal rule still indicates a loop.
+  if (!repeated.includes('|') || /[^-|: \t]/u.test(repeated)) return false;
+  if (matchesMarkdownSeparator(aggregate)) return true;
+  const json = aggregate.trimStart().replace(/^```(?:json)?[ \t]*\r?\n/iu, '').trimStart();
+  if (!json.startsWith('{') && !json.startsWith('[')) return false;
+  let openString = -1;
+  for (let index = 0; index < json.length; index++) {
+    if (openString !== -1 && json[index] === '\\') index++;
+    else if (json[index] === '"') openString = openString === -1 ? index : -1;
+  }
+  if (openString === -1) return false;
+  try {
+    const decodedPrefix = JSON.parse(json.slice(openString) + '"') as string;
+    return matchesMarkdownSeparator(decodedPrefix);
+  } catch {
+    return false;
+  }
+}
+
+function matchesMarkdownSeparator(text: string): boolean {
+  const lineBreak = text.lastIndexOf('\n');
+  if (lineBreak === -1) return false;
+  const separator = text.slice(lineBreak + 1).trim();
+  if (!separator.includes('|') || /[^-|: \t]/u.test(separator)) return false;
+
+  const header = text.slice(text.lastIndexOf('\n', lineBreak - 1) + 1, lineBreak).trim();
+  if (!header.includes('|') || !/[^-|: \t]/u.test(header)) return false;
+  const pipes: number[] = [];
+  for (let index = 0; index < header.length; index++) {
+    if (header[index] === '\\') index++;
+    else if (header[index] === '|') pipes.push(index);
+  }
+  if (pipes.length === 0) return false;
+  const columns = pipes.length + 1 - Number(pipes[0] === 0) - Number(pipes.at(-1) === header.length - 1);
+
+  const cells = separator.split('|');
+  if (separator.startsWith('|')) cells.shift();
+  const partial = cells.pop()!.trim();
+  return cells.length + Number(partial.length > 0) <= columns &&
+    cells.every(cell => /^:?-+:?$/u.test(cell.trim())) &&
+    (partial === '' || partial === ':' || /^:?-+:?$/u.test(partial));
 }
 
 /**
@@ -97,11 +142,11 @@ export class RepeatTokenDetector {
 
   constructor(private readonly threshold = 40) {}
 
-  feed(piece: string): boolean {
+  feed(piece: string, aggregate: string): boolean {
     if (!piece) return false;
     if (piece === this.last) {
       this.streak++;
-      return this.streak >= this.threshold;
+      return this.streak >= this.threshold && !isMarkdownTableSeparator(aggregate, piece);
     }
     this.last = piece;
     this.streak = 1;

@@ -6,7 +6,7 @@ import os from 'node:os';
 import type { Workspace } from '../workspace/workspace.js';
 import type { AuditLogger } from '../audit/audit.js';
 import { t } from '../i18n/index.js';
-import type { Language } from '../core/plan.js';
+import type { Language } from '../domain/planning/execution_plan.js';
 import type {
   Sandbox,
   SandboxBuildOptions,
@@ -14,9 +14,12 @@ import type {
   ExecResult,
   ExecExtra,
   ExecProgressWatch,
+  TestRunExtra,
+  TestRunResult,
 } from './types.js';
 import { normalizeTypeScriptTestArgs } from './test_args.js';
 import { resolveTypeScriptProgramCommand, stripPythonInterpreterPrefix } from './program_args.js';
+import { runPytestWithCaseReport } from './pytest_case_report.js';
 
 export type { SandboxLimits, ExecResult } from './types.js';
 
@@ -50,6 +53,8 @@ export interface SubprocessSandboxOptions {
   registry?: string;
   /** 是否继承宿主进程环境。默认 false；显式启用会把宿主凭据暴露给项目代码。 */
   inheritEnv?: boolean;
+  /** Keep standard home, temp and cache paths inside the environment during a gate comparison. */
+  privateStorage?: boolean;
 }
 
 /**
@@ -126,7 +131,7 @@ export class SubprocessSandbox implements Sandbox {
     options?: SandboxBuildOptions,
   ): Promise<{ rebuilt: boolean; reason: string }> {
     await fs.mkdir(this.sandboxAbs, { recursive: true });
-    if (this.opts.inheritEnv !== true) {
+    if (this.opts.inheritEnv !== true || this.opts.privateStorage) {
       await Promise.all([
         fs.mkdir(path.join(this.sandboxAbs, 'home'), { recursive: true }),
         fs.mkdir(path.join(this.sandboxAbs, 'tmp'), { recursive: true }),
@@ -360,9 +365,7 @@ export class SubprocessSandbox implements Sandbox {
    */
   private async linkShortTmp(): Promise<void> {
     const target = path.join(this.sandboxAbs, 'tmp');
-    const root = process.platform === 'win32' ? os.tmpdir() : '/tmp';
-    const key = crypto.createHash('sha1').update(this.sandboxAbs).digest('hex').slice(0, 12);
-    const link = path.join(root, `xc-tmp-${key}`);
+    const link = shortSandboxTmpPath(this.sandboxAbs);
     try {
       const existing = await fs.readlink(link).catch(() => undefined);
       if (existing === target) {
@@ -378,8 +381,7 @@ export class SubprocessSandbox implements Sandbox {
   }
 
   private baseEnvironment(): NodeJS.ProcessEnv {
-    if (this.opts.inheritEnv === true) return { ...process.env };
-    return {
+    const env = this.opts.inheritEnv ? { ...process.env } : {
       PATH: process.env.PATH ?? '',
       HOME: path.join(this.sandboxAbs, 'home'),
       TMPDIR: this.tmpDirEnv ?? path.join(this.sandboxAbs, 'tmp'),
@@ -397,6 +399,16 @@ export class SubprocessSandbox implements Sandbox {
       NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT: '120000',
       NPM_CONFIG_FETCH_TIMEOUT: '600000',
     };
+    if (!this.opts.privateStorage) return env;
+    const home = path.join(this.sandboxAbs, 'home');
+    const tmp = this.tmpDirEnv ?? path.join(this.sandboxAbs, 'tmp');
+    return {
+      ...env, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+      XDG_CACHE_HOME: path.join(home, '.cache'), XDG_CONFIG_HOME: path.join(home, '.config'),
+      XDG_DATA_HOME: path.join(home, '.local', 'share'), XDG_STATE_HOME: path.join(home, '.local', 'state'),
+      NPM_CONFIG_CACHE: path.join(this.sandboxAbs, 'npm-cache'), npm_config_cache: path.join(this.sandboxAbs, 'npm-cache'),
+      PIP_CACHE_DIR: path.join(this.sandboxAbs, 'pip-cache'), PYTHONPYCACHEPREFIX: path.join(this.sandboxAbs, 'pycache'),
+    };
   }
 
   /** 运行工程入口程序。Python → venv python；TypeScript → npx tsx。 */
@@ -409,11 +421,14 @@ export class SubprocessSandbox implements Sandbox {
   }
 
   /** 运行测试。Python → pytest；TypeScript → npm test（Vitest）。 */
-  async runTests(args: string[] = [], extra?: ExecExtra): Promise<ExecResult> {
+  async runTests(args: string[] = [], extra?: TestRunExtra): Promise<TestRunResult> {
     if (this.language === 'typescript') {
       const normalizedArgs = normalizeTypeScriptTestArgs(args);
       const argv = normalizedArgs.length > 0 ? ['test', '--silent', '--', ...normalizedArgs] : ['test', '--silent'];
       return this.exec('npm', argv, extra);
+    }
+    if (extra?.capturePytestCases) {
+      return runPytestWithCaseReport(args, this.opts.ws.root, argv => this.exec(this.pythonInVenv, argv, extra));
     }
     return this.exec(this.pythonInVenv, ['-m', 'pytest', ...args], extra);
   }
@@ -438,6 +453,21 @@ export class SubprocessSandbox implements Sandbox {
       timeoutMs: 0,
       progressWatch,
     });
+  }
+}
+
+function shortSandboxTmpPath(environment: string): string {
+  const root = process.platform === 'win32' ? os.tmpdir() : '/tmp';
+  const key = crypto.createHash('sha1').update(environment).digest('hex').slice(0, 12);
+  return path.join(root, `xc-tmp-${key}`);
+}
+
+export async function releaseSandboxTempLink(environment: string): Promise<void> {
+  const link = shortSandboxTmpPath(environment);
+  try {
+    if (await fs.readlink(link) === path.join(environment, 'tmp')) await fs.unlink(link);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && (error as NodeJS.ErrnoException).code !== 'EINVAL') throw error;
   }
 }
 

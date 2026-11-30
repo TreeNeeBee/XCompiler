@@ -1,8 +1,12 @@
-import { promises as fs, appendFileSync, mkdirSync, existsSync, writeFileSync } from 'node:fs';
+import { promises as fs, closeSync, mkdirSync, existsSync, openSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { t } from '../i18n/index.js';
 import { xcEnv } from '../config/env.js';
 import { rebuildAuditSummary } from './summary.js';
+import { AuditPersistenceError, type AuditPersistenceFailure } from './errors.js';
+import {
+  appendJsonlRecord, appendScopedAudit, assertScopedAuditTargets, initializeScopedAudit, type AuditWriteLocation,
+} from './scoped_persistence.js';
 
 /**
  * AuditLogger 把开发流水线中的所有交互/执行动作记录到两份产物：
@@ -13,7 +17,7 @@ import { rebuildAuditSummary } from './summary.js';
  *
  * 设计原则：
  *  - 追加写入，永不删除。
- *  - 失败时不影响主流程（写盘异常仅打印 warning）。
+ *  - 普通日志追加失败打印 warning；必需证据写入失败必须返回调用方。
  *  - 每条事件都带 ts / kind / payload。
  */
 export type AuditKind =
@@ -77,6 +81,13 @@ export interface AuditLoggerOptions {
 }
 
 export type AuditContentMode = 'full' | 'redacted';
+
+export interface AuditEventOptions {
+  /** Required evidence must be retained before the owning operation can continue. */
+  persistence?: 'best-effort' | 'required';
+  /** Bind required evidence to Runtime's container and verify the logger's actual write targets. */
+  location?: AuditWriteLocation;
+}
 
 export class AuditLogger {
   private readonly mdAbs: string;
@@ -156,9 +167,30 @@ export class AuditLogger {
     return path.resolve(path.dirname(this.jsonlAbs), 'artifacts', normalized);
   }
 
+  /** Reject a mismatched or unsafe ledger without creating files or publishing an event. */
+  async assertWriteLocation(
+    location: AuditWriteLocation, logicalRequestId?: string, providerAttemptId?: string,
+  ): Promise<void> {
+    const fixedLocation = Object.freeze({ ...location });
+    try {
+      await assertScopedAuditTargets({ jsonl: this.jsonlAbs, markdown: this.mdAbs }, fixedLocation);
+    } catch (cause) {
+      throw this.persistenceError('initialize', this.jsonlAbs, {
+        ts: new Date().toISOString(), kind: 'llm.request',
+        message: 'Required request evidence ledger is unavailable',
+        messageId: 'llm.required_audit_location', data: { logicalRequestId, providerAttemptId },
+      }, cause);
+    }
+  }
+
   /** 通用事件，jsonl + 简短 markdown 一行。 */
-  async event(kind: AuditKind, message: string, data?: Record<string, unknown>): Promise<void> {
-    await this.ensureFiles();
+  async event(
+    kind: AuditKind,
+    message: string,
+    data?: Record<string, unknown>,
+    options: AuditEventOptions = {},
+  ): Promise<void> {
+    const location = options.location ? Object.freeze({ ...options.location }) : undefined;
     const protectedMessage = protectAuditContent(message, this.contentMode);
     const ev: AuditEvent = {
       ts: new Date().toISOString(),
@@ -172,14 +204,27 @@ export class AuditLogger {
         ev.data = protectAuditContent(payload, this.contentMode) as Record<string, unknown>;
       }
     }
-    await this.appendJsonl(ev);
+    const required = options.persistence === 'required';
+    try {
+      if (location) {
+        if (!required) throw new Error('Scoped audit evidence requires required persistence');
+        await initializeScopedAudit({ jsonl: this.jsonlAbs, markdown: this.mdAbs }, location,
+          `${t().audit.processLogTitle}\n\n${t().audit.processLogPreamble}\n`);
+      } else {
+        await this.ensureFiles();
+      }
+    } catch (cause) {
+      if (required) throw this.persistenceError('initialize', this.jsonlAbs, ev, cause);
+      throw cause;
+    }
+    await this.appendJsonl(ev, required, location);
     await this.appendMd([
       `- \`${ev.ts}\` **${kind}** — ${escapeMd(ev.message)}`,
       ...(ev.data
         ? ['', '<details><summary>Event data</summary>', '', '```json', safeStringify(ev.data), '```', '', '</details>']
         : []),
       '',
-    ].join('\n'));
+    ].join('\n'), required ? ev : undefined, location);
   }
 
   /** 用户输入 / 决策。会把内容以引用块写入 markdown。 */
@@ -212,7 +257,16 @@ export class AuditLogger {
   }
 
   /** LLM 请求/响应：完整 prompt 与回包写入 markdown 折叠块。 */
-  async llmRequest(role: string, model: string, messages: unknown, options?: unknown): Promise<void> {
+  async llmRequest(role: string, model: string, messages: unknown, options?: unknown,
+    auditOptions: AuditEventOptions = {}): Promise<void> {
+    if (auditOptions.location || auditOptions.persistence === 'required') {
+      const logicalRequestId = options && typeof options === 'object' && 'logicalRequestId' in options
+        && typeof options.logicalRequestId === 'string' ? options.logicalRequestId : undefined;
+      await this.event('llm.request', t().audit.eventLlmRequest(role, model), {
+        messageId: 'audit.llm_request', logicalRequestId, role, model, messages, options, contentMode: this.contentMode,
+      }, auditOptions);
+      return;
+    }
     const storedMessages = protectAuditContent(messages, this.contentMode);
     const storedOptions = protectAuditContent(options, this.contentMode);
     await this.appendJsonl({
@@ -237,7 +291,14 @@ export class AuditLogger {
     );
   }
 
-  async llmResponse(role: string, model: string, content: string, meta?: Record<string, unknown>): Promise<void> {
+  async llmResponse(role: string, model: string, content: string, meta?: Record<string, unknown>,
+    auditOptions: AuditEventOptions = {}): Promise<void> {
+    if (auditOptions.location || auditOptions.persistence === 'required') {
+      await this.event('llm.response', t().audit.eventLlmResponse(role, model), {
+        messageId: 'audit.llm_response', ...meta, role, model, content, contentMode: this.contentMode,
+      }, auditOptions);
+      return;
+    }
     const storedContent = protectAuditContent(content, this.contentMode);
     const storedMeta = protectAuditContent(meta, this.contentMode) as Record<string, unknown> | undefined;
     await this.appendJsonl({
@@ -262,11 +323,13 @@ export class AuditLogger {
     );
   }
 
-  async llmError(role: string, model: string, err: unknown): Promise<void> {
+  async llmError(role: string, model: string, err: unknown, auditOptions: AuditEventOptions = {},
+    logicalRequestId?: string): Promise<void> {
     const msg = err instanceof Error ? err.message : String(err);
     await this.event('llm.error', t().audit.eventLlmError(role, model, msg), {
       messageId: 'audit.llm_error', role, model, error: msg,
-    });
+      ...(auditOptions.location ? { logicalRequestId } : {}),
+    }, auditOptions);
   }
 
   /**
@@ -361,24 +424,33 @@ export class AuditLogger {
     }
   }
 
-  private async appendMd(text: string): Promise<void> {
-    // 通过 promise 队列串行化，避免并发 appendFile 交错；失败仅 warn。
+  private async appendMd(text: string, requiredEvent?: AuditEvent, location?: AuditWriteLocation): Promise<void> {
+    // Queue ownership remains serial even after a required write rejects.
+    const append = () => location
+      ? appendScopedAudit(this.mdAbs, text, location)
+      : fs.appendFile(this.mdAbs, text, 'utf8');
     this.mdQueue = this.mdQueue.then(
-      () => fs.appendFile(this.mdAbs, text, 'utf8'),
-      () => fs.appendFile(this.mdAbs, text, 'utf8'),
+      append, append,
     ).catch((err) => {
+      if (requiredEvent) throw this.persistenceError('append-markdown', this.mdAbs, requiredEvent, err);
       console.warn(t().audit.markdownAppendFailed((err as Error).message));
     });
     return this.mdQueue;
   }
 
-  private async appendJsonl(ev: AuditEvent): Promise<void> {
+  private async appendJsonl(ev: AuditEvent, required = false, location?: AuditWriteLocation): Promise<void> {
     // 同步追加：jsonl 是关键审计流，必须保证进程异常/退出时也已落盘。
     // 即使在事件循环被长 LLM 调用占用、或 await 链被 unhandled rejection 截断时，
     // 同步 IO 也能保证字节落到磁盘，杜绝 "S007 整段事件丢失" 类问题。
     try {
-      appendFileSync(this.jsonlAbs, JSON.stringify(ev) + '\n', 'utf8');
+      if (location) await appendScopedAudit(this.jsonlAbs, JSON.stringify(ev) + '\n', location);
+      else {
+        const fd = openSync(this.jsonlAbs, 'a+');
+        try { appendJsonlRecord(fd, JSON.stringify(ev) + '\n'); }
+        finally { closeSync(fd); }
+      }
     } catch (err) {
+      if (required) throw this.persistenceError('append-jsonl', this.jsonlAbs, ev, err);
       console.warn(t().audit.jsonlAppendFailed((err as Error).message));
     }
     // 可选 stderr 镜像（XC_AUDIT_TRACE=1）：如果文件被外部覆盖丢失，
@@ -390,6 +462,28 @@ export class AuditLogger {
         /* ignore */
       }
     }
+  }
+
+  private persistenceError(
+    operation: AuditPersistenceFailure['operation'],
+    target: string,
+    event: AuditEvent,
+    cause: unknown,
+  ): AuditPersistenceError {
+    const failedPath = cause && typeof cause === 'object' && 'path' in cause
+      && typeof cause.path === 'string' ? cause.path : target;
+    return new AuditPersistenceError({
+      operation,
+      target: failedPath,
+      eventKind: event.kind,
+      messageId: event.messageId,
+      logicalRequestId: typeof event.data?.logicalRequestId === 'string'
+        ? event.data.logicalRequestId : undefined,
+      providerAttemptId: typeof event.data?.providerAttemptId === 'string'
+        ? event.data.providerAttemptId : undefined,
+      systemCode: cause && typeof cause === 'object' && 'code' in cause
+        && typeof cause.code === 'string' ? cause.code : undefined,
+    }, { cause, record: event });
   }
 }
 
@@ -414,28 +508,36 @@ function resolveContentMode(value: string | undefined): AuditContentMode {
   return value === 'full' || value === 'redacted' ? value : 'redacted';
 }
 
-function protectAuditContent(value: unknown, mode: AuditContentMode): unknown {
+/** Also used when comparing retained request evidence with the logger's protected representation. */
+export function protectAuditContent(value: unknown, mode: AuditContentMode): unknown {
   if (mode === 'full') return value;
   return redactValue(value);
+}
+
+/** Historical representation, used only to prove an explicitly retried request's old audit. */
+export function protectLegacyAuditContent(value: unknown): unknown {
+  return redactValue(value, new WeakSet<object>(), false);
 }
 
 function renderAuditContent(value: unknown): string {
   return typeof value === 'string' ? value : safeStringify(value);
 }
 
-function redactValue(value: unknown, seen = new WeakSet<object>()): unknown {
-  if (typeof value === 'string') return redactText(value);
+function redactValue(value: unknown, seen = new WeakSet<object>(), structuredStrings = true): unknown {
+  if (typeof value === 'string') return structuredStrings ? redactText(value) : redactLiteralText(value);
   if (!value || typeof value !== 'object') return value;
   if (seen.has(value)) return '[Circular]';
   seen.add(value);
-  if (Array.isArray(value)) return value.map((item) => redactValue(item, seen));
-  const output: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    output[key] = isSensitiveKey(key)
-      ? '[REDACTED]'
-      : redactValue(item, seen);
+  try {
+    if (Array.isArray(value)) return value.map((item) => redactValue(item, seen, structuredStrings));
+    // Provider payloads may contain own keys such as __proto__; keep them as data, not setters.
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+      key, isSensitiveKey(key) ? '[REDACTED]' : redactValue(item, seen, structuredStrings),
+    ]));
+  } finally {
+    // Shared siblings are not cycles. Keep the former traversal only for historical proof.
+    if (structuredStrings) seen.delete(value);
   }
-  return output;
 }
 
 const SENSITIVE_KEYS = new Set([
@@ -448,7 +550,30 @@ function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEYS.has(normalized);
 }
 
+/**
+ * Masks credential-looking values (bearer tokens, `sk-` keys, `key=value` secrets) with the audit's
+ * own rules, for text kept outside the audit, such as clarification answers.
+ */
+export function redactCredentialText(value: string): string {
+  return redactText(value);
+}
+
 function redactText(value: string): string {
+  // JSON is often a prompt or a nested evidence envelope. Redact decoded values so a literal
+  // backslash-n cannot become part of the preceding credential or redaction placeholder.
+  const start = value.trimStart()[0];
+  if (start === '{' || start === '[') {
+    let parsed: unknown;
+    try { parsed = JSON.parse(value); } catch { /* Ordinary text still uses the same credential policy. */ }
+    if (parsed && typeof parsed === 'object') {
+      const protectedValue = redactValue(parsed);
+      return JSON.stringify(protectedValue) === JSON.stringify(parsed) ? value : JSON.stringify(protectedValue);
+    }
+  }
+  return redactLiteralText(value);
+}
+
+function redactLiteralText(value: string): string {
   return value
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/giu, 'Bearer [REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu, 'sk-[REDACTED]')

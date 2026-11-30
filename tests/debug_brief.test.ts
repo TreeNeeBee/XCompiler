@@ -4,7 +4,7 @@ import {
   buildFailureSignature,
   compactFailureEvidence,
   renderDebugBriefForPrompt,
-} from '../src/core/debug_brief.js';
+} from '../src/application/execution/debug_brief.js';
 import { evaluateAttemptExtension } from '../src/domain/tickets/retry_policy.js';
 
 describe('debug brief extraction', () => {
@@ -227,12 +227,45 @@ describe('debug brief extraction', () => {
         'missing outputs: docs/tests/unit-test-plan.md',
       ].join('\n'),
       phase: 'CODE',
+      missingOutputs: ['docs/tests/unit-test-plan.md'],
     });
 
     expect(brief.category).toBe('missing_output');
     expect(brief.primaryError).toContain('missing outputs');
     expect(brief.primaryError).toContain('docs/tests/unit-test-plan.md');
     expect(brief.debugDemand).toContain('Create or repair the declared output files');
+  });
+
+  // The category follows the producer's typed fact; the runtime's own wording is not a channel.
+  it.each([
+    'write/progress actions did not reduce missing outputs for 3 rounds; missing outputs: src/a.py',
+    'max rounds exceeded without satisfying outputs; missing outputs: src/a.py',
+    'outputs still missing: src/a.py',
+    'outputs 仍缺失：src/a.py',
+  ])('does not read missing outputs from the wording %s', (reason) => {
+    expect(buildDebugBrief({ reason, failureLog: reason, phase: 'CODE' }).category).not.toBe('missing_output');
+    expect(buildDebugBrief({ reason: 'stopped', failureLog: 'stopped', phase: 'CODE', missingOutputs: ['src/a.py'] }).category)
+      .toBe('missing_output');
+  });
+
+  // A recorded failure always carries its typed failure, so this is the path retries and Debug Wiki
+  // retrieval take: owed outputs must still name the category, as they do without one.
+  it.each([
+    ['the Executor\'s own failure', { kind: 'execution', category: 'internal', code: 'unclassified_execution_failure', retryable: true, switchProvider: false }],
+    ['a failed test command wrapping it', { kind: 'execution', category: 'test', code: 'test_command_failed', retryable: true, switchProvider: false }],
+  ] as const)('names an output repair from owed outputs beside a typed failure: %s', (_name, typedFailure) => {
+    expect(buildDebugBrief({ reason: 'stopped', failureLog: 'stopped', phase: 'CODE', typedFailure, missingOutputs: ['src/a.py'] }).category)
+      .toBe('missing_output');
+    expect(buildDebugBrief({ reason: 'stopped', failureLog: 'stopped', phase: 'CODE', typedFailure }).category)
+      .not.toBe('missing_output');
+  });
+
+  it('drops a process-noise reason from compact evidence only when the failure owes outputs or names a root signal', () => {
+    const reason = 'repeated read-only/probe actions without progress for 3 rounds';
+    const failureLog = 'outputs still missing: docs/05-unit-test.md\nwrite_file FAIL target denied';
+    expect(compactFailureEvidence({ reason, failureLog, phase: 'CODE' })).toContain('repeated read-only/probe actions');
+    expect(compactFailureEvidence({ reason, failureLog, phase: 'CODE', missingOutputs: ['docs/05-unit-test.md'] }))
+      .not.toContain('repeated read-only/probe actions');
   });
 });
 
@@ -247,7 +280,7 @@ describe('debug brief extraction', () => {
  */
 describe('runner cannot find the test file', () => {
   const categoryOf = async (failureLog: string) => {
-    const { buildDebugBrief } = await import('../src/core/debug_brief.js');
+    const { buildDebugBrief } = await import('../src/application/execution/debug_brief.js');
     return buildDebugBrief({ failureLog, phase: 'CODE' }).category;
   };
 
@@ -263,7 +296,7 @@ describe('runner cannot find the test file', () => {
   });
 
   it('gives that failure the demand that names the action', async () => {
-    const { buildDebugBrief } = await import('../src/core/debug_brief.js');
+    const { buildDebugBrief } = await import('../src/application/execution/debug_brief.js');
     const brief = buildDebugBrief({
       failureLog: 'pytest exit=4\nERROR: file or directory not found: tests/test_main.py',
       phase: 'CODE',
@@ -283,7 +316,7 @@ describe('runner cannot find the test file', () => {
 // The explanatory line is often trimmed out of a truncated log, so the exit code must count alone.
 // Across three live runs, 39 failures carried `pytest exit=4` without the sentence that explains it.
 it('reads a bare pytest exit=4 as unwritten outputs even without the explanation', async () => {
-  const { buildDebugBrief } = await import('../src/core/debug_brief.js');
+  const { buildDebugBrief } = await import('../src/application/execution/debug_brief.js');
   expect(buildDebugBrief({
     failureLog: 'run_tests failed: pytest exit=4 args=tests/test_main.py',
   }).category).toBe('missing_output');
@@ -296,7 +329,7 @@ it('reads a bare pytest exit=4 as unwritten outputs even without the explanation
  */
 describe('provider outage is not a project API failure', () => {
   const categoryOf = async (failureLog: string) => {
-    const { buildDebugBrief } = await import('../src/core/debug_brief.js');
+    const { buildDebugBrief } = await import('../src/application/execution/debug_brief.js');
     return buildDebugBrief({ failureLog }).category;
   };
 
@@ -329,7 +362,7 @@ describe('provider outage is not a project API failure', () => {
  */
 describe('file extraction is format-agnostic', () => {
   const filesIn = async (failureLog: string) => {
-    const { buildDebugBrief } = await import('../src/core/debug_brief.js');
+    const { buildDebugBrief } = await import('../src/application/execution/debug_brief.js');
     return buildDebugBrief({ failureLog }).files;
   };
 

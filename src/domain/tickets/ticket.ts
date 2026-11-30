@@ -3,10 +3,12 @@ import { z } from 'zod';
 import { assertStateTransition, type StateTransitions } from '../../util/state_machine.js';
 import { ObjectEnvelopeSchema, reviseObjectEnvelope } from '../objects/object_envelope.js';
 import { ObjectIdSchema, type ObjectId } from '../identity/object_id.js';
-import { DomainRoleSchema, ExecutingRoleSchema } from '../workflow/role.js';
 import { PendingReasonSchema } from '../workflow/pending_reason.js';
+import { TicketAcceptanceRecordSchema, TicketDeliverySchema } from './ticket_review.js';
 import { STEP_TYPES } from '../steps/step.js';
-import { WORKSPACE_KINDS } from '../workspace/change_set.js';
+import { ModelContributionSchema, ModelFindingSchema } from './model_feedback.js';
+import { TicketWorkspaceBindingSchema, type TicketWorkspaceBinding } from './workspace_binding.js';
+export { TicketWorkspaceBindingSchema, TICKET_WORKSPACE_BINDING_REASONS, type TicketWorkspaceBinding } from './workspace_binding.js';
 import {
   BugVerificationContractSchema,
   BugVerificationRecordSchema,
@@ -56,8 +58,10 @@ export const TICKET_STATES = [
   'created',
   'in_progress',
   'pending',
+  'deliver',
   'resolved',
   'reopened',
+  'rejected',
   'cancelled',
   'closed',
 ] as const;
@@ -65,12 +69,24 @@ export type TicketState = (typeof TICKET_STATES)[number];
 
 const TICKET_TRANSITIONS: StateTransitions<TicketState> = {
   created: ['in_progress', 'pending', 'cancelled'],
-  in_progress: ['pending', 'resolved', 'cancelled'],
-  pending: ['in_progress', 'cancelled'],
-  resolved: ['closed', 'reopened'],
+  in_progress: ['pending', 'deliver', 'resolved', 'rejected', 'cancelled'],
+  pending: ['in_progress', 'deliver', 'rejected', 'cancelled'],
+  deliver: ['closed', 'reopened', 'pending', 'cancelled'],
+  resolved: ['deliver', 'closed', 'reopened'],
   reopened: ['in_progress', 'cancelled'],
+  rejected: ['reopened', 'cancelled'],
   cancelled: ['reopened', 'closed'],
   closed: [],
+};
+
+const TicketRejectionSchema = z.object({
+  reviewId: ObjectIdSchema,
+  status: z.enum(['pending', 'resumed', 'withdrawn']),
+}).strict();
+
+export type TicketRejectionAction = {
+  action: 'reject' | 'resume' | 'withdraw';
+  reviewId: ObjectId;
 };
 
 /** A Git commit is an external artifact, referenced by its native id rather than registered. */
@@ -94,6 +110,37 @@ export const TicketCommitSchema = z.object({
 }).strict();
 
 export type TicketCommit = z.infer<typeof TicketCommitSchema>;
+
+/**
+ * The contract that allows a change to a test an earlier Phase delivered.
+ *
+ * A completed Phase is a milestone, and a later Phase must not regress it: its tests change only
+ * where a contract this Phase accepted superseded them. Kept on the Ticket, append-only like its
+ * commits, because the live path that checks a delivery must not read the audit trail. An entry is
+ * written after the change happened, so a refused or failed write leaves no authority behind.
+ */
+export const TicketContractBasisSchema = z.object({
+  /** The inherited test the change applies to. */
+  path: z.string().min(1),
+  reason: z.string().min(1),
+  citation: z.discriminatedUnion('kind', [
+    z.object({
+      kind: z.literal('document'),
+      document: z.string().min(1),
+      quote: z.string().min(1),
+      /** The revision the quote was found in: what stood before this Ticket began. */
+      revision: GitRevisionSchema,
+    }).strict(),
+    z.object({ kind: z.literal('change-request'), ticketId: ObjectIdSchema }).strict(),
+  ]),
+  /** What the write left on disk: the basis covers this content, not the path for every later change. */
+  contentHash: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+  attempt: z.number().int().nonnegative(),
+  stepId: ObjectIdSchema,
+  recordedAt: z.string().datetime({ offset: true }),
+}).strict();
+
+export type TicketContractBasis = z.infer<typeof TicketContractBasisSchema>;
 
 export const TICKET_PRIORITY_MIN = 0;
 export const TICKET_PRIORITY_MAX = 255;
@@ -125,46 +172,19 @@ export const TicketSourceSchema = z.object({
 
 export type TicketSource = z.infer<typeof TicketSourceSchema>;
 
-export const TICKET_WORKSPACE_BINDING_REASONS = [
-  'initial',
-  'inherited',
-  'change-set',
-  'merge-gate',
-  'recovered',
-] as const;
-
-/**
- * The working copy in which this Ticket must be executed.
- *
- * Paths are relative to the Project container so the state remains valid when a container moves.
- * A revision pins recovery to evidence Git can reconstruct after a process restart. The current
- * binding may advance, while `workspaceBindingHistory` retains every prior binding append-only.
- */
-export const TicketWorkspaceBindingSchema = z.object({
-  kind: z.enum(WORKSPACE_KINDS),
-  relativePath: z.string().min(1).refine(
-    (value) => !value.startsWith('/') && !value.split('/').includes('..'),
-    'Ticket workspace path must be relative to the Project container',
-  ),
-  branch: z.string().min(1),
-  revision: GitRevisionSchema,
-  workspaceId: ObjectIdSchema.optional(),
-  changeSetId: ObjectIdSchema.optional(),
-  mergeGateRunId: ObjectIdSchema.optional(),
-  reason: z.enum(TICKET_WORKSPACE_BINDING_REASONS),
-  boundAt: z.string().datetime({ offset: true }),
-}).strict();
-
-export type TicketWorkspaceBinding = z.infer<typeof TicketWorkspaceBindingSchema>;
-
 const TicketBaseSchema = ObjectEnvelopeSchema.extend({
   objectType: z.literal('ticket'),
   type: z.enum(TICKET_TYPES),
   phaseId: ObjectIdSchema,
   stepId: ObjectIdSchema.optional(),
-  role: DomainRoleSchema,
-  agent: ExecutingRoleSchema,
   creatorActorId: ObjectIdSchema,
+  /** Acceptance owner. Absent only on legacy objects until explicit reporter migration. */
+  reporterActorId: ObjectIdSchema.optional(),
+  deliveries: z.array(TicketDeliverySchema).default([]),
+  acceptanceRecords: z.array(TicketAcceptanceRecordSchema).default([]),
+  // Optional: parsing an old retained request must not inject new prompt material.
+  modelContributions: z.array(ModelContributionSchema).optional(),
+  modelFinding: ModelFindingSchema.optional(),
   requiredCapabilities: z.array(z.string().min(1)).default([]),
   priority: z.number().int().min(TICKET_PRIORITY_MIN).max(TICKET_PRIORITY_MAX),
   parentTicketId: ObjectIdSchema.optional(),
@@ -200,6 +220,7 @@ const TicketBaseSchema = ObjectEnvelopeSchema.extend({
    */
   baselineRevision: GitRevisionSchema.optional(),
   commits: z.array(TicketCommitSchema).default([]),
+  contractBases: z.array(TicketContractBasisSchema).default([]),
   attempts: z.number().int().nonnegative().default(0),
   maxAttempts: z.number().int().positive().default(3),
   state: z.enum(TICKET_STATES),
@@ -262,13 +283,20 @@ export const BugTicketSchema = TicketBaseSchema.extend({
   changeRequestTicketIds: z.array(ObjectIdSchema).default([]),
   debugWikiCandidateEntryIds: z.array(z.string().min(1)).default([]),
   debugWikiResolutionEntryIds: z.array(z.string().min(1)).default([]),
-}).strict();
+  rejection: TicketRejectionSchema.extend({ status: z.literal('withdrawn') }).optional(),
+}).strict().superRefine((ticket, ctx) => {
+  if (ticket.state === 'rejected' || (ticket.rejection && ticket.state !== 'cancelled')) {
+    ctx.addIssue({ code: 'custom', path: ['state'], message: 'A Bug can only be withdrawn from a diagnosis review' });
+  }
+});
 
 export const EnhancementTicketSchema = TicketBaseSchema.extend({
   type: z.literal('enhancement'),
   /** Step that discovered the quality gap; this determines whether CODE already existed. */
   stepId: ObjectIdSchema,
   enhancementKind: z.enum(['functional-gap', 'test-incomplete', 'quality-shortfall']),
+  /** A capability/evidence gap can route work without attributing a product defect to a model. */
+  modelFeedbackExcluded: z.literal(true).optional(),
   finding: z.string().min(1),
   /** Exact target-owned artifacts this focused correction may modify. */
   affectedArtifacts: z.array(z.string().min(1)).default([]),
@@ -328,7 +356,8 @@ export const ChangeRequestTicketSchema = TicketBaseSchema.extend({
   // without one — absence means "written by an older build", not corruption. Requiring it made the
   // repository refuse those objects, and the refusal surfaced as an unhandled error at startup that
   // no operator could tell apart from a damaged workspace. Corrective is what those Tickets were.
-  changeKind: z.enum(['corrective', 'dependency', 'contract-change']).default('corrective'),
+  changeKind: z.enum(['corrective', 'work-correction', 'dependency', 'contract-change', 'step-recheck']).default('corrective'),
+  restoredStageRecheck: z.literal(true).optional(),
   sourceTicketIds: z.array(ObjectIdSchema).min(1),
   parentChangeRequestId: ObjectIdSchema.optional(),
   triggerStepId: ObjectIdSchema,
@@ -353,20 +382,41 @@ export const ChangeRequestTicketSchema = TicketBaseSchema.extend({
   }).strict(),
   implementationPlan: z.array(z.string().min(1)).min(1),
   verificationGate: z.array(z.string().min(1)).min(1),
+  rejection: TicketRejectionSchema.optional(),
+  stageClosure: z.object({
+    deliveryRequestId: ObjectIdSchema,
+    reporterActorId: ObjectIdSchema,
+    checkedAt: z.string().datetime({ offset: true }),
+  }).strict().optional(),
+  propagationReview: z.object({
+    requestId: ObjectIdSchema,
+    actorId: ObjectIdSchema,
+    deliveryRequestId: ObjectIdSchema,
+    completedAt: z.string().datetime({ offset: true }).optional(),
+  }).strict().optional(),
   applications: z.array(ChangeRequestApplicationDecisionSchema.extend({
     stepId: ObjectIdSchema,
     changelistId: ObjectIdSchema,
     verificationAssessmentId: ObjectIdSchema.optional(),
     appliedAt: z.string().datetime({ offset: true }),
   }).strict()).default([]),
-}).strict();
+}).strict().superRefine((ticket, ctx) => {
+  if ((ticket.state === 'rejected') !== (ticket.rejection?.status === 'pending') ||
+      (ticket.rejection?.status === 'withdrawn' && ticket.state !== 'cancelled')) {
+    ctx.addIssue({ code: 'custom', path: ['rejection'], message: 'Change Request state must match its diagnosis review disposition' });
+  }
+});
 
 export const TicketSchema = z.discriminatedUnion('type', [
   WorkTicketSchema,
   BugTicketSchema,
   EnhancementTicketSchema,
   ChangeRequestTicketSchema,
-]);
+]).superRefine((ticket, ctx) => {
+  if (ticket.state === 'rejected' && ticket.type !== 'change-request') {
+    ctx.addIssue({ code: 'custom', path: ['state'], message: 'Only a Change Request can await a diagnosis review' });
+  }
+});
 
 export type Ticket = z.infer<typeof TicketSchema>;
 export type WorkTicket = z.infer<typeof WorkTicketSchema>;
@@ -374,6 +424,10 @@ export type BugTicket = z.infer<typeof BugTicketSchema>;
 export type EnhancementTicket = z.infer<typeof EnhancementTicketSchema>;
 export type ChangeRequestTicket = z.infer<typeof ChangeRequestTicketSchema>;
 export type ChangeRequestApplicationDecision = z.infer<typeof ChangeRequestApplicationDecisionSchema>;
+
+export function isChangeRequestPropagationPending(ticket: ChangeRequestTicket): boolean {
+  return ticket.propagationReview !== undefined && ticket.propagationReview.completedAt === undefined;
+}
 
 /** Assigns a Ticket's current worktree without erasing any previous location. */
 export function bindTicketWorkspace<T extends Ticket>(
@@ -437,10 +491,16 @@ function sameWorkspaceBinding(
     left.mergeGateRunId === right.mergeGateRunId;
 }
 
+type TicketTransitionOptions = {
+  pendingReason?: z.infer<typeof PendingReasonSchema>;
+  now?: string;
+  rejection?: TicketRejectionAction;
+};
+
 export function transitionTicket(
   ticket: Ticket,
   next: TicketState,
-  options: { pendingReason?: z.infer<typeof PendingReasonSchema>; now?: string } = {},
+  options: TicketTransitionOptions = {},
 ): Ticket {
   return transitionTicketPath(ticket, [next], options);
 }
@@ -448,9 +508,10 @@ export function transitionTicket(
 export function transitionTicketPath(
   ticket: Ticket,
   path: readonly TicketState[],
-  options: { pendingReason?: z.infer<typeof PendingReasonSchema>; now?: string } = {},
+  options: TicketTransitionOptions = {},
 ): Ticket {
   if (path.length === 0) return ticket;
+  const rejection = transitionRejection(ticket, path, options.rejection);
   let current = ticket.state;
   for (const next of path) {
     if (!assertStateTransition('ticket', ticket.id, current, next, TICKET_TRANSITIONS)) continue;
@@ -469,7 +530,7 @@ export function transitionTicketPath(
     // Step that did the work. Closure remains the line that cannot be skipped: a verified solution
     // and the original failure replayed where it was observed.
     if (
-      next === 'resolved' &&
+      (next === 'resolved' || next === 'deliver') &&
       ['bug', 'enhancement', 'change-request'].includes(ticket.type) &&
       !ticket.solution
     ) {
@@ -486,6 +547,7 @@ export function transitionTicketPath(
   return TicketSchema.parse({
     ...ticket,
     ...envelope,
+    ...(rejection ? { rejection } : {}),
     state: current,
     pendingReason: current === 'pending' ? options.pendingReason : undefined,
     resolvedAt: path.includes('resolved') ? now : ticket.resolvedAt,
@@ -494,8 +556,39 @@ export function transitionTicketPath(
   });
 }
 
+function transitionRejection(ticket: Ticket, path: readonly TicketState[], command?: TicketRejectionAction) {
+  const rejection = ticket.type === 'change-request' || ticket.type === 'bug' ? ticket.rejection : undefined;
+  if (rejection?.status === 'withdrawn') {
+    throw new Error(`Ticket ${ticket.id} was withdrawn from diagnosis review ${rejection.reviewId}`);
+  }
+  if (!command) {
+    if (ticket.state === 'rejected' || path.includes('rejected')) {
+      throw new Error(`Ticket ${ticket.id} requires a diagnosis review disposition`);
+    }
+    return undefined;
+  }
+  if (command.action === 'reject' && path.length === 1 && path[0] === 'rejected' &&
+      ticket.type === 'change-request' && (ticket.state === 'in_progress' || ticket.state === 'pending')) {
+    return { reviewId: command.reviewId, status: 'pending' } as const;
+  }
+  if (ticket.type === 'change-request' && ticket.state === 'rejected' && rejection?.reviewId === command.reviewId && path.length === 1) {
+    if (command.action === 'resume' && path[0] === 'reopened') return { ...rejection, status: 'resumed' } as const;
+    if (command.action === 'withdraw' && path[0] === 'cancelled') return { ...rejection, status: 'withdrawn' } as const;
+  }
+  if (command.action === 'withdraw' && path.length === 1 && path[0] === 'cancelled' &&
+      ticket.type === 'bug' && ticket.state === 'pending' && ticket.pendingReason === 'change-request' &&
+      !ticket.duplicateOfTicketId && ticket.changeRequestTicketIds.length > 0 && ticket.solution?.status !== 'verified') {
+    return { reviewId: command.reviewId, status: 'withdrawn' } as const;
+  }
+  throw new Error(`Diagnosis review ${command.reviewId} cannot ${command.action} Ticket ${ticket.id} from ${ticket.state}`);
+}
+
 export function isActiveTicket(ticket: Ticket): boolean {
   return ticket.state !== 'closed' && ticket.state !== 'cancelled';
+}
+
+export function isDiagnosisWithdrawn(ticket: Ticket): boolean {
+  return (ticket.type === 'change-request' || ticket.type === 'bug') && ticket.rejection?.status === 'withdrawn';
 }
 
 /**
@@ -522,6 +615,16 @@ export function appendTicketCommit<T extends Ticket>(ticket: T, commit: TicketCo
   }) as T;
 }
 
+/** A retry that repeats a registration adds nothing: the ledger holds each change once. */
+export function appendTicketContractBases<T extends Ticket>(ticket: T, bases: readonly TicketContractBasis[]): T {
+  const claim = ({ path, reason, citation, contentHash }: TicketContractBasis) => JSON.stringify({ path, reason, citation, contentHash });
+  const seen = new Set(ticket.contractBases.map(claim));
+  return TicketSchema.parse({
+    ...ticket,
+    contractBases: [...ticket.contractBases, ...bases.filter((basis) => !seen.has(claim(basis)))],
+  }) as T;
+}
+
 /**
  * Where the given attempt must roll back to: the baseline recorded when it started.
  *
@@ -542,7 +645,8 @@ export function lastVerifiedRevision(ticket: Ticket): string | undefined {
 }
 
 export function workStepId(ticket: Ticket): ObjectId | undefined {
-  if (ticket.type === 'bug') return ticket.failure.targetStepId;
+  if (ticket.type === 'bug') return ticket.state === 'deliver' ? ticket.verificationContract.verificationStepId : ticket.failure.targetStepId;
   if (ticket.type === 'enhancement') return ticket.targetStepId;
+  if (ticket.type === 'change-request') return ticket.targetStepId;
   return ticket.stepId;
 }

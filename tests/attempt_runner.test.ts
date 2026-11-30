@@ -1,8 +1,12 @@
+import { singlePhaseRepository } from './support/domain_objects.js';
+import { withFixtureExecutionRequests } from './support/execution_request_fixture.js';
 import { describe, expect, it } from 'vitest';
+import { stageAssessment } from './support/quality.js';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { renderDebugBriefForPrompt } from '../src/core/debug_brief.js';
+import { AuditPersistenceError } from '../src/audit/errors.js';
+import { renderDebugBriefForPrompt } from '../src/application/execution/debug_brief.js';
 import {
   reconcileMeasuredQualityAssessment,
   reconcileDeferredSourceQualityAssessment,
@@ -22,16 +26,85 @@ import {
   isAttemptCancellation,
   DomainAttemptRunner,
   type AttemptInput,
-  ticketContextSnapshot,
   advisoryFailuresForStage,
 } from '../src/application/execution/attempt_runner.js';
 import type { DomainLog } from '../src/domain/observability/records.js';
-import { classifyAttemptFailure, classifyFailure } from '../src/application/execution/failure_classification.js';
-import type { Plan, Step } from '../src/core/plan.js';
-import type { Ticket } from '../src/domain/tickets/ticket.js';
-import { getLanguageProfile } from '../src/core/language.js';
+import { agentExecutionStallFailure, classifyAttemptFailure, classifyFailure } from '../src/application/execution/failure_classification.js';
+import { PLAN_VERSION, type Plan, type Step } from '../src/domain/planning/execution_plan.js';
+import { createObjectId } from '../src/domain/identity/object_id.js';
+import { createObjectEnvelope } from '../src/domain/objects/object_envelope.js';
+import { TicketSchema, type Ticket } from '../src/domain/tickets/ticket.js';
+import { ticketContextSnapshot } from '../src/application/execution/ticket_prompt_context.js';
+import { getLanguageProfile } from '../src/application/execution/language_support.js';
 import { computeIncrementalAllowedWrites } from '../src/application/execution/execution_context.js';
 import { Workspace } from '../src/workspace/workspace.js';
+import { FileDebugWiki } from '../src/infrastructure/knowledge/file_debug_wiki.js';
+import { unresolvedTestFailures } from '../src/application/execution/test_outcome.js';
+import type { ExecutionPromptContext } from '../src/application/execution/execution_turn_request.js';
+import { renderExecutionUserPrompt } from '../src/agents/execution/prompt_renderer.js';
+import type { ExecutionScope } from '../src/application/execution/attempt_runner.js';
+import type { ToolContext } from '../src/tools/types.js';
+import { runTestsTool } from '../src/tools/sandbox.js';
+import type { BugTicket } from '../src/domain/tickets/ticket.js';
+
+describe('attempt verification evidence', () => {
+  it('replaces only the same run_program test invocation and ignores ordinary programs', () => {
+    const failing = { tool: 'run_program', ok: false, args: { args: ['-m', 'pytest', 'tests/unit'] },
+      error: 'The unit contract failed.', data: { exitCode: 1 } };
+    const passing = { ...failing, ok: true, error: undefined,
+      args: { ...failing.args, timeoutMs: 30_000 }, data: { exitCode: 0 } };
+    const product = { tool: 'run_program', ok: false, args: { args: ['src/main.py'] }, error: 'Entry failed.' };
+
+    expect(unresolvedTestFailures([failing, product])).toEqual([failing]);
+    expect(unresolvedTestFailures([failing, passing, product])).toEqual([]);
+  });
+
+  // A live MODULE_TEST attempt: its own run carried `-p no:cacheprovider` and failed; the gate Runtime
+  // appended after the fix passed without it, and the stale failure outlived every pass.
+  it('settles a gated run by the tests Runtime ran for it, whatever options the caller added', () => {
+    const tests = ['tests/modules/test_writer.py', 'tests/verification/p1/module-test/s007/test_risks.py'];
+    const failing = { tool: 'run_tests', ok: false, args: { args: [...tests, '-q', '-p', 'no:cacheprovider'] },
+      error: 'pytest exit=1', data: { runner: 'pytest', selectors: tests } };
+    const gate = { tool: 'run_tests', ok: true, args: {}, data: { runner: 'pytest', selectors: [...tests].reverse() } };
+    expect(unresolvedTestFailures([failing, gate])).toEqual([]);
+    // A gate that ran fewer tests than the failing run is no evidence for the ones it left out.
+    const narrower = { ...gate, data: { runner: 'pytest', selectors: [tests[0]] } };
+    expect(unresolvedTestFailures([failing, narrower])).toEqual([failing]);
+    // A later failure of the same tests is still a failure.
+    expect(unresolvedTestFailures([gate, failing])).toEqual([failing]);
+  });
+
+  it('lets a pytest run that only reports differently stand for the same tests, as a live UNIT_TEST attempt needed', () => {
+    // The sequence a live UNIT_TEST attempt produced: coverage options without pytest-cov, then the same suite verbose.
+    const withCoverage = { tool: 'run_program', ok: false, args: { args: ['-m', 'pytest', 'tests/unit', '-q', '--cov=src/signal_export',
+      '--cov-report=term-missing', '--cov-branch'] }, error: 'unrecognized arguments: --cov', data: { exitCode: 4 } };
+    const verbose = { tool: 'run_program', ok: true, args: { args: ['-m', 'pytest', 'tests/unit', '-v', '--no-header', '-p', 'no:cacheprovider'] },
+      data: { exitCode: 0 } };
+    const failing = { ...withCoverage, error: 'AssertionError', data: { exitCode: 1 } };
+    expect(unresolvedTestFailures([failing, verbose])).toEqual([]);
+    // A run that selects other tests is no evidence for these.
+    const selected = { ...verbose, args: { args: ['-m', 'pytest', 'tests/unit', '-k', 'parser'] } };
+    expect(unresolvedTestFailures([failing, selected])).toEqual([failing]);
+  });
+
+  it('does not count a run its tool reports as reaching no verdict, but keeps collection errors', () => {
+    const run = (exitCode: number, code?: 'test_run_without_verdict' | 'declared_tests_unwritten') => ({
+      tool: 'run_program', ok: false, args: { args: ['-m', 'pytest', 'tests/unit', `--opt-${exitCode}`] },
+      data: { exitCode }, ...(code ? { code } : {}) });
+    expect(unresolvedTestFailures([run(4, 'test_run_without_verdict'), run(0, 'declared_tests_unwritten')])).toEqual([]);
+    // pytest returns 2 for errors while collecting, such as a product module that fails to import.
+    expect(unresolvedTestFailures([run(2)])).toEqual([run(2)]);
+    expect(unresolvedTestFailures([run(1)])).toEqual([run(1)]);
+  });
+
+  it('does not infer that a different tool invocation proves an earlier test contract', () => {
+    const failedGate = { tool: 'run_tests', ok: false, args: { args: ['tests/unit'] },
+      data: { effectiveArgs: ['tests/unit'], exitCode: 1 } };
+    const passedProgram = { tool: 'run_program', ok: true, args: { args: ['npx', 'vitest', 'run', 'tests/unit'] },
+      data: { exitCode: 0 } };
+    expect(unresolvedTestFailures([failedGate, passedProgram])).toEqual([failedGate]);
+  });
+});
 
 describe('corrective write scope', () => {
   it('limits a focused Enhancement to its structured affected test artifact', () => {
@@ -115,6 +188,54 @@ describe('corrective write scope', () => {
 });
 
 describe('attempt verification scope', () => {
+  it('passes the recorded file scope to the fixed gate only for the delivered Bug’s assigned reporter', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-reporter-scope-'));
+    try {
+      const workspace = new Workspace(root);
+      const input = contractAttempt('FUNCTIONAL_TEST');
+      const baseline = 'tests/test_functional.py';
+      const retained = 'tests/tools/inspect_report.py';
+      input.plan.language = 'python';
+      input.executionStep.inputs = [baseline];
+      const bug = {
+        ...input.ticket, type: 'bug', state: 'deliver', reporterActorId: 'reporter',
+        failure: { failedStepId: input.domainStep.id, failedStepType: 'FUNCTIONAL_TEST',
+          targetStepId: 'source-step', verificationStepId: input.domainStep.id },
+        verificationContract: { kind: 'test-gate', verificationStepId: input.domainStep.id,
+          verificationStepType: 'FUNCTIONAL_TEST', testSelectors: ['pytest', retained] },
+      } as BugTicket;
+      input.ticket = bug;
+      input.mode = 'verification';
+      input.assignee = { actor: { id: bug.reporterActorId, roleId: 'test-engineer' } } as AttemptInput['assignee'];
+      const seen: string[][] = [];
+      const sandbox = { runTests: async (args: string[]) => {
+        seen.push(args);
+        return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 };
+      } } as unknown as ExecutionScope['sandbox'];
+      const scope = { kind: 'ticket', workspace, sandbox } as ExecutionScope;
+      const runner = new DomainAttemptRunner(withFixtureExecutionRequests({
+        workspace, sandbox, repository: singlePhaseRepository(), plugins: { size: 0 },
+        router: { resolvePool: () => ({}), forPool: () => ({ name: 'fixture' }) },
+        audit: { artifactPath: (file: string) => workspace.abs(file) },
+      } as never), 'python');
+      const internals = runner as unknown as {
+        buildEnvironment(scope: ExecutionScope, input: AttemptInput, baseline: string): Promise<{ context: ToolContext }>;
+        contextSnippets(): Promise<[]>;
+      };
+      internals.contextSnippets = async () => [];
+      await workspace.writeFile(baseline, 'def test_baseline():\n    assert True\n');
+      await workspace.writeFile(retained, 'def test_original():\n    assert True\n');
+      const contextFor = async () => (await internals.buildEnvironment(scope, input, 'a'.repeat(40))).context;
+      expect(await runTestsTool.run({}, await contextFor())).toMatchObject({ ok: true });
+      expect(seen[0]).toEqual([baseline, retained]);
+      input.assignee = { actor: { id: 'different', roleId: 'test-engineer' } } as AttemptInput['assignee'];
+      expect(await runTestsTool.run({}, await contextFor())).toMatchObject({ ok: true });
+      expect(seen[1]).toEqual([baseline]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('reruns the source baseline gate when a verification Bug returns upstream', () => {
     const plan = fixturePlan();
     const code = plan.steps[0]!;
@@ -164,6 +285,23 @@ describe('attempt verification scope', () => {
     }, 'typescript')).toEqual(['tests/integration/core.test.ts']);
   });
 
+  it('enables pytest-cov line and branch measurement for the Python unit-test gate', () => {
+    expect(resolveAttemptTestArgs({
+      testArgs: ['tests/unit/test_core.py'],
+      inheritedFromTicket: false,
+      verificationStepId: 'unit-id',
+      verificationPhase: 'UNIT_TEST',
+    }, 'python')).toEqual([
+      'tests/unit/test_core.py', '--cov=src', '--cov-branch', '--cov-report=json:coverage/coverage.json',
+    ]);
+    expect(resolveAttemptTestArgs({
+      testArgs: ['tests/integration/test_core.py'],
+      inheritedFromTicket: false,
+      verificationStepId: 'integration-id',
+      verificationPhase: 'INTEGRATION_TEST',
+    }, 'python')).toEqual(['tests/integration/test_core.py']);
+  });
+
   it('defers only the executable baseline on an initial S1-S3 pass', () => {
     const plan = fixturePlan();
     const design = {
@@ -181,7 +319,7 @@ describe('attempt verification scope', () => {
     )).toEqual({ mode: 'defer', reason: 'initial-pre-code' });
   });
 
-  it('executes an S1-S3 baseline when the correction originated at S4 or later', () => {
+  it('defers downstream executable tests while S1-S3 delivers a correction', () => {
     const plan = fixturePlan();
     const design = {
       ...plan.steps[0]!,
@@ -201,11 +339,39 @@ describe('attempt verification scope', () => {
     } as Ticket;
 
     expect(resolveBaselineGateExecution(plan, design, ticket)).toEqual({
-      mode: 'execute',
-      reason: 'post-code-correction',
+      mode: 'defer',
+      reason: 'source-delivery',
       originStepId: 'code-id',
       originPhase: 'CODE',
     });
+  });
+
+  // A live delivery-gate contract change travelled through requirement analysis and high-level
+  // design; each kept its old assertions, because its baseline had to pass on the unchanged product.
+  it('defers the baseline run of a contract-change hop ahead of S4, wherever the change was found', () => {
+    const plan = fixturePlan();
+    const design = {
+      ...plan.steps[0]!,
+      id: 'design-id',
+      phase: 'HIGH_LEVEL_DESIGN' as const,
+      outputs: ['docs/02-high-level-design.md', 'tests/module/core.test.ts'],
+    };
+    plan.steps.unshift(design);
+    const hop = (changeKind: string) => ({
+      type: 'change-request', changeKind, triggerStepId: 'design-id', sourceTicketIds: [],
+      originFailures: [{ failedStepId: 'unit-id', failedStepType: 'UNIT_TEST' }],
+    }) as unknown as Ticket;
+
+    expect(resolveBaselineGateExecution(plan, design, hop('contract-change'))).toEqual({
+      mode: 'defer', reason: 'contract-change', originStepId: 'unit-id', originPhase: 'UNIT_TEST',
+    });
+    // A source correction delivers its own artifacts before downstream implementation can satisfy the executable baseline.
+    expect(resolveBaselineGateExecution(plan, design, hop('corrective'))).toMatchObject({
+      mode: 'defer', reason: 'source-delivery',
+    });
+    // CODE applies the change and always runs its own baseline.
+    expect(resolveBaselineGateExecution(plan, plan.steps.find((step) => step.phase === 'CODE')!, hop('contract-change')))
+      .toEqual({ mode: 'execute', reason: 'code-step' });
   });
 
   it('keeps a pre-CODE corrective retry deferred until a code baseline exists', () => {
@@ -237,7 +403,7 @@ describe('attempt verification scope', () => {
     });
   });
 
-  it('executes an S1-S3 baseline for an Enhancement discovered by a right-side Step', () => {
+  it('keeps an upstream Enhancement within its source delivery gate', () => {
     const plan = fixturePlan();
     const design = {
       ...plan.steps[0]!,
@@ -253,8 +419,8 @@ describe('attempt verification scope', () => {
       targetStepId: 'design-id',
       verificationStepId: 'unit-id',
     } as Ticket)).toEqual({
-      mode: 'execute',
-      reason: 'post-code-correction',
+      mode: 'defer',
+      reason: 'source-delivery',
       originStepId: 'unit-id',
       originPhase: 'UNIT_TEST',
     });
@@ -274,6 +440,7 @@ describe('quality failure evidence', () => {
           'Import and exercise the planned product entrypoint before CODE.',
         ],
         target: 'current-step',
+        affectedArtifacts: [],
         dependencyPackages: [],
       }],
     });
@@ -291,6 +458,21 @@ describe('quality failure evidence', () => {
 });
 
 describe('attempt failure classification', () => {
+  it('classifies only the compiler storage producer error as an evidence interruption', () => {
+    const cause = new Error('arbitrary filesystem diagnostic');
+    const error = new AuditPersistenceError({
+      operation: 'append-jsonl', target: '/example/audit/audit.jsonl', eventKind: 'llm.error',
+    }, { cause });
+    error.message = 'independent presentation text';
+    expect(classifyFailure(error)).toMatchObject({
+      kind: 'infrastructure', category: 'internal', code: 'evidence_persistence_failed',
+      retryable: false, switchProvider: false,
+    });
+    expect(error.cause).toBe(cause);
+    expect(classifyFailure(new Error(error.message)).kind).toBe('execution');
+    expect(classifyFailure('evidence_persistence_failed').kind).toBe('execution');
+  });
+
   it('keeps sandbox preparation outside generated-project defect routing', () => {
     expect(sandboxPreparationFailure('P1-S004', 'npm install timed out')).toEqual({
       kind: 'infrastructure',
@@ -321,15 +503,20 @@ describe('attempt failure classification', () => {
     expect(classifyFailure(subjectOutput, { trustProviderText: true }).kind).toBe('infrastructure');
   });
 
-  it('classifies model no-progress loops as agent stalls rather than project defects', () => {
-    expect(classifyFailure(
-      'repeated read-only/probe actions without progress for 3 rounds',
-    )).toMatchObject({
+  it('marks agent stalls only through the producer-set kind, never through message text', () => {
+    // The Executor names the stall at the exit that detects it. Rewording that message must not
+    // move the attempt between the stall path and the defect path.
+    expect(classifyFailure('repeated read-only/probe actions without progress for 3 rounds').code)
+      .toBe('unclassified_execution_failure');
+    expect(classifyFailure('permission_blocked: no permitted alternative').code)
+      .toBe('unclassified_execution_failure');
+    expect(agentExecutionStallFailure('read-only-loop', 'any wording')).toMatchObject({
       kind: 'execution',
       category: 'internal',
       code: 'agent_execution_stalled',
       retryable: true,
       switchProvider: true,
+      details: { stallKind: 'read-only-loop' },
     });
   });
 });
@@ -348,6 +535,95 @@ describe('attempt cancellation detection', () => {
 });
 
 describe('attempt retry feedback', () => {
+  const snippetsFor = (workspace: Workspace, input: AttemptInput, retry?: string) =>
+    (contractRunner(workspace) as unknown as {
+      contextSnippets(scope: { workspace: Workspace }, input: AttemptInput, retry?: string): Promise<NonNullable<ExecutionPromptContext['contextSnippets']>>;
+    }).contextSnippets({ workspace }, input, retry);
+
+  it('keeps retry, Ticket, architecture and downstream evidence separate from readable files', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-context-origin-'));
+    try {
+      const workspace = new Workspace(root);
+      await workspace.writeFile('docs/current.md', 'Accepted project input');
+      const input = contractAttempt('CODE');
+      input.ticket.name = 'TASK-001';
+      input.executionStep.inputs = ['docs/current.md'];
+      input.plan.architectureModules = [{ id: 'M001', name: 'Core', responsibility: 'Current implementation',
+        sourcePaths: ['src/main.ts'], testPaths: ['tests/main.test.ts'], dependencies: [] }];
+      input.plan.steps.push({ ...input.executionStep, id: 'S005', phase: 'UNIT_TEST', dependsOn: [input.executionStep.id] });
+      const snippets = await snippetsFor(workspace, input, 'Original failure\n' + 'detail '.repeat(400) + '\nLatest assertion');
+      const inline = snippets.filter(snippet => snippet.source === 'runtime');
+      expect(inline.map(snippet => snippet.path)).toEqual([
+        '.xcompiler/retry/TASK-001.md', `.xcompiler/objects/ticket/${input.ticket.id}.json`,
+        '.xcompiler/architecture-contract.json', `.xcompiler/downstream/${input.domainStep.name}.md`,
+      ]);
+      expect(inline.map(snippet => snippet.priority)).toEqual(['required', 'required', 'required', 'supporting']);
+      for (const snippet of inline) expect(await workspace.exists(snippet.path)).toBe(false);
+      expect(snippets.find(snippet => snippet.path === 'docs/current.md')?.source).toBe('workspace');
+      const prompt = renderExecutionUserPrompt({ step: input.executionStep, work: 'code.implement',
+        ctx: { allowedWrites: [] }, contextSnippets: snippets }, '');
+      expect(prompt).toContain('Latest assertion');
+      expect(prompt.split('## context\n')[1]).toContain('Accepted project input');
+      expect(prompt.split('## context\n')[1]).not.toContain('.xcompiler/');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['reject', 'needs-evidence'] as const)('preserves legacy CR %s without making it a gate for the new target attempt', async decision => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-acceptance-context-'));
+    try {
+      const workspace = new Workspace(root);
+      const input = contractAttempt('INTEGRATION_TEST');
+      const stepId = createObjectId();
+      const reporter = createObjectId();
+      const now = new Date(0).toISOString();
+      const delivery = (candidateRevision: string) => ({
+        requestId: createObjectId(), stepId, assessmentId: createObjectId(), changelistId: createObjectId(),
+        candidateRevision, submittedByActorId: createObjectId(), submittedAt: now,
+      });
+      const old = delivery('1111111');
+      const latest = delivery('2222222');
+      const reason = `${'latest evidence line\n'.repeat(500)}Update both reports to show the actual call chain.`;
+      const historical = `${'old report detail\n'.repeat(900)}STALE_VERDICT`;
+      const ticket = TicketSchema.parse({
+        ...createObjectEnvelope({ name: 'CR-020', objectType: 'ticket', projectId: createObjectId(), now }),
+        type: 'change-request', state: 'in_progress', phaseId: createObjectId(), creatorActorId: reporter,
+        reporterActorId: reporter, priority: 64, rootTicketId: createObjectId(), description: 'Update the reports.',
+        acceptance: ['Use the current call chain.'], source: { kind: 'runtime', correlationId: createObjectId() }, submittedAt: now,
+        sourceTicketIds: [createObjectId()], triggerStepId: stepId, sourceStepId: createObjectId(), targetStepId: stepId,
+        propagationStepIds: [stepId], contractDelta: { summary: 'Update the reports.' },
+        implementationPlan: ['Update the reports.', 'Confirm both reports match the candidate.'],
+        verificationGate: ['Use the current call chain.', 'Re-run pytest.'], deliveries: [old, latest],
+        acceptanceRecords: [
+          { requestId: old.requestId, reporterActorId: reporter, recordedAt: now, verdict: {
+            kind: 'ticket-acceptance', decision: 'reject', reason: historical, evidenceRefs: ['obsolete'], propagation: null,
+          } },
+          { requestId: latest.requestId, reporterActorId: reporter, recordedAt: now, verdict: {
+            kind: 'ticket-acceptance', decision, reason, evidenceRefs: ['docs/report.md'], propagation: null,
+          } },
+        ],
+      });
+      if (ticket.type !== 'change-request') throw new Error('Expected CR fixture');
+      input.mode = 'change-request';
+      input.ticket = ticket;
+      input.domainStep = { ...input.domainStep, id: stepId };
+      const snippets = await snippetsFor(workspace, input, 'Execution failure under repair');
+      expect(snippets[0]).toMatchObject({ path: '.xcompiler/retry/CR-020.md', priority: 'required' });
+      expect(JSON.parse(snippets[1]!.content)).toMatchObject({ implementationPlan: ['Confirm both reports match the candidate.'],
+        verificationGate: ['Re-run pytest.'] });
+      expect(JSON.stringify(snippets)).not.toContain('STALE_VERDICT');
+      expect(ticket.acceptanceRecords[0]!.verdict.reason).toBe(historical);
+      const prompt = renderExecutionUserPrompt({ step: input.executionStep, work: 'change.apply', ticket,
+        changeRequest: ticket, runtimeEvidence: 'adaptive-v1', contextSnippets: snippets, ctx: { allowedWrites: [] } }, '');
+      expect(prompt).toContain('Execution failure under repair');
+      expect(prompt).not.toContain('Update both reports to show the actual call chain.');
+      expect(prompt).not.toContain('STALE_VERDICT');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('persists bounded test output instead of replacing it with the short tool error', () => {
     const failure = renderExecutorFailure({
       success: false,
@@ -415,6 +691,21 @@ describe('attempt retry feedback', () => {
 
     expect(evidence.indexOf('Latest failure')).toBeLessThan(evidence.indexOf('Original failure'));
     expect(evidence).toContain('## original bug context');
+  });
+
+  it('drops a process-noise reason from the retry evidence when the recorded failure owes outputs', () => {
+    const log = (details: Record<string, unknown>) => ({
+      message: 'repeated read-only/probe actions without progress for 3 rounds',
+      data: {
+        structuredFailure: { kind: 'execution', category: 'internal', code: 'unclassified_execution_failure', details },
+        failureLog: 'write_file: denied target docs/x.md',
+      },
+    }) as unknown as DomainLog;
+    const evidence = (feedback: string) => feedback.slice(feedback.indexOf('## compact failure evidence'));
+
+    expect(evidence(renderAttemptRetryFeedback(log({}), 'CODE'))).toContain('repeated read-only/probe actions');
+    expect(evidence(renderAttemptRetryFeedback(log({ missingOutputs: ['docs/x.md'] }), 'CODE')))
+      .not.toContain('repeated read-only/probe actions');
   });
 
   it('uses the persisted failure category instead of reclassifying provider wording', () => {
@@ -498,12 +789,12 @@ describe('attempt mutation policy', () => {
 
 describe('measured test quality evidence', () => {
   it('overrides model-reported unit metrics with run_tests measurements', () => {
-    const result = reconcileMeasuredQualityAssessment({
+    const result = reconcileMeasuredQualityAssessment(stageAssessment({
       metrics: { lineCoverage: 0.9, branchCoverage: 0.9, testCasePassRate: 0.5 },
       tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 },
       evidence: ['model report'],
       gaps: [],
-    }, [{
+    }), [{
       tool: 'run_tests',
       ok: true,
       summary: [
@@ -517,6 +808,22 @@ describe('measured test quality evidence', () => {
     expect(result?.metrics.branchCoverage).toBeCloseTo(0.8666);
     expect(result?.metrics.testCasePassRate).toBe(1);
     expect(result?.evidence.at(-1)).toContain('src/cli.ts=0%');
+  });
+
+  it('takes Python line and branch coverage from the report the run measured', () => {
+    const result = reconcileMeasuredQualityAssessment(stageAssessment({
+      metrics: { lineCoverage: 0.95, branchCoverage: 0.95 },
+      tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 },
+      evidence: ['model report'],
+      gaps: [],
+    }), [{
+      tool: 'run_tests',
+      ok: true,
+      summary: 'pytest exit=0 args=tests/unit/test_core.py --cov=src\ncoverage lines=91.5% branches=62.5%',
+      data: { coverage: { lines: 91.5, branches: 62.5 } },
+    }]);
+    expect(result?.metrics.lineCoverage).toBeCloseTo(0.915);
+    expect(result?.metrics.branchCoverage).toBeCloseTo(0.625);
   });
 
   it('measures module and contract coverage from validated selectors actually executed by Runtime', () => {
@@ -655,16 +962,16 @@ describe('deferred source quality evidence', () => {
 function fixturePlan(): Plan {
   const code: Step = {
     id: 'code-id', iterationId: 'P1', phase: 'CODE', title: 'Code', description: 'Implement.',
-    systemPrompt: 'Implement.', role: 'Coder', tools: ['write_file'], inputs: ['docs/design.md'],
+    systemPrompt: 'Implement.', tools: ['write_file'], inputs: ['docs/design.md'],
     outputs: ['src/core.ts', 'tests/unit/core.test.ts'], dependsOn: [], acceptance: 'implemented', maxAttempts: 3,
   };
   const unit: Step = {
     id: 'unit-id', iterationId: 'P1', phase: 'UNIT_TEST', title: 'Unit', description: 'Verify.',
-    systemPrompt: 'Verify.', role: 'Tester', tools: ['run_tests'], inputs: ['tests/unit/core.test.ts'],
+    systemPrompt: 'Verify.', tools: ['run_tests'], inputs: ['tests/unit/core.test.ts'],
     outputs: ['reports/unit.md'], dependsOn: ['code-id'], acceptance: 'tests pass', maxAttempts: 3,
   };
   return {
-    version: '1', language: 'typescript', intent: 'greenfield', phaseId: 'P1', projectType: 'application',
+    version: PLAN_VERSION, language: 'typescript', intent: 'greenfield', phaseId: 'P1', projectType: 'application',
     requirementDigest: 'fixture',
     complexityAssessment: {
       level: 'simple', rationale: 'fixture', splitRecommended: false, userForcedPhaseSplit: false,
@@ -829,7 +1136,7 @@ describe('manifest delivery', () => {
 });
 
 function contractRunner(workspace: Workspace): DomainAttemptRunner {
-  const runner = new DomainAttemptRunner({
+  const runner = new DomainAttemptRunner(withFixtureExecutionRequests({
     workspace,
     git: {
       ensureRepo: async () => {},
@@ -838,9 +1145,9 @@ function contractRunner(workspace: Workspace): DomainAttemptRunner {
         revparse: async () => 'a'.repeat(40),
       }),
     },
-    sandbox: {}, router: {}, repository: {}, audit: { event: async () => {} },
-    plugins: { size: 0 }, debugWikiPath: '/tmp/xcompiler-attempt-contract-wiki',
-  } as never, 'typescript');
+    sandbox: {}, router: {}, repository: singlePhaseRepository(), audit: { event: async () => {} },
+    plugins: { size: 0 }, debugWiki: new FileDebugWiki('/tmp/xcompiler-attempt-contract-wiki'),
+  } as never), 'typescript');
   (runner as unknown as { recordTicketRevision: () => Promise<void> }).recordTicketRevision = async () => {};
   (runner as unknown as {
     failAttempt: (
@@ -896,6 +1203,63 @@ function contractAttempt(phase: Step['phase']): AttemptInput {
     mode: 'normal',
   } as unknown as AttemptInput;
 }
+
+describe('a CODE Step that delivers the entry point', () => {
+  const BROKEN = 'Traceback (most recent call last):\nModuleNotFoundError: No module named \'cli\'';
+  const run = async (outputs: string[]) => {
+    const workspace = new Workspace(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-entry-launch-')));
+    await workspace.writeFile('src/main.py', 'import sys\nfrom cli import main\n\nif __name__ == "__main__":\n    sys.exit(main())\n');
+    const launched: string[][] = [];
+    const runner = new DomainAttemptRunner(withFixtureExecutionRequests({
+      workspace,
+      git: { ensureRepo: async () => {}, raw: () => ({ status: async () => ({ isClean: () => true, files: [] }), revparse: async () => 'a'.repeat(40) }) },
+      sandbox: { kind: 'subprocess', runProgram: async (argv: string[]) => {
+        launched.push(argv);
+        return { exitCode: 1, stdout: '', stderr: BROKEN, timedOut: false, durationMs: 1 };
+      } },
+      router: {}, repository: singlePhaseRepository(), audit: { event: async () => {} },
+      plugins: { size: 0 }, debugWiki: new FileDebugWiki('/tmp/xcompiler-entry-launch-wiki'),
+    } as never), 'python');
+    const internals = runner as unknown as Record<string, unknown>;
+    internals.recordTicketRevision = async () => {};
+    internals.assembleContext = async () => ({ assembled: { text: '', debugWikiMatches: [] }, debugBrief: undefined });
+    internals.rejectInvalidProjectContract = async () => undefined;
+    internals.recordAssessment = async (_step: unknown, value: unknown) => ({ ...(value as object), passed: true });
+    internals.buildEnvironment = async () => ({
+      baselineGateExecution: { mode: 'not-applicable', reason: 'fixture' },
+      verificationScope: { testArgs: [], inheritedFromTicket: false },
+      tools: [], context: {}, snippets: [], hints: [],
+      executor: { run: async () => ({
+        success: true, rounds: 1, toolCalls: [],
+        qualityAssessment: { metrics: {}, tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 }, evidence: [], gaps: [] },
+        metrics: { rounds: 1, parseFailures: 0, repeatedTurns: 0, toolFailRatio: 0, progressRatio: 1, healthScore: 1, providers: [] },
+      }) },
+    });
+    const failures: Array<Record<string, unknown>> = [];
+    internals.failAttempt = async (_scope: unknown, _baseline: string, _input: unknown, failure: Record<string, unknown>) => {
+      failures.push(failure);
+      return { ok: false, changedFiles: [], wikiEntryIds: [], testOutcomes: [], ...failure };
+    };
+    const input = contractAttempt('CODE');
+    input.executionStep.outputs = outputs;
+    const outcome = await runner.run(input).then((result) => result, (error: unknown) => error);
+    return { outcome, failures, launched };
+  };
+
+  it('fails the attempt when the entry it delivers does not start, so the broken entry never leaves CODE', async () => {
+    const { outcome, launched } = await run(['src/main.py', 'src/signal_export/cli.py']);
+    expect(launched).toEqual([['src/main.py', '--help']]);
+    expect(outcome).toMatchObject({ ok: false, failure: { category: 'quality', code: 'entrypoint_launch_failed',
+      details: { entry: 'src/main.py', command: 'python src/main.py --help', exitCode: 1 } } });
+    expect((outcome as { failureLog: string }).failureLog).toContain("No module named 'cli'");
+  });
+
+  it('leaves an entry the Step does not deliver to the Step that does', async () => {
+    const { failures, launched } = await run(['src/signal_export/cli.py']);
+    expect(launched).toEqual([['src/main.py', '--help']]);
+    expect(failures.map((failure) => (failure.failure as { code?: string } | undefined)?.code)).not.toContain('entrypoint_launch_failed');
+  });
+});
 
 describe('quality gaps a Step does not own', () => {
   const assessment = (gaps: string[]) => ({
@@ -993,15 +1357,15 @@ describe('debug lookup keys on the failure in hand', () => {
    */
   it('retrieves the entry that matches the current error', async () => {
     const { briefForAttemptFailure } = await import('../src/application/execution/attempt_policy.js');
-    const { DebugWiki, bundledDebugWikiPath } = await import('../src/core/debug_wiki.js');
-    const wiki = new DebugWiki(bundledDebugWikiPath());
+    const { FileDebugWiki, bundledDebugWikiPath } = await import('../src/infrastructure/knowledge/file_debug_wiki.js');
+    const wiki = new FileDebugWiki(bundledDebugWikiPath());
 
     const current = await wiki.search(briefForAttemptFailure(importFailure, 'CODE'), { limit: 3 });
     expect(current[0]?.entry.id).toBe('agent.calibration.python-imports');
 
     // What the Ticket carries once the loop has moved on: a description of the loop's shape, whose
     // own text says nothing about imports.
-    const { buildDebugBrief } = await import('../src/core/debug_brief.js');
+    const { buildDebugBrief } = await import('../src/application/execution/debug_brief.js');
     const opening = buildDebugBrief({
       reason: 'verification command repeated without a successful mutation',
       failureLog: 'run_tests:{"cwd":"."}; the duplicate command was not executed again',
@@ -1052,7 +1416,7 @@ describe('failed attempts keep the work they produced', () => {
  */
 describe('the prompt states this Step\'s metric contract', () => {
   const stepWith = (metrics: Record<string, number>) => ({
-    id: 'S004', title: 'implement', phase: 'CODE', role: 'Coder',
+    id: 'S004', title: 'implement', phase: 'CODE',
     acceptance: 'a', description: 'd', outputs: [], inputs: [], tools: [],
     qualityGate: { metrics },
   }) as never;
@@ -1127,7 +1491,7 @@ describe('failure in hand', () => {
 
   const runnerFor = (logs: unknown[]): DomainAttemptRunner => new DomainAttemptRunner({
     workspace: {}, git: {}, router: {}, audit: {}, plugins: { size: 0 },
-    debugWikiPath: '/tmp/xcompiler-brief-wiki',
+    debugWiki: new FileDebugWiki('/tmp/xcompiler-brief-wiki'),
     repository: { read: async (id: string) => logs.find((log) => (log as { id: string }).id === id) },
   } as never, 'python');
 
@@ -1165,39 +1529,33 @@ describe('failure in hand', () => {
   });
 });
 
-/**
- * What the Ticket carries into the prompt. The renderer caps each snippet, so the order and the size
- * of what goes in decides what the model actually reads: a live Bug's Ticket held 43KB of the pytest
- * output from the day it was opened, the cap kept the first 3000 characters of that, and the failure
- * in hand reached the model only as a one-line summary further down. It spent 26 attempts re-fixing
- * the ImportError it could read in full.
- */
 describe('ticket context snapshot', () => {
-  const openingDump = ['ImportError: cannot import name validate_args', 'x'.repeat(43_000)].join('\n');
-
-  const snapshot = (ticket: unknown): Record<string, unknown> =>
-    ticketContextSnapshot(ticket) as Record<string, unknown>;
-
-  it('bounds a captured failure so it cannot crowd out the Ticket fields', () => {
-    const trimmed = snapshot({
-      id: 'BUG-1', state: 'in_progress',
-      description: openingDump,
-      acceptance: ['Repair P1-S002 without unrelated rewrites.'],
-      failure: { summary: 'collection failed', message: openingDump, code: 'test_command_failed' },
+  it('retains the Bug identity and executable verification contract without its opening dump or historical records', () => {
+    const now = new Date(0).toISOString();
+    const failed = createObjectId();
+    const target = createObjectId();
+    const openingDump = `Opening collection failure ${'output'.repeat(7_000)}`;
+    const identity = { version: 1, category: 'test', code: 'test_command_failed',
+      failedStepId: failed, targetStepId: target, verificationStepId: failed, testSelectors: ['tests/report.py::test_cli'] };
+    const ticket = TicketSchema.parse({
+      ...createObjectEnvelope({ name: 'BUG-1', objectType: 'ticket', projectId: createObjectId(), now }),
+      type: 'bug', phaseId: createObjectId(), creatorActorId: createObjectId(), rootTicketId: createObjectId(),
+      priority: 64, state: 'in_progress', description: openingDump, acceptance: ['Re-run the failed selector'],
+      submittedAt: now, source: { kind: 'runtime', correlationId: createObjectId() }, bugKind: 'test-failure', severity: 'high',
+      failure: { category: 'test', code: 'test_command_failed', failedStepId: failed, targetStepId: target,
+        verificationStepId: failed, identity,
+        summary: 'collection failed', message: openingDump, retryable: true, switchProvider: false,
+        rawEvidenceRef: 'audit://opening', failedStepType: 'UNIT_TEST', targetStepType: 'CODE', verificationStepType: 'UNIT_TEST' },
+      verificationContract: { kind: 'test-gate', verificationStepId: failed, verificationStepType: 'UNIT_TEST',
+        testSelectors: ['tests/report.py::test_cli'] }, logIds: [createObjectId()],
     });
-    expect(String(trimmed.description).length).toBeLessThan(1400);
-    expect(String(trimmed.description)).toContain('ImportError');
-    expect(String(trimmed.description)).toContain('ticket history trimmed');
-    expect((trimmed.failure as Record<string, string>).message.length).toBeLessThan(1400);
-    // The fields the routed role needs survive intact.
-    expect(trimmed.acceptance).toEqual(['Repair P1-S002 without unrelated rewrites.']);
-    expect((trimmed.failure as Record<string, string>).code).toBe('test_command_failed');
-  });
-
-  it('leaves a short failure untouched', () => {
-    const trimmed = snapshot({ description: 'assert None == \'\'', failure: { message: 'short' } });
-    expect(trimmed.description).toBe('assert None == \'\'');
-    expect((trimmed.failure as Record<string, string>).message).toBe('short');
+    const snapshot = ticketContextSnapshot(ticket);
+    expect(snapshot).toMatchObject({ id: ticket.id, state: 'in_progress',
+      failure: { code: 'test_command_failed', rawEvidenceRef: 'audit://opening' },
+      verificationContract: { testSelectors: ['tests/report.py::test_cli'] } });
+    expect(snapshot).not.toHaveProperty('logIds');
+    expect(snapshot).not.toHaveProperty('acceptanceRecords');
+    expect(JSON.stringify(snapshot)).not.toContain(openingDump);
   });
 });
 

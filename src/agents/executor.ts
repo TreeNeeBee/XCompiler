@@ -2,40 +2,59 @@ import path from 'node:path';
 import {
   VERIFICATION_SUPPLEMENT_DIR,
   verificationSupplementUpwardPrefix,
-} from '../core/test_assets.js';
+} from '../domain/quality/test_assets.js';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import type { ChatOptions, LLMClient } from '../llm/types.js';
 import {
   V_MODEL_DEVELOPMENT_PHASES,
   V_MODEL_TEST_PHASES,
+  type PlanIntent,
+  type ProjectType,
   type Step,
-} from '../core/plan.js';
+} from '../domain/planning/execution_plan.js';
+import type { DebugFailureCategory } from '../domain/quality/failure_category.js';
 import {
   normalizeQualityAssessment,
   qualityAssessmentShapeIssues,
   type StageQualityAssessment,
-} from '../core/quality_gate.js';
+} from '../domain/quality/stage_quality.js';
 import type {
   ChangeRequestTicket,
   EnhancementTicket,
   Ticket,
 } from '../domain/tickets/ticket.js';
 import { VALIDATION_CONTRACT_DEFECT_CODE } from '../domain/tickets/ticket.js';
-import { getLanguageProfile, type LanguageProfile } from '../core/language.js';
-import { RECORDED_FIXTURE_DIR } from '../core/external_dependency_contract.js';
-import { isUnownedStepFailure } from '../tools/types.js';
+import { getLanguageProfile, type LanguageProfile } from '../application/execution/language_support.js';
+import { RECORDED_FIXTURE_DIR } from '../domain/quality/external_dependency.js';
+import { isAllowedWrite, isTestRunWithoutVerdict, isUnownedStepFailure } from '../tools/types.js';
 import type { ToolFailureCode } from '../tools/types.js';
 import type {
   Tool,
   ToolContext,
+  ToolPermissionRequest,
   ToolResult,
 } from '../tools/types.js';
-import { isContentRejectionExhausted } from '../llm/errors.js';
+import {
+  isContentRejectionExhausted, isLLMRequestError, ResponseValidationRejection, type ResponseRepairHint,
+} from '../llm/errors.js';
+import type { RuleBusinessChatOptions } from '../llm/rule_business_request.js';
+import {
+  EXECUTION_TURN_TEMPLATE_VERSION, ExecutionTurnContractViolation, ExecutionTurnEnvelopeError,
+  ExecutionTurnRequestConfigurationError, ExecutionTurnRequestFailure, ExecutionTurnRoundRefusal, validateExecutionTurnPayload,
+  type ExecutionResponseIdentity, type ExecutionPromptContext, type ExecutionTurnPayload, type ExecutionTurnRequestPort,
+} from '../application/execution/execution_turn_request.js';
+import { AuditPersistenceError } from '../audit/errors.js';
+import {
+  agentContentRejectionFailure, agentExecutionStallFailure, missingOutputsFailure, permissionBlockedFailure,
+  type AttemptFailure, type PriorAttemptFailure,
+} from '../application/execution/failure_classification.js';
+import type { AcceptedContractChange } from '../application/execution/accepted_contract_changes.js';
+import type { PlanContract } from '../application/execution/plan_contract.js';
+import type { RoleId } from '../domain/workflow/role.js';
+import { isDeclarativeOutputWork, stepWork, type WorkId } from '../domain/workflow/work.js';
+import { isCancellationError } from '../util/cancellation.js';
 import { makeStreamReporter } from '../llm/stream.js';
-import { t } from '../i18n/index.js';
-import { updateOperationWindow } from '../llm/window.js';
-import { renderExecutionPromptPolicy } from './prompt_policy.js';
+import { getLocale, getPromptLocale, t, tFor } from '../i18n/index.js';
 import {
   extractChangeRequestDisposition,
   extractBugResolutionPlan,
@@ -48,15 +67,15 @@ import {
   type BugResolutionDisposition,
   type LLMAction,
   type LLMTurn,
+  ExecutionTurnProtocolError,
 } from './execution/turn_parser.js';
+import { renderExecutionUserPrompt } from './execution/prompt_renderer.js';
 import {
-  compactExecutionMessages,
-  renderExecutionUserPrompt,
-} from './execution/prompt_renderer.js';
-import {
+  buildExecutionFeedback,
+  formatExecutionFeedback,
   missingQualityAssessmentFields,
-  renderExecutionFeedback,
 } from './execution/feedback_renderer.js';
+import { ExecutionPromptHistory } from './execution/prompt_history.js';
 import {
   describeToolForStep,
   normalizeActions,
@@ -113,7 +132,7 @@ const MAX_DIRECT_REPAIR_PROBE_ROUNDS = 4;
  */
 
 export interface ExecutorOptions {
-  llm: LLMClient;
+  request?: ExecutionTurnRequestPort;
   signal?: AbortSignal;
   /** Enables direct human terminal stream rendering for the CLI adapter only. */
   streamOutput?: boolean;
@@ -131,14 +150,21 @@ export interface ExecutorRunInput {
   step: Step;
   /** Human-readable domain Step name used only for prompts and UI, for example P1-S004. */
   stepName?: string;
-  /** Runtime execution role. Debug retries keep the same source step but execute as Debugger. */
-  executionRole?: Step['role'];
+  /**
+   * The work this attempt does; defaults to the Step's own work. A Bug attempt is `repair.debug`:
+   * debugging is a way of working on the same Step, not a separate persona.
+   */
+  work?: WorkId;
+  /** The assembled actor's role, used to label audit and stream output. */
+  role?: RoleId;
   /** Whether this left-side delivery gate executes its authored baseline suite in this attempt. */
   baselineTestExecution?: 'execute' | 'defer';
   /** Auditable reason for executing or deferring that exact baseline suite. */
   baselineTestExecutionReason?:
     | 'initial-pre-code'
     | 'pre-code-correction'
+    | 'contract-change'
+    | 'source-delivery'
     | 'code-step'
     | 'post-code-correction'
     | 'verification-step';
@@ -146,7 +172,7 @@ export interface ExecutorRunInput {
   tools: Tool[];
   ctx: ToolContext;
   /** 注入到 user prompt 的额外上下文（如已有 inputs 内容）。 */
-  contextSnippets?: Array<{ path: string; content: string }>;
+  contextSnippets?: ExecutionPromptContext['contextSnippets'];
   /** Canonical task handoff for this execution boundary. */
   ticket?: Ticket;
   /** Active engineering CR. The Step must apply only this delta to the existing baseline. */
@@ -156,9 +182,17 @@ export interface ExecutorRunInput {
   /** 来自 Skill 的提示词，拼接到 system prompt 后。 */
   skillHints?: string[];
   /** debug 模式下传入上一轮失败记录（错误文本 / 失败测试 / 上下文）。 */
+  /** The plan's mode and project type; Rule applicability reads them (revision 11.4). */
+  project?: { intent: PlanIntent; projectType: ProjectType };
   debugContext?: {
     bugTicketId?: string;
     reason: string;
+    /** The Debug brief's typed category, for Rule applicability. */
+    failureCategory?: DebugFailureCategory;
+    /** Typed facts of this Ticket's previous failed attempt; recovery modes branch on these, not on text. */
+    previousFailure?: PriorAttemptFailure;
+    /** Declared outputs the failure being repaired still owed, as the recording Executor typed them. */
+    missingOutputs?: readonly string[];
     failureLog: string;
     debugBrief?: string;
     suggestions?: string;
@@ -179,21 +213,16 @@ export interface ExecutorRunInput {
     };
   };
   /**
-   * Who is executing, taken from the assignee's Role Definition. Identity only — the Role holds no
-   * project, ticket, or workspace state, all of which reach the model through the blocks below.
-   */
-  roleIdentity?: {
-    rolePrompt: string;
-    capabilityPrompt: string;
-    prohibitions: readonly string[];
-  };
-  /**
    * The layered Project → Phase → Step → Ticket-chain context assembled for this execution. Already
    * budgeted by the assembler, so it is injected as-is.
    */
   layeredContext?: string;
   /** Plan 级别的全局 system prompt（xcompiler build 沉淀）。 */
   globalPrompt?: string;
+  /** What the user confirmed in the plan; the contract every Step's artifacts must agree with. */
+  planContract?: PlanContract;
+  /** Contract revisions accepted in this Phase after `globalPrompt` was planned. */
+  acceptedContractChanges?: readonly AcceptedContractChange[];
   /** 目标语言 profile（决定 executor system prompt 的语言专属覆盖块）。默认 python。 */
   languageProfile?: LanguageProfile;
 }
@@ -221,9 +250,12 @@ export interface ExecutorRunResult {
    * diagnosis and was filed against that chain's origin Step instead of the Step that failed.
    */
   validationDefectSource?: 'role-asserted' | 'gate-rendered';
+  diagnosisResponse?: ExecutionResponseIdentity;
   /** Structured completion/alignment/coverage evidence evaluated by the Runtime quality gate. */
   qualityAssessment?: StageQualityAssessment;
   error?: string;
+  /** Producer-owned failure identity; presentation text must not choose defect routing. */
+  failure?: AttemptFailure;
   /** 健康度统计：用于调用方做"滑动窗口"自适应重试决策。 */
   metrics: ExecutorRunMetrics;
 }
@@ -233,6 +265,8 @@ export interface ToolCallRecord {
   tool: string;
   args?: Record<string, unknown>;
   ok: boolean;
+  /** Runtime rejected this requested call before the Tool executed. */
+  executionStatus?: 'permission-blocked' | 'tool-not-allowed';
   summary?: string;
   error?: string;
   /** Why it failed, when a caller has to act on the reason rather than report it. */
@@ -267,10 +301,17 @@ export class StepExecutor {
   constructor(private readonly opts: ExecutorOptions) {}
 
   async run(inp: ExecutorRunInput): Promise<ExecutorRunResult> {
+    const request = this.opts.request;
+    if (!request) throw new ExecutionTurnRequestConfigurationError();
+    this.opts.signal?.throwIfAborted();
+    const locale = getPromptLocale();
+    const prompts = tFor(locale).prompts;
     const maxRounds = this.opts.maxRounds ?? 6;
     let roundLimit = maxRounds;
-    const role = inp.executionRole ?? inp.step.role;
-    const bugResolutionPlanRequired = role === 'Debugger' && !!inp.debugContext?.bugTicketId;
+    const work = inp.work ?? stepWork(inp.step.phase);
+    const role: string = inp.role ?? work;
+    const debugWork = work === 'repair.debug';
+    const bugResolutionPlanRequired = debugWork && !!inp.debugContext?.bugTicketId;
     const toolMap = new Map(inp.tools.map((t) => [t.name, t]));
     const toolDocs = inp.tools
       .map((t) => `- ${t.name}: ${describeToolForStep(t, inp.ctx, inp.step)} args=${JSON.stringify(t.argsSchema)}`)
@@ -279,38 +320,36 @@ export class StepExecutor {
     const initialMissingOutputs = initialVerify.missing;
     const skillBlock =
       inp.skillHints && inp.skillHints.length > 0
-        ? t().prompts.executorSkillBlock(inp.skillHints)
+        ? prompts.executorSkillBlock(inp.skillHints)
         : '';
     const debugBlock = inp.debugContext
-      ? t().prompts.executorDebugBlock(inp.debugContext.reason, inp.debugContext.suggestions)
+      ? prompts.executorDebugBlock(inp.debugContext.reason, inp.debugContext.suggestions)
       : '';
     const globalBlock =
       inp.globalPrompt && inp.globalPrompt.trim()
-        ? t().prompts.executorGlobalBlock(inp.globalPrompt.trim())
+        ? prompts.executorGlobalBlock(inp.globalPrompt.trim())
         : '';
-    const roleBlock = inp.roleIdentity ? t().prompts.executorRoleBlock(inp.roleIdentity) : '';
-    const contextBlock = inp.layeredContext?.trim()
-      ? t().prompts.executorContextBlock(inp.layeredContext.trim())
+    const planContractBlock = inp.planContract ? prompts.executorPlanContractBlock(inp.planContract) : '';
+    const contractChangeBlock = inp.acceptedContractChanges && inp.acceptedContractChanges.length > 0
+      ? prompts.executorAcceptedContractChangesBlock(inp.acceptedContractChanges)
       : '';
-    const stepBlock = t().prompts.executorStepBlock(inp.step.systemPrompt.trim());
-    const policyBlock = renderExecutionPromptPolicy({
-      debug: !!inp.debugContext,
-      changeRequest: !!inp.changeRequest,
-      // Not in Debug: a Bug routed to a design Step was opened deliberately by its paired
-      // verification, and repairing it is exactly the job. Rule 9 governs ownership there.
-      declarative: isDeclarativeOutputPhase(inp.step.phase) && !inp.debugContext,
-    });
-    const userPrompt = renderExecutionUserPrompt(inp, toolDocs, initialMissingOutputs);
+    const contextBlock = inp.layeredContext?.trim()
+      ? prompts.executorContextBlock(inp.layeredContext.trim())
+      : '';
+    const stepBlock = prompts.executorStepBlock(inp.step.systemPrompt.trim());
+    const userPrompt = renderExecutionUserPrompt({ ...inp, work, runtimeEvidence: 'adaptive-v1' }, toolDocs, initialMissingOutputs, locale);
     const profile = inp.languageProfile ?? getLanguageProfile('python');
 
     const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
       {
         role: 'system',
         content:
-          t().prompts.executorSystem(profile) +
-          roleBlock +
-          policyBlock +
+          // Who, the work and its mode fragments (D-17) are the Rule block Runtime prepends; this
+          // message carries the framework protocol and this execution's When/Where/Why facts.
+          prompts.executorSystem(profile) +
           globalBlock +
+          planContractBlock +
+          contractChangeBlock +
           contextBlock +
           stepBlock +
           skillBlock +
@@ -319,12 +358,15 @@ export class StepExecutor {
       { role: 'user', content: userPrompt },
     ];
     const calls: ExecutorRunResult['toolCalls'] = [];
+    const history = new ExecutionPromptHistory();
     let finalThought: string | undefined;
     let bugResolutionPlan: string | undefined;
     let bugResolutionDisposition: BugResolutionDisposition | undefined;
     let changeRequestDisposition: ChangeRequestDisposition | undefined;
+    let diagnosisResponse: ExecutionResponseIdentity | undefined;
     let qualityAssessment: StageQualityAssessment | undefined;
     let qualityAssessmentRound = 0;
+    let qualityAssessmentShapeProblems: string[] = [];
     let lastToolActionRound = 0;
     let completionSignaled = false;
 
@@ -339,9 +381,9 @@ export class StepExecutor {
     let lastActionsKey: string | null = null;
     /** 每个 (tool+args) 指纹被尝试过的累计次数；用于检测"换汤不换药"。 */
     const actionFingerprints = new Map<string, number>();
-    const unresolvedToolFailures = new Map<string, string>();
+    const unresolvedToolFailures = new Map<string, UnresolvedToolFailure>();
     const failedVerificationAttempts = new Map<string, number>();
-    const failedExactVerificationAttempts = new Map<string, string>();
+    const failedExactVerificationAttempts = new Map<string, ToolResult>();
     const failedMutationAttempts = new Map<string, number>();
     let mutationGeneration = 0;
     let verifiedMutationGeneration = 0;
@@ -349,6 +391,7 @@ export class StepExecutor {
     // verification generation let an old run_tests result become current again after a later
     // run_program succeeded. Keep the executable baseline generation independent.
     let baselineTestVerifiedMutationGeneration = -1;
+    let successfulTestRequest: { generation: number; args: string; callId: string; result: ToolResult } | undefined;
     let actualRounds = 0;
     let consecutiveReadOnlyRounds = 0;
     let consecutiveNoProgressRounds = 0;
@@ -358,28 +401,65 @@ export class StepExecutor {
     let permissionAdaptationRound: number | undefined;
     let permissionBlockedReason: string | undefined;
     const deniedCapabilities = new Set<string>();
+    const permissionFailure = async (round: number, currentMissing: number, reason: string): Promise<ExecutorRunResult> => {
+      const metrics = computeMetrics({ rounds: actualRounds, parseFailures, repeatedTurns, calls,
+        initialMissing, currentMissing, providers: [...providers] });
+      await inp.ctx.audit?.event('note', reason, {
+        messageId: 'audit.executor_permission_blocked', stepId: inp.step.id, round,
+        deniedCapabilities: [...deniedCapabilities], adaptationRound: permissionAdaptationRound,
+      });
+      return { success: false, rounds: round, toolCalls: calls, finalThought, bugResolutionPlan,
+        error: reason, failure: permissionBlockedFailure(reason), metrics };
+    };
     let repairEvidence = false;
     const ownedChangeRequestArtifacts = currentStepAffectedArtifacts(inp);
     const changeRequestMutationRequired = ownedChangeRequestArtifacts.length > 0;
     const repairRequired = inp.debugContext?.repairRequired === true || changeRequestMutationRequired;
-    const readOnlyRecoveryMode = isReadOnlyLoopFailure(inp.debugContext?.reason ?? '');
-    const strictReadOnlyRecoveryMode = isRejectedReadOnlyRecovery(inp.debugContext?.reason ?? '');
+    const previousFailure = inp.debugContext?.previousFailure;
+    const readOnlyRecoveryMode = previousFailure?.stallKind === 'read-only-loop' ||
+      previousFailure?.stallKind === 'read-only-recovery-loop';
+    const strictReadOnlyRecoveryMode = previousFailure?.stallKind === 'content-rejection' &&
+      previousFailure.violationReason === 'debugger-repeated-probe';
     const directRepairMode =
-      role === 'Debugger' &&
+      debugWork &&
       repairRequired &&
       (initialMissing > 0 || hasActionableDebuggerFailure(inp.debugContext));
     const directRepairProbeRoundBudget = directRepairMode
       ? resolveDirectRepairProbeRoundBudget(inp.debugContext)
       : 0;
     let readOnlyRecoveryRounds = 0;
+    // A refused basis asks for a clause word for word, so the turn after it may read a citable
+    // document whatever the probe budget says; otherwise the only quote left is one from memory.
+    let basisRefusedLastRound = false;
     const directRepairProbeRoundsByGeneration = new Map<number, number>();
     const recoveryProbeFingerprints = new Set<string>();
     const advisoryFailureTools = new Set(this.opts.advisoryFailureTools ?? []);
     const advisoryFailureRules = this.opts.advisoryFailureRules ?? [];
     const providers = new Set<string>();
 
+    const rejectProtocolRound = async (round: number, output: string, details: Readonly<Record<string, unknown>>,
+      feedback: unknown, provider?: string, repairHint?: ResponseRepairHint): Promise<ExecutorRunResult | undefined> => {
+      actualRounds = round;
+      parseFailures++;
+      await inp.ctx.audit?.executorTurn(inp.step.id, role, round, { actions: [], done: false, raw: output, provider });
+      await inp.ctx.audit?.event('llm.error', 'Executor reply rejected by the complete-response protocol', {
+        messageId: 'audit.executor_turn_protocol_rejected', stepId: inp.step.id, role, round, provider,
+        client: request.name, ...details,
+      });
+      if (permissionAdaptationRound !== undefined && round > permissionAdaptationRound) {
+        permissionBlockedReason ??=
+          `permission_blocked: no permitted alternative was produced for ${[...deniedCapabilities].join(', ')}`;
+        return permissionFailure(round, (await verifyOutputs(inp)).missing.length, permissionBlockedReason);
+      }
+      const prompts = tFor(getPromptLocale());
+      messages.push({ role: 'user', content: repairHint === 'response-truncated'
+        ? prompts.llm.responseTruncatedGuidance
+        : prompts.prompts.executorFeedbackProtocolRejected(JSON.stringify(feedback)) });
+    };
+
     const stepLabel = inp.stepName?.trim() || inp.step.id;
     for (let round = 1; round <= roundLimit; round++) {
+      history.beginRound(messages.length, calls.length);
       const testPhaseGatePendingAtRoundStart =
         (V_MODEL_TEST_PHASES as readonly string[]).includes(inp.step.phase) &&
         toolMap.has('run_tests') &&
@@ -387,9 +467,11 @@ export class StepExecutor {
       const qualityAssessmentBeforeRound = qualityAssessment;
       const qualityAssessmentRoundBeforeRound = qualityAssessmentRound;
       const changeRequestDispositionBeforeRound = changeRequestDisposition;
+      const priorDiagnosisResponse = diagnosisResponse;
+      let responseIdentity: ExecutionResponseIdentity | undefined;
       const rep = makeStreamReporter(
         `${stepLabel} ${role} round ${round}`,
-        this.opts.llm.name,
+        request.name,
         { enabled: this.opts.streamOutput === true },
       );
       // 另起一份本轮完整原始输出的拼接，以便 llm.chat 报错/超时/loop 被 abort 时仔细存证。
@@ -399,7 +481,6 @@ export class StepExecutor {
       let provider: string | undefined;
       let text: string;
       try {
-        const chatMessages = compactExecutionMessages(messages, !!inp.debugContext);
         const directRepairProbeRounds =
           directRepairProbeRoundsByGeneration.get(mutationGeneration) ?? 0;
         const allowNovelDirectRepairProbe =
@@ -407,7 +488,7 @@ export class StepExecutor {
           directRepairProbeRounds < directRepairProbeRoundBudget &&
           (!strictReadOnlyRecoveryMode || mutationGeneration > 0);
         const enforceRecoveryContract =
-          role === 'Debugger' && (
+          debugWork && (
             strictReadOnlyRecoveryMode ||
             (readOnlyRecoveryMode && recoveryProbeFingerprints.size > 0) ||
             (
@@ -421,79 +502,99 @@ export class StepExecutor {
           );
         const validateCompletionQuality = !!inp.step.qualityGate && lastMissingCount === 0;
         const validateDebuggerRecovery =
-          role === 'Debugger' && (
+          debugWork && (
             enforceRecoveryContract ||
             (bugResolutionPlanRequired && !bugResolutionPlan?.trim())
           );
-        const chatOptions: ChatOptions = {
-          responseFormat: 'json',
-          temperature: 0.1,
-          // `onProviderStart` recomputes this from the newly selected provider's context window, so
-          // the object handed to the client must be this one, not a snapshot taken before the call.
-          maxTokens: inp.ctx.responseTokenBudget,
-          signal: this.opts.signal,
-          scoreSuccess: false,
-          validate: validateCompletionQuality || validateDebuggerRecovery
-            ? (text) => {
-              if (validateCompletionQuality) {
-                validateExecutionTurnContract(
-                  text,
-                  inp.step,
-                  toolMap,
-                  inp.baselineTestExecution === 'defer',
-                );
-              }
-              if (validateDebuggerRecovery) {
-                validateDebuggerRecoveryTurn(text, toolMap, {
-                  enforceRecoveryContract,
-                  requireBugResolutionPlanBeforeAction:
-                    bugResolutionPlanRequired && !bugResolutionPlan?.trim(),
-                  allowNovelReadOnlyProbes:
-                    (readOnlyRecoveryMode && !directRepairMode) ||
-                    allowNovelDirectRepairProbe,
-                  seenProbeFingerprints: recoveryProbeFingerprints,
-                });
-              }
-            }
-            : undefined,
+        const projectedHistory = history.project(messages, calls, {
+          snippets: inp.contextSnippets,
+          keyFiles: [...inp.step.inputs, ...(inp.ctx.contractBasisDocuments ?? [])],
+          unresolvedErrors: [...new Set([...unresolvedToolFailures.values()].map(failure => failure.detail))],
+          debug: !!inp.debugContext,
+          locale,
+        });
+        const payload = validateExecutionTurnPayload({
+          schemaVersion: 1, kind: 'step-execution-turn', templateVersion: EXECUTION_TURN_TEMPLATE_VERSION,
+          locale, outputLocale: getLocale(), parseContext: { language: (inp.languageProfile ?? getLanguageProfile('python')).id }, round,
+          promptContext: {
+            runtimeEvidence: 'adaptive-v1',
+            step: inp.step, work, ...(inp.role ? { role: inp.role } : {}), ...(inp.project ? { project: inp.project } : {}),
+            baselineTestExecution: inp.baselineTestExecution,
+            baselineTestExecutionReason: inp.baselineTestExecutionReason, contextSnippets: projectedHistory.snippets,
+            acceptedContractChanges: inp.acceptedContractChanges,
+            ticket: inp.ticket, changeRequest: inp.changeRequest, enhancement: inp.enhancement, debugContext: inp.debugContext,
+            ctx: {
+              allowedWrites: inp.ctx.allowedWrites, preserveExistingFiles: inp.ctx.preserveExistingFiles,
+              ...(inp.ctx.inheritedTestAssets?.length ? { inheritedTestAssets: inp.ctx.inheritedTestAssets } : {}),
+              ...(inp.ctx.contractBasisDocuments?.length ? { contractBasisDocuments: inp.ctx.contractBasisDocuments } : {}),
+              rewriteExistingFiles: inp.ctx.rewriteExistingFiles,
+              contextWindowTokens: inp.ctx.contextWindowTokens, responseTokenBudget: inp.ctx.responseTokenBudget,
+              feedbackCharBudget: inp.ctx.feedbackCharBudget, readChunkBytes: inp.ctx.readChunkBytes,
+              writeChunkBytes: inp.ctx.writeChunkBytes,
+            },
+          }, initialMissingOutputs,
+          tools: inp.tools.map(tool => ({ name: tool.name, description: tool.description, argsSchema: tool.argsSchema })),
+          validation: {
+            completionQuality: validateCompletionQuality, debuggerRecovery: validateDebuggerRecovery,
+            enforceRecoveryContract, requireBugResolutionPlanBeforeAction: bugResolutionPlanRequired && !bugResolutionPlan?.trim(),
+            allowNovelReadOnlyProbes: (readOnlyRecoveryMode && !directRepairMode) || allowNovelDirectRepairProbe,
+            basisDocumentReads: basisRefusedLastRound ? inp.ctx.contractBasisDocuments ?? [] : [],
+            seenProbeFingerprints: [...recoveryProbeFingerprints], baselineExecutionDeferred: inp.baselineTestExecution === 'defer',
+          },
+        });
+        const retainedToolDocs = payload.tools.map(tool =>
+          `- ${tool.name}: ${describeToolForStep(tool, payload.promptContext.ctx, payload.promptContext.step)} args=${JSON.stringify(tool.argsSchema)}`,
+        ).join('\n');
+        const chatMessages = projectedHistory.messages;
+        chatMessages[1] = { role: 'user', content: renderExecutionUserPrompt(payload.promptContext, retainedToolDocs,
+          payload.initialMissingOutputs, payload.locale) };
+        const chatOptions: RuleBusinessChatOptions = {
+          responseFormat: 'json', temperature: 0.1, maxTokens: inp.ctx.responseTokenBudget,
           onProvider: (name) => { provider = name; },
-          onProviderStart: (name, model, providerWindow) => {
+          onProviderStart: (name, model) => {
             provider = name;
             rawAggregate = '';
-            updateOperationWindow(inp.ctx, {
-              contextWindowTokens: providerWindow?.contextWindowTokens ?? inp.ctx.contextWindowTokens,
-              promptChars: chatMessages.reduce((sum, message) => sum + message.content.length, 0),
-            });
-            const refreshedToolDocs = inp.tools
-              .map((tool) =>
-                `- ${tool.name}: ${describeToolForStep(tool, inp.ctx, inp.step)} args=${JSON.stringify(tool.argsSchema)}`,
-              )
-              .join('\n');
-            if (messages[1]) {
-              messages[1].content = renderExecutionUserPrompt(inp, refreshedToolDocs, initialMissingOutputs);
-            }
-            chatOptions.maxTokens = inp.ctx.responseTokenBudget;
             rep.reset();
             rep.setModel(`${name}/${model}`);
           },
-          streamStopWhen: isCompleteTurnJson,
           onToken: (chunk) => {
-            if (rawAggregate.length < RAW_CAP) {
-              rawAggregate = (rawAggregate + chunk).slice(0, RAW_CAP);
-            }
+            if (rawAggregate.length < RAW_CAP) rawAggregate = (rawAggregate + chunk).slice(0, RAW_CAP);
             const rejectedEnvelopeKey = rejectedExecutionTurnEnvelopeKey(rawAggregate);
-            if (rejectedEnvelopeKey) {
-              throw new Error(
-                `invalid Executor response envelope: unexpected top-level key "${rejectedEnvelopeKey}"`,
-              );
-            }
+            if (rejectedEnvelopeKey) throw new ExecutionTurnEnvelopeError(rejectedEnvelopeKey, rawAggregate);
             rep.onToken(chunk);
           },
         };
-        text = await this.opts.llm.chat(chatMessages, chatOptions);
-        providers.add(provider ?? this.opts.llm.name);
+        const response = await request.send({ payload, messages: chatMessages, options: chatOptions, signal: this.opts.signal,
+          validate: (text) => { validateExecutionTurnResponse(text, payload); },
+          onWindow: (window) => { Object.assign(inp.ctx, {
+            contextWindowTokens: window.contextWindowTokens, responseTokenBudget: window.responseTokenBudget,
+            feedbackCharBudget: window.feedbackCharBudget, readChunkBytes: window.readChunkBytes,
+            writeChunkBytes: window.writeChunkBytes,
+          }); },
+        });
+        this.opts.signal?.throwIfAborted();
+        text = response.text;
+        responseIdentity = response.responseIdentity;
+        provider = response.provider;
+        providers.add(provider);
+
       } catch (err) {
         rep.done('failed');
+        // Storage loss is an infrastructure interruption, not model-output repair feedback.
+        this.opts.signal?.throwIfAborted();
+        if (err instanceof AuditPersistenceError || isCancellationError(err, this.opts.signal)) throw err;
+        if (err instanceof ExecutionTurnRoundRefusal) {
+          const terminal = await rejectProtocolRound(round, err.output, { code: err.code, stage: err.stage, ...err.details },
+            err.details.feedback ?? { stage: err.stage }, provider,
+            err.details.repairHint === 'response-truncated' ? 'response-truncated' : undefined);
+          if (terminal) return terminal;
+          continue;
+        }
+        const candidateRejection = isContentRejectionExhausted(err) || err instanceof ExecutionTurnProtocolError
+          || err instanceof ExecutionTurnContractViolation || err instanceof ResponseValidationRejection;
+        if (!candidateRejection && !isLLMRequestError(err)) {
+          throw new ExecutionTurnRequestFailure({ stepId: inp.ctx.stepId ?? inp.step.id, work, role: inp.role, round }, { cause: err });
+        }
         const errMsg = (err as Error).message;
         actualRounds = round;
         // Partial model output is diagnostic evidence, never a generated-project deliverable.
@@ -518,9 +619,17 @@ export class StepExecutor {
           thoughts: t().audit.llmChatFailedThought(errMsg),
           actions: [],
           done: false,
-          raw: rawAggregate,
+          raw: err instanceof ExecutionTurnProtocolError ? err.output : rawAggregate,
           provider,
         });
+        if (err instanceof ExecutionTurnProtocolError) {
+          parseFailures++;
+          await inp.ctx.audit?.event('llm.error', 'Executor reply rejected by the full JSON protocol', {
+            messageId: 'audit.executor_turn_protocol_rejected', stepId: inp.step.id, role, round, provider,
+            client: request.name,
+            code: err.code, protocol: err.protocol, diagnostic: err.diagnostic, stage: 'caller-validation',
+          });
+        }
         await inp.ctx.audit?.event(
           'llm.error',
           t().audit.llmChatAborted(inp.step.id, round, rawAggregate.length, errMsg),
@@ -533,15 +642,16 @@ export class StepExecutor {
             partialBytes: rawAggregate.length,
           },
         );
-        // Structure first: the router reports whether every provider refused the model's content,
-        // which is true however the rejection happens to be worded. The prose test stays for a
-        // client called without the router, where there is no typed failure to read — it had been
-        // the only test, and it silently stopped matching: the contract says "low-quality Executor
-        // response" and the pattern allows only "low-quality response" or "low-quality debugger
-        // response", so this recovery never ran and the run aborted instead.
-        if (isContentRejectionExhausted(err) || isLowQualityLLMResponseError(errMsg)) {
+        // Only producer-typed content rejection enters the existing bounded grace path.
+        if (isContentRejectionExhausted(err) || err instanceof ExecutionTurnProtocolError ||
+          err instanceof ExecutionTurnContractViolation || err instanceof ResponseValidationRejection) {
           repeatedTurns++;
           consecutiveLowQualityRejections++;
+          if (permissionAdaptationRound !== undefined && round > permissionAdaptationRound) {
+            permissionBlockedReason ??=
+              `permission_blocked: no permitted alternative was produced for ${[...deniedCapabilities].join(', ')}`;
+            return permissionFailure(round, (await verifyOutputs(inp)).missing.length, permissionBlockedReason);
+          }
           const verify = await verifyOutputs(inp);
           if (
             consecutiveLowQualityRejections < 2 &&
@@ -558,13 +668,14 @@ export class StepExecutor {
                 done: false,
               }),
             });
+            const prompts = tFor(getPromptLocale());
             messages.push({
               role: 'user',
-              content:
-                `The previous provider output was rejected: ${truncate(errMsg, 1600)}\n` +
-                'Keep the concrete file/tool evidence already present in this conversation. ' +
-                'Do not reread those files. The next response must apply a focused patch/write, ' +
-                'run the required post-repair verification, or state a concrete blocker.',
+              content: err instanceof ExecutionTurnProtocolError
+                ? prompts.prompts.executorFeedbackProtocolRejected(JSON.stringify(err.diagnostic))
+                : rejectedResponseRepairHint(err) === 'response-truncated'
+                  ? prompts.llm.responseTruncatedGuidance
+                  : prompts.prompts.executorFeedbackText.providerOutputRejected(truncate(errMsg, 1600)),
             });
             await inp.ctx.audit?.event(
               'note',
@@ -596,6 +707,7 @@ export class StepExecutor {
             finalThought,
             bugResolutionPlan,
             error: errMsg,
+            failure: agentContentRejectionFailure(err),
             metrics,
           };
         }
@@ -603,12 +715,26 @@ export class StepExecutor {
       }
       rep.done();
       consecutiveLowQualityRejections = 0;
-      const turn = parseTurn(text);
+      let turn: LLMTurn;
+      try {
+        turn = parseTurn(text);
+      } catch (error) {
+        if (!(error instanceof ExecutionTurnProtocolError)) throw error;
+        const terminal = await rejectProtocolRound(round, text,
+          { code: error.code, protocol: error.protocol, diagnostic: error.diagnostic, stage: 'post-chat' },
+          error.diagnostic, provider);
+        if (terminal) return terminal;
+        continue;
+      }
       finalThought = turn.thoughts;
       bugResolutionPlan = extractBugResolutionPlan(turn) ?? bugResolutionPlan;
       bugResolutionDisposition =
         extractBugResolutionDisposition(turn) ?? bugResolutionDisposition;
-      changeRequestDisposition = extractChangeRequestDisposition(turn) ?? changeRequestDisposition;
+      const disposition = extractChangeRequestDisposition(turn);
+      if (disposition) {
+        changeRequestDisposition = disposition;
+        diagnosisResponse = responseIdentity;
+      }
       const rawTurnQualityAssessment = turn.qualityAssessment ?? turn.quality_assessment;
       const turnQualityAssessment = normalizeQualityAssessment(rawTurnQualityAssessment);
       if (rawTurnQualityAssessment !== undefined) {
@@ -616,10 +742,11 @@ export class StepExecutor {
         // Doing so hides the actual protocol error and can make a CR repeat forever.
         qualityAssessment = turnQualityAssessment;
         qualityAssessmentRound = turnQualityAssessment ? round : 0;
+        qualityAssessmentShapeProblems = qualityAssessmentShapeIssues(rawTurnQualityAssessment);
       }
       const normalizedActions = normalizeActions(turn.actions, toolMap);
       let actions = normalizedActions.actions;
-      if (role === 'Debugger' && (readOnlyRecoveryMode || directRepairMode)) {
+      if (debugWork && (readOnlyRecoveryMode || directRepairMode)) {
         const bounded = boundRecoveryProbeActions(actions);
         actions = bounded.actions;
         if (bounded.omitted > 0) {
@@ -686,7 +813,7 @@ export class StepExecutor {
         }
         if (round < roundLimit) {
           messages.push({ role: 'assistant', content: compactTurnForHistory(turn, toolMap) });
-          messages.push({ role: 'user', content: t().prompts.executorFeedbackBugResolutionPlanMissing });
+          messages.push({ role: 'user', content: tFor(getPromptLocale()).prompts.executorFeedbackBugResolutionPlanMissing });
           continue;
         }
         const metrics = computeMetrics({
@@ -792,6 +919,7 @@ export class StepExecutor {
         qualityAssessment = qualityAssessmentBeforeRound;
         qualityAssessmentRound = qualityAssessmentRoundBeforeRound;
         changeRequestDisposition = changeRequestDispositionBeforeRound;
+        diagnosisResponse = priorDiagnosisResponse;
         turn.qualityAssessment = undefined;
         turn.quality_assessment = undefined;
         turn.changeRequestDisposition = undefined;
@@ -851,7 +979,7 @@ export class StepExecutor {
         (fingerprint) => !recoveryProbeFingerprints.has(fingerprint),
       );
       const novelDiagnosticProbeRound =
-        role === 'Debugger' &&
+        debugWork &&
         readOnlyRound &&
         novelProbeFingerprints.length > 0;
       if (directRepairMode && novelDiagnosticProbeRound) {
@@ -902,14 +1030,23 @@ export class StepExecutor {
       for (const item of normalizedActions.invalid) {
         calls.push({ tool: item.result.tool, ok: false, error: item.result.error });
       }
-      for (const a of actions) {
+      // Before any write runs: what this turn does to an inherited test is judged as one change.
+      const basisVerdicts = inp.ctx.contractBasisGate
+        ? await inp.ctx.contractBasisGate.checkTurn(actions.map((action) =>
+          isOutputMutationTool(action.tool) && toolMap.has(action.tool)
+            ? { targets: actionTargetPaths(action.tool, action.args), basis: action.args.contractBasis, tool: action.tool, args: action.args }
+            : undefined))
+        : [];
+      for (const [actionIndex, a] of actions.entries()) {
         if (
           a.tool === 'run_tests' &&
-          baselineTestVerifiedMutationGeneration === mutationGeneration
+          successfulTestRequest?.generation === mutationGeneration &&
+          successfulTestRequest.args === stableActionValue(a.args)
         ) {
-          const summary =
-            'run_tests reused: the current mutation generation already passed the mandatory executable gate';
-          turnResults.push({ tool: a.tool, ok: true, summary });
+          const summary = `Reused run_tests receipt ${successfulTestRequest.callId} for the identical request: ` +
+            (successfulTestRequest.result.summary ?? 'See the retained execution result.');
+          updateUnresolvedToolFailures(unresolvedToolFailures, a, successfulTestRequest.result, advisoryFailureTools, advisoryFailureRules);
+          turnResults.push({ ...successfulTestRequest.result, tool: a.tool, summary });
           await inp.ctx.audit?.event('note', summary, {
             messageId: 'audit.executor_redundant_test_gate_reused',
             stepId: inp.step.id,
@@ -917,6 +1054,7 @@ export class StepExecutor {
             round,
             mutationGeneration,
             requestedArgs: a.args,
+            originalCallId: successfulTestRequest.callId,
           });
           continue;
         }
@@ -926,13 +1064,36 @@ export class StepExecutor {
         const previousExactVerificationFailure = exactVerificationKey
           ? failedExactVerificationAttempts.get(exactVerificationKey)
           : undefined;
+        // A change earlier in this turn that failed is not "nothing was changed": the run is skipped and
+        // the model told why, but the attempt goes on. Ending it here threw away two live CODE attempts
+        // whose run_tests came right after a malformed patch in the same reply.
+        const failedChangeThisTurn = previousExactVerificationFailure
+          ? turnResults.find((result) => !result.ok && isOutputMutationTool(result.tool))
+          : undefined;
+        if (failedChangeThisTurn) {
+          const skipped = tFor(getPromptLocale()).prompts.executorFeedbackText
+            .verificationSkippedAfterFailedChange(failedChangeThisTurn.tool);
+          turnResults.push({ tool: a.tool, ok: false, error: skipped });
+          await inp.ctx.audit?.event('note', skipped, {
+            messageId: 'audit.executor_verification_skipped_after_failed_change',
+            stepId: inp.step.id,
+            phase: inp.step.phase,
+            round,
+            mutationGeneration,
+            failedChangeTool: failedChangeThisTurn.tool,
+            action: a,
+          });
+          continue;
+        }
         if (previousExactVerificationFailure) {
           repeatedVerificationFailure =
             `verification command repeated without a successful mutation: ${verificationActionLabel(a)}; ` +
-            `latest failure: ${truncate(previousExactVerificationFailure, 1000)}; ` +
-            'the duplicate command was not executed again; next attempt must patch/write before rerunning this command.' +
+            `latest failure: ${truncate(previousExactVerificationFailure.error ?? previousExactVerificationFailure.summary ?? 'unknown error', 1000)}; ` +
+            'the duplicate command was not executed again; resolve the reported failure before repeating this command.' +
             await owedOutputsSuffix(inp);
+          updateUnresolvedToolFailures(unresolvedToolFailures, a, previousExactVerificationFailure, advisoryFailureTools, advisoryFailureRules);
           turnResults.push({
+            ...previousExactVerificationFailure,
             tool: a.tool,
             ok: false,
             error: repeatedVerificationFailure,
@@ -950,14 +1111,20 @@ export class StepExecutor {
         const selectedTool = toolMap.get(a.tool);
         if (!selectedTool) {
           const r = { ok: false, error: `tool not allowed for this step: ${a.tool}` };
-          updateUnresolvedToolFailures(unresolvedToolFailures, a, r, advisoryFailureTools, advisoryFailureRules);
-          calls.push({ tool: a.tool, ok: false, error: r.error });
+          updateUnresolvedToolFailures(unresolvedToolFailures, a, r, advisoryFailureTools, advisoryFailureRules,
+            { executionStatus: 'tool-not-allowed' });
+          calls.push({ tool: a.tool, args: a.args, ok: false, error: r.error,
+            executionStatus: 'tool-not-allowed' });
           turnResults.push({ ...r, tool: a.tool });
           await inp.ctx.audit?.event('tool.call', t().audit.toolDenied(a.tool), {
             messageId: 'audit.tool_denied', stepId: inp.step.id, tool: a.tool,
           });
           continue;
         }
+        // Before any permission prompt: a write no contract allows should not reach the user. It is
+        // answered as a failed call, so every later count and record treats it as one.
+        const basisVerdict = basisVerdicts[actionIndex];
+        const basisRefusal = basisVerdict && 'error' in basisVerdict ? basisVerdict : undefined;
         const callId = randomUUID();
         const permission = buildPermissionRequest(a.tool, a.args, inp.step.id, inp.ctx.language, stepLabel);
         if (permission) permission.id = callId;
@@ -971,7 +1138,7 @@ export class StepExecutor {
           args: a.args,
           patch: a.tool === 'apply_patch' && typeof a.args.patch === 'string' ? a.args.patch : undefined,
         });
-        if (permission && inp.ctx.requestPermission) {
+        if (permission && inp.ctx.requestPermission && !basisRefusal) {
           const requestedCapability = `${permission.operationType}:${permission.target}`;
           const decision = deniedCapabilities.has(requestedCapability)
             ? {
@@ -988,7 +1155,7 @@ export class StepExecutor {
             deniedCapabilities.add(capability);
             permissionAdaptationRound ??= round;
             // The permission wait and decision complete this round. Guarantee exactly one later
-            // model turn for C1 adaptation even when denial arrives at the nominal round limit.
+            // model turn for protocol-correction adaptation even when denial arrives at the nominal round limit.
             if (round >= roundLimit && roundLimit < hardRoundLimit) {
               roundLimit = Math.min(hardRoundLimit, roundLimit + 1);
             }
@@ -1001,7 +1168,8 @@ export class StepExecutor {
               permissionBlockedReason =
                 `permission_blocked: the one allowed adaptation still requires denied capability ${capability}`;
             }
-            updateUnresolvedToolFailures(unresolvedToolFailures, a, r, advisoryFailureTools, advisoryFailureRules);
+            updateUnresolvedToolFailures(unresolvedToolFailures, a, r, advisoryFailureTools, advisoryFailureRules,
+              { executionStatus: 'permission-blocked', permissionOperation: permission.operationType });
             await inp.ctx.audit?.event('tool.result', t().audit.toolResult(a.tool, false, r.error), {
               messageId: 'audit.tool_result',
               stepId: inp.step.id,
@@ -1009,7 +1177,8 @@ export class StepExecutor {
               ok: false,
               permissionDenied: true,
             });
-            calls.push({ tool: a.tool, ok: false, error: r.error });
+            calls.push({ callId, tool: a.tool, args: a.args, ok: false, error: r.error,
+              executionStatus: 'permission-blocked' });
             turnResults.push({ ...r, tool: a.tool });
             await inp.ctx.onToolEvent?.({
               callId,
@@ -1032,11 +1201,17 @@ export class StepExecutor {
           t().stream.toolRunner,
           { enabled: this.opts.streamOutput === true },
         );
-        const r = await safeRunTool(selectedTool, a.args, inp.ctx);
+        const r: ToolResult = basisRefusal
+          ? { ok: false, error: basisRefusal.error, code: 'contract_basis_refused' }
+          : await safeRunTool(selectedTool, a.args, inp.ctx);
         toolReporter.done(r.ok ? 'done' : 'failed');
         await syncSandboxIfManifestWritten(a, r, inp.ctx);
         updateUnresolvedToolFailures(unresolvedToolFailures, a, r, advisoryFailureTools, advisoryFailureRules);
         const successfulMutation = didPerformSuccessfulMutation(a, r);
+        // Only now: a basis covers a change that happened, never a write refused or denied on the way.
+        // Every write of a judged group has to run for the group to count, including one that found
+        // the file already as wanted; the gate registers only once all of them have.
+        if (r.ok && basisVerdict && 'record' in basisVerdict) await basisVerdict.record();
         if (successfulMutation) {
           const hadPendingVerification = mutationGeneration > verifiedMutationGeneration;
           const baselineWasVerified = baselineTestVerifiedMutationGeneration === mutationGeneration;
@@ -1051,6 +1226,7 @@ export class StepExecutor {
           }
           if (baselineWasVerified && !requiresExecutionVerification) {
             baselineTestVerifiedMutationGeneration = mutationGeneration;
+            if (successfulTestRequest) successfulTestRequest.generation = mutationGeneration;
           }
         }
         if (isOutputMutationTool(a.tool)) {
@@ -1076,6 +1252,7 @@ export class StepExecutor {
             verifiedMutationGeneration = mutationGeneration;
             if (a.tool === 'run_tests') {
               baselineTestVerifiedMutationGeneration = mutationGeneration;
+              successfulTestRequest = { generation: mutationGeneration, args: stableActionValue(a.args), callId, result: r };
             }
           } else if (isUnownedStepFailure(r.code)) {
             // Nothing the Step can do makes this command succeed: the manifest is another Step's
@@ -1086,7 +1263,7 @@ export class StepExecutor {
             if (exactVerificationKey) {
               failedExactVerificationAttempts.set(
                 exactVerificationKey,
-                r.error ?? r.summary ?? 'unknown error',
+                r,
               );
             }
             const count = (failedVerificationAttempts.get(verificationKey) ?? 0) + 1;
@@ -1108,9 +1285,17 @@ export class StepExecutor {
         await inp.ctx.audit?.event('tool.result', t().audit.toolResult(a.tool, r.ok, r.summary ?? r.error ?? ''), {
           messageId: 'audit.tool_result',
           stepId: inp.step.id,
+          callId,
           tool: a.tool,
           ok: r.ok,
-        });
+          ...(r.summary === undefined ? {} : { summary: r.summary }),
+          // Keep the raw data from receipts the model-facing history may compact.
+          ...(RETAINED_HISTORY_TOOL_DATA.has(a.tool) && r.data !== undefined ? { result: r.data } : {}),
+          // The message shows the summary when there is one, which for a runner is its output tail;
+          // the tool's diagnosis and the code callers branch on would otherwise be in no record.
+          ...(r.ok ? {} : { ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }),
+        }, { persistence: 'required' });
+        const changedFiles = r.ok ? changedFilesForAction(a.tool, a.args, r) : [];
         await inp.ctx.onToolEvent?.({
           callId,
           status: 'completed',
@@ -1121,9 +1306,9 @@ export class StepExecutor {
           ok: r.ok,
           summary: r.summary,
           error: r.error,
-          changedFiles: r.ok ? changedFilesForAction(a.tool, a.args, r) : undefined,
+          changedFiles: r.ok ? changedFiles : undefined,
         });
-        calls.push({
+        const call = {
           callId,
           tool: a.tool,
           args: a.args,
@@ -1132,13 +1317,33 @@ export class StepExecutor {
           error: r.error,
           code: r.code,
           data: r.data,
-        });
-        turnResults.push({ ...r, tool: a.tool });
+        };
+        calls.push(call);
+        const receipt = { ...r, tool: a.tool };
+        history.observe(receipt, call, successfulMutation
+          ? [...changedFiles, ...(isPlainRecord(r.data) && typeof r.data.path === 'string' ? [r.data.path] : []),
+            ...(a.tool === 'add_dependency' ? [profile.manifestFile] : [])]
+          : []);
+        turnResults.push(receipt);
+        // A path Runtime owns leads outside the project: no action of this Step can change that and
+        // the access cannot be authorised, so the attempt stops as permission blocked rather than
+        // reading the refusal as a failing suite or retrying it.
+        if (r.code === 'runtime_path_outside_project') {
+          permissionBlockedReason = `permission_blocked: ${r.error ?? a.tool}`;
+          return permissionFailure(round, (await verifyOutputs(inp)).missing.length, permissionBlockedReason);
+        }
         const isFailedVerificationAction = a.tool === 'run_tests';
         if (
           isFailedVerificationAction &&
           !r.ok &&
           r.code !== 'manifest_missing' &&
+          // A run that reached no verdict is the Step's invocation to correct, not a product defect.
+          !isTestRunWithoutVerdict(r.code) &&
+          // Nor is a failure confined to this Step's own supplements: only it can repair them, and
+          // stopping here first means it never does. A live INTEGRATION_TEST Step read its failing
+          // supplement and reran the suite in one turn, six attempts running, and was stopped each
+          // time before it could edit the expectation it had already diagnosed as wrong.
+          !failuresConfinedToOwnSupplements(r, ownedSupplementRoots(inp.ctx)) &&
           (V_MODEL_TEST_PHASES as readonly string[]).includes(inp.step.phase) &&
           !advisoryFailureTools.has(a.tool)
         ) {
@@ -1146,6 +1351,7 @@ export class StepExecutor {
           break;
         }
       }
+      basisRefusedLastRound = turnResults.some((result) => result.code === 'contract_basis_refused');
       if (deferredPreVerificationActions.length > 0 && !testGateFailure) {
         turnResults.push({
           tool: 'verification_order',
@@ -1190,6 +1396,8 @@ export class StepExecutor {
           finalThought,
           bugResolutionPlan,
           validationDefect,
+          changeRequestDisposition: validationDefectFromChangeRequestDisposition(inp, changeRequestDisposition)?.disposition,
+          diagnosisResponse,
           validationDefectSource: assertedValidationDefect ? 'role-asserted' : 'gate-rendered',
           error: `validation defect reported: ${validationDefect}`,
           metrics,
@@ -1211,7 +1419,12 @@ export class StepExecutor {
       ) {
         missingOutputStallRounds++;
       }
-      if (turnResults.some((r) => r.tool === 'run_tests' && !r.ok) && !advisoryFailureTools.has('run_tests')) {
+      // The limit hands the paired source phase a repair; a run with no verdict gives it none to make.
+      if (
+        turnResults.some((r) => r.tool === 'run_tests' && !r.ok && !isTestRunWithoutVerdict(r.code) &&
+          !failuresConfinedToOwnSupplements(r, ownedSupplementRoots(inp.ctx))) &&
+        !advisoryFailureTools.has('run_tests')
+      ) {
         failedTestRunRounds++;
       }
       if (repeatedMutationFailure) {
@@ -1243,8 +1456,8 @@ export class StepExecutor {
         };
       }
       const reportedValidationDefect = extractValidationDefect(turn);
-      const validationDefect = reportedValidationDefect ??
-        validationDefectFromChangeRequestDisposition(inp, changeRequestDisposition);
+      const contradictedChangeRequest = validationDefectFromChangeRequestDisposition(inp, changeRequestDisposition);
+      const validationDefect = reportedValidationDefect ?? contradictedChangeRequest?.message;
       const currentExecutableFailure = calls.some((call) => !call.ok && call.tool === 'run_tests');
       const supportedValidationDefect = validationDefect && (
         ((V_MODEL_TEST_PHASES as readonly string[]).includes(inp.step.phase) &&
@@ -1282,6 +1495,8 @@ export class StepExecutor {
           toolCalls: calls,
           finalThought,
           bugResolutionPlan,
+          changeRequestDisposition: contradictedChangeRequest?.disposition,
+          diagnosisResponse,
           validationDefect,
           validationDefectSource: 'role-asserted',
           error: `validation defect reported: ${validationDefect}`,
@@ -1312,12 +1527,15 @@ export class StepExecutor {
         verify.ok &&
         isDeclarativeOutputPhase(inp.step.phase) &&
         turnResults.some((result) => result.ok && isOutputMutationTool(result.tool));
-      const qualityAssessmentMissing = missingQualityAssessmentFields(
-        inp.step,
-        qualityAssessment,
-        qualityAssessmentRound > lastToolActionRound,
-        { baselineExecutionDeferred: inp.baselineTestExecution === 'defer' },
-      );
+      // A malformed assessment is not an absent one: name what is wrong with it, not every field.
+      const qualityAssessmentMissing = !qualityAssessment && qualityAssessmentShapeProblems.length > 0
+        ? qualityAssessmentShapeProblems
+        : missingQualityAssessmentFields(
+          inp.step,
+          qualityAssessment,
+          qualityAssessmentRound > lastToolActionRound,
+          { baselineExecutionDeferred: inp.baselineTestExecution === 'defer' },
+        );
       const invalidCompletionRound =
         turn.done === true &&
         actions.length === 0 &&
@@ -1354,7 +1572,6 @@ export class StepExecutor {
         canAcceptDeferredVerificationFailure(
           inp,
           unresolvedToolFailures,
-          calls,
           qualityAssessment,
         );
       const deferredNoopHandoff =
@@ -1524,31 +1741,7 @@ export class StepExecutor {
           `permission_blocked: no permitted alternative was produced for ${[...deniedCapabilities].join(', ')}`;
       }
       if (permissionBlockedReason) {
-        const metrics = computeMetrics({
-          rounds: actualRounds,
-          parseFailures,
-          repeatedTurns,
-          calls,
-          initialMissing,
-          currentMissing: verify.missing.length,
-          providers: [...providers],
-        });
-        await inp.ctx.audit?.event('note', permissionBlockedReason, {
-          messageId: 'audit.executor_permission_blocked',
-          stepId: inp.step.id,
-          round,
-          deniedCapabilities: [...deniedCapabilities],
-          adaptationRound: permissionAdaptationRound,
-        });
-        return {
-          success: false,
-          rounds: round,
-          toolCalls: calls,
-          finalThought,
-          bugResolutionPlan,
-          error: permissionBlockedReason,
-          metrics,
-        };
+        return permissionFailure(round, verify.missing.length, permissionBlockedReason);
       }
       if (consecutiveMissingCrMutationRounds >= 2) {
         const error =
@@ -1612,6 +1805,8 @@ export class StepExecutor {
           bugResolutionPlan,
           qualityAssessment,
           error,
+          failure: agentExecutionStallFailure('invalid-completion-loop', error,
+            { consecutiveInvalidCompletionRounds, qualityAssessmentMissing }),
           metrics,
         };
       }
@@ -1687,7 +1882,8 @@ export class StepExecutor {
           missingOutputStallRounds,
           missingOutputs: verify.missing,
         });
-        return { success: false, rounds: round, toolCalls: calls, finalThought, bugResolutionPlan, error, metrics };
+        return { success: false, rounds: round, toolCalls: calls, finalThought, bugResolutionPlan, error, metrics,
+          failure: missingOutputsFailure(error, verify.missing) };
       }
       const readOnlyRecoveryViolation = readOnlyRecoveryMode && readOnlyRecoveryRounds >= 2;
       const readOnlyRoundLimit = directRepairMode ? 2 : 3;
@@ -1705,8 +1901,7 @@ export class StepExecutor {
         const targets = actions.flatMap((action) => actionTargetPaths(action.tool, action.args)).join(', ');
         const changeRequestRecovery = (inp.changeRequest?.originFailures.length ?? 0) > 0
           ? ' If inspection disproves the original CR diagnosis, stop with actions=[], done=true and ' +
-            'changeRequestDisposition reasonCategory="diagnosis-contradicted" so Runtime can route the ' +
-            'discovering role\'s Bug through PM.'
+            'changeRequestDisposition reasonCategory="diagnosis-contradicted" so PM can route the retained evidence.'
           : '';
         const error =
           (readOnlyRecoveryViolation
@@ -1722,7 +1917,11 @@ export class StepExecutor {
           consecutiveReadOnlyRounds,
           actions,
         });
-        return { success: false, rounds: round, toolCalls: calls, finalThought, bugResolutionPlan, error, metrics };
+        return {
+          success: false, rounds: round, toolCalls: calls, finalThought, bugResolutionPlan, error, metrics,
+          failure: agentExecutionStallFailure(readOnlyRecoveryViolation ? 'read-only-recovery-loop' : 'read-only-loop',
+            error, { consecutiveReadOnlyRounds, readOnlyRecoveryRounds }),
+        };
       }
       if (consecutiveNoProgressRounds >= 2) {
         repeatedTurns++;
@@ -1740,7 +1939,7 @@ export class StepExecutor {
             ? `missing outputs: ${verify.missing.join(', ')}`
             : '',
           unresolvedToolFailures.size > 0
-            ? `unresolved tool failures: ${[...unresolvedToolFailures.values()].join('; ')}`
+            ? `unresolved tool failures: ${unresolvedFailureTexts(unresolvedToolFailures).join('; ')}`
             : '',
         ].filter(Boolean);
         const error =
@@ -1753,9 +1952,13 @@ export class StepExecutor {
           round,
           consecutiveNoProgressRounds,
           missingOutputs: verify.missing,
-          unresolvedToolFailures: [...unresolvedToolFailures.values()],
+          unresolvedToolFailures: unresolvedFailureTexts(unresolvedToolFailures),
         });
-        return { success: false, rounds: round, toolCalls: calls, finalThought, bugResolutionPlan, error, metrics };
+        return {
+          success: false, rounds: round, toolCalls: calls, finalThought, bugResolutionPlan, error, metrics,
+          failure: agentExecutionStallFailure('no-progress', error,
+            { consecutiveNoProgressRounds, missingOutputs: verify.missing }),
+        };
       }
       const needsQualityHandshake =
         completionSignal &&
@@ -1825,9 +2028,7 @@ export class StepExecutor {
         roundLimit = nextLimit;
       }
       messages.push({ role: 'assistant', content: compactTurnForHistory(turn, toolMap) });
-      messages.push({
-        role: 'user',
-        content: renderExecutionFeedback(turnResults, verify, {
+      const feedback = buildExecutionFeedback(turnResults, verify, {
           declaredDone: turn.done === true,
           actionCount: actions.length,
           unresolvedFailures: [...unresolvedToolFailures.values()],
@@ -1910,8 +2111,10 @@ export class StepExecutor {
         }, {
           feedbackCharBudget: inp.ctx.feedbackCharBudget,
           readChunkBytes: inp.ctx.readChunkBytes,
-        }),
-      });
+        });
+      const feedbackMessage = { role: 'user' as const, content: formatExecutionFeedback(feedback) };
+      history.remember(feedbackMessage, feedback);
+      messages.push(feedbackMessage);
     }
 
     const finalVerify = await verifyOutputs(inp);
@@ -1924,13 +2127,44 @@ export class StepExecutor {
       currentMissing: finalVerify.missing.length,
       providers: [...providers],
     });
+    const assessmentFreshAfterTools = qualityAssessmentRound > lastToolActionRound;
     const finalQualityAssessmentMissing = missingQualityAssessmentFields(
       inp.step,
       qualityAssessment,
-      qualityAssessmentRound > lastToolActionRound,
+      assessmentFreshAfterTools,
       { baselineExecutionDeferred: inp.baselineTestExecution === 'defer' },
     );
-    const unresolvedFailureDetails = [...unresolvedToolFailures.values()];
+    const unresolvedFailureDetails = unresolvedFailureTexts(unresolvedToolFailures);
+    // Model-side round-budget failures stay with the same Ticket. Actual test failures are
+    // still routed from their recorded outcomes by the attempt runner.
+    let maxRoundsError: string | undefined;
+    let error: string;
+    if (finalVerify.missing.length > 0) {
+      error = maxRoundsError =
+        `max rounds exceeded without satisfying outputs; missing outputs: ${finalVerify.missing.join(', ')}`;
+    } else if (unresolvedFailureDetails.length > 0) {
+      error = maxRoundsError =
+        `max rounds exceeded; unresolved tool failures remain: ${unresolvedFailureDetails.join('; ')}`;
+    } else if (debugWork && !!inp.debugContext?.bugTicketId && !bugResolutionPlan?.trim()) {
+      error = 'DEBUG bug-ticket completion missing bugResolutionPlan; provide a concrete handling plan before closing the ticket.';
+    } else if (
+      repairRequired &&
+      finalVerify.ok &&
+      unresolvedToolFailures.size === 0 &&
+      !repairEvidence &&
+      !canAcceptOutputCompletionRecovery(inp, initialMissing)
+    ) {
+      error = 'DEBUG retry ended without repair evidence; run a successful patch/write/dependency change or verification command before done=true.';
+    } else if (completionSignaled && finalQualityAssessmentMissing.length > 0) {
+      error = `qualityAssessment is incomplete; missing: ${finalQualityAssessmentMissing.join(', ')}`;
+      // The model used its last round without reassessing the tool result. Keep the original
+      // work (including a pre-CODE CR's deferred test gate) for its next attempt.
+      if (qualityAssessment && !assessmentFreshAfterTools) maxRoundsError = error;
+    } else {
+      error = maxRoundsError = mutationGeneration > verifiedMutationGeneration
+        ? 'max rounds exceeded before completion; the latest successful repair has not been followed by a successful verification.'
+        : 'max rounds exceeded before completion';
+    }
     return {
       success: false,
       rounds: actualRounds || roundLimit,
@@ -1938,34 +2172,22 @@ export class StepExecutor {
       finalThought,
       bugResolutionPlan,
       qualityAssessment,
-      error:
-        finalVerify.missing.length > 0
-          ? `max rounds exceeded without satisfying outputs; missing outputs: ${finalVerify.missing.join(', ')}`
-          :
-        unresolvedFailureDetails.length > 0
-          ? `max rounds exceeded; unresolved tool failures remain: ${unresolvedFailureDetails.join('; ')}`
-          :
-        role === 'Debugger' &&
-          !!inp.debugContext?.bugTicketId &&
-          !bugResolutionPlan?.trim()
-          ? 'DEBUG bug-ticket completion missing bugResolutionPlan; provide a concrete handling plan before closing the ticket.'
-          :
-        repairRequired &&
-          finalVerify.ok &&
-          unresolvedToolFailures.size === 0 &&
-          !repairEvidence &&
-          !canAcceptOutputCompletionRecovery(inp, initialMissing)
-          ? 'DEBUG retry ended without repair evidence; run a successful patch/write/dependency change or verification command before done=true.'
-          :
-        completionSignaled && finalQualityAssessmentMissing.length > 0
-          ? `qualityAssessment is incomplete; missing: ${finalQualityAssessmentMissing.join(', ')}`
-          :
-        mutationGeneration > verifiedMutationGeneration
-          ? 'max rounds exceeded before completion; the latest successful repair has not been followed by a successful verification.'
-          : 'max rounds exceeded before completion',
+      error,
+      ...(maxRoundsError ? {
+        failure: agentExecutionStallFailure('max-rounds', maxRoundsError, {
+          missingOutputs: finalVerify.missing,
+          unresolvedToolFailures: unresolvedFailureDetails,
+        }),
+      } : {}),
       metrics,
     };
   }
+}
+
+/** The typed hint of a refused reply, whether it arrives directly or after every provider refused it. */
+function rejectedResponseRepairHint(err: unknown): ResponseRepairHint | undefined {
+  if (err instanceof ResponseValidationRejection) return err.repairHint;
+  return isContentRejectionExhausted(err) && err.cause instanceof ResponseValidationRejection ? err.cause.repairHint : undefined;
 }
 
 function isReadOnlyOrProbeAction(action: LLMAction): boolean {
@@ -1981,10 +2203,19 @@ function isPreVerificationInspectionAction(action: LLMAction): boolean {
     action.tool === 'analyze_error';
 }
 
+/**
+ * The supplements a verification Step answers for: its own, and those its level inherited from
+ * earlier Phases. Routing keeps a failure confined to either with this Step, so stopping on it here
+ * would leave nobody able to repair it.
+ */
+function ownedSupplementRoots(ctx: ToolContext): string[] {
+  return ctx.supplementalTestRoot ? [ctx.supplementalTestRoot, ...(ctx.inheritedTestAssets ?? [])] : [];
+}
+
 function isVerificationSupplementAction(action: LLMAction, ctx: ToolContext): boolean {
   if (!ctx.supplementalTestRoot) return false;
   if (!isOutputMutationTool(action.tool) && action.tool !== 'http_fetch') return false;
-  const roots = [ctx.supplementalTestRoot, `${RECORDED_FIXTURE_DIR}/`].map(normalizeRelPath);
+  const roots = [...ownedSupplementRoots(ctx), `${RECORDED_FIXTURE_DIR}/`].map(normalizeRelPath);
   const targets = actionTargetPaths(action.tool, action.args).map(normalizeRelPath);
   return targets.length > 0 && targets.every((target) =>
     roots.some((root) => target === root || target.startsWith(`${root.replace(/\/$/u, '')}/`))
@@ -2024,22 +2255,10 @@ function recoveryProbeActionFingerprints(action: LLMAction): string[] {
   return targets.map((target) => `${action.tool}:${target}:${qualifier}`);
 }
 
-function isReadOnlyLoopFailure(reason: string): boolean {
-  return /repeated read-only\/probe actions without progress/i.test(reason) ||
-    /read-only recovery mode repeated probe actions/i.test(reason);
-}
-
-function isRejectedReadOnlyRecovery(reason: string): boolean {
-  return /low-quality Debugger response: read-only\/probe actions in read-only recovery mode/i.test(reason);
-}
-
-function isLowQualityLLMResponseError(message: string): boolean {
-  return /low-quality (?:debugger )?response/i.test(message) ||
-    /read-only\/probe actions in read-only recovery mode/i.test(message);
-}
 
 function hasActionableDebuggerFailure(debugContext: ExecutorRunInput['debugContext']): boolean {
   if (!debugContext) return false;
+  if ((debugContext.missingOutputs?.length ?? 0) > 0) return true;
   const text = [
     debugContext.reason,
     debugContext.failureLog,
@@ -2050,11 +2269,7 @@ function hasActionableDebuggerFailure(debugContext: ExecutorRunInput['debugConte
     /\berror\s+TS\d{4}\b/i.test(text) ||
     /\b(?:SyntaxError|TypeError|ReferenceError|AssertionError)\b/u.test(text) ||
     /\b(?:pytest|vitest|npm test|tsc|typecheck|build)\b[^\n]*(?:exit[=\s]\d+|failed)/i.test(text) ||
-    /\b(?:tests?|test suites?)\s+failed\b/i.test(text) ||
-    /outputs?\s+(?:still\s+missing|missing)/i.test(text) ||
-    /missing\s+(?:required\s+)?outputs?/i.test(text) ||
-    /outputs?\s*(?:仍缺失|缺失)/u.test(text) ||
-    /仍缺失[:：]/u.test(text);
+    /\b(?:tests?|test suites?)\s+failed\b/i.test(text);
 }
 
 function resolveDirectRepairProbeRoundBudget(
@@ -2090,20 +2305,24 @@ function resolveDirectRepairProbeRoundBudget(
 }
 
 function canAcceptOutputCompletionRecovery(inp: ExecutorRunInput, initialMissing: number): boolean {
-  if (inp.executionRole !== 'Debugger') return false;
+  if ((inp.work ?? stepWork(inp.step.phase)) !== 'repair.debug') return false;
   if (inp.debugContext?.repairRequired !== true) return false;
   if (initialMissing !== 0) return false;
-  return isOutputCompletionFailure(inp.debugContext.reason, inp.debugContext.failureLog);
+  return (inp.debugContext.missingOutputs?.length ?? 0) > 0;
 }
 
 function currentStepAffectedArtifacts(input: ExecutorRunInput): string[] {
   if (!input.changeRequest) return [];
   const outputs = input.step.outputs.map(normalizeRelPath);
+  // An earlier Phase's test this Step inherited is its own as surely as an output: judged by outputs
+  // alone, a Change Request naming only such a test read as not this Step's, while the allowlist
+  // let it write the file.
+  const inherited = input.ctx.inheritedTestAssets ?? [];
   return input.changeRequest.contractDelta.affectedArtifacts.filter((artifact) => {
     const affected = normalizeRelPath(artifact);
     return outputs.some((output) =>
       output === affected || output.startsWith(`${affected}/`) || affected.startsWith(`${output}/`),
-    );
+    ) || isAllowedWrite(affected, inherited);
   });
 }
 
@@ -2170,7 +2389,8 @@ function canAcceptExplicitChangeRequestNoop(
   if (delegatesWork && assessment.blockedBy.length === 0) return false;
   const inspected = new Set(disposition.inspectedArtifacts.map(normalizeComparablePath));
   const successfullyRead = new Set([
-    ...(input.contextSnippets ?? []).map((snippet) => normalizeComparablePath(snippet.path)),
+    ...(input.contextSnippets ?? []).filter((snippet) => snippet.source !== 'runtime')
+      .map((snippet) => normalizeComparablePath(snippet.path)),
     ...calls
       .filter((call) =>
         call.tool === 'read_file' &&
@@ -2201,73 +2421,76 @@ function canAcceptExplicitChangeRequestNoop(
 
 /** Whether a failed read is the workspace saying the file is not there, rather than a tool misuse. */
 function isMissingArtifactRead(call: ToolCallRecord): boolean {
-  const detail = `${call.error ?? ''} ${call.summary ?? ''}`;
-  return /ENOENT|no such file or directory|does not exist|not found/i.test(detail);
+  return call.code === 'path_not_found';
 }
 
 function normalizeComparablePath(value: string): string {
   return value.replaceAll('\\', '/').replace(/^\.\//u, '');
 }
 
-function hasOnlyUntargetedToolContractFailures(unresolved: Map<string, string>): boolean {
+function hasOnlyUntargetedToolContractFailures(unresolved: Map<string, UnresolvedToolFailure>): boolean {
   if (unresolved.size === 0) return true;
-  return [...unresolved.entries()].every(([key, detail]) =>
-    key.startsWith('tool:') &&
-    /invalid (?:write_file|append_file|replace_in_file|read_file) args: path must be a non-empty string/i.test(detail),
+  return [...unresolved.entries()].every(([key, { tool, code }]) =>
+    key.startsWith('tool:') && PATH_TOOLS.has(tool) && code === 'path_argument_missing',
   );
 }
 
-function hasOnlyPermissionControlFailures(unresolved: Map<string, string>): boolean {
-  return unresolved.size > 0 && [...unresolved.values()].every((detail) =>
-    /permission (?:denied|timed_out|hard_denied) for /iu.test(detail),
+function hasOnlyPermissionControlFailures(unresolved: Map<string, UnresolvedToolFailure>): boolean {
+  return unresolved.size > 0 && [...unresolved.values()].every((failure) =>
+    failure.executionStatus === 'permission-blocked',
   );
 }
 
-function hasOnlySupersededToolContractFailures(unresolved: Map<string, string>): boolean {
+function hasOnlySupersededToolContractFailures(unresolved: Map<string, UnresolvedToolFailure>): boolean {
   if (unresolved.size === 0) return true;
-  return [...unresolved.values()].every((detail) =>
-    /invalid (?:write_file|append_file|replace_in_file|apply_patch|read_file) args/i.test(detail) ||
-    /(?:read_file|write_file|append_file|replace_in_file|apply_patch) denied: path "\." is outside the project directory/i.test(detail) ||
-    /(?:read_file|write_file|append_file|replace_in_file) failed:.*path must be a non-empty string/i.test(detail) ||
-    /path must be a non-empty string/i.test(detail) ||
-    /tool not allowed for this step: add_dependency/i.test(detail),
+  return [...unresolved.values()].every(({ tool, executionStatus, code }) =>
+    code === 'path_argument_missing' ||
+    ((PATH_TOOLS.has(tool) || tool === 'apply_patch') &&
+      (code === 'invalid_args' || code === 'content_argument_invalid')) ||
+    (tool === 'add_dependency' && executionStatus === 'tool-not-allowed'),
   );
 }
 
-function hasOnlyUnauthorizedVerificationFailures(unresolved: Map<string, string>): boolean {
+/** The file tools whose single target is `args.path`. */
+const PATH_TOOLS: ReadonlySet<string> = new Set(['read_file', 'write_file', 'append_file', 'replace_in_file']);
+
+function hasOnlyUnauthorizedVerificationFailures(unresolved: Map<string, UnresolvedToolFailure>): boolean {
   if (unresolved.size === 0) return false;
-  return [...unresolved.entries()].every(([key, detail]) =>
-    (key.startsWith('verification:run_tests:') || key.startsWith('verification:run_program:')) &&
-    /tool not allowed for this step: (?:run_tests|run_program)/i.test(detail),
+  return [...unresolved.entries()].every(([key, failure]) => isUnauthorizedVerification(key, failure));
+}
+
+function hasOnlyExplicitNoopSupersededFailures(unresolved: Map<string, UnresolvedToolFailure>): boolean {
+  if (unresolved.size === 0) return true;
+  return [...unresolved.entries()].every(([key, failure]) =>
+    isUnauthorizedVerification(key, failure) ||
+    (key.startsWith('path:') &&
+      failure.executionStatus === 'permission-blocked' &&
+      failure.permissionOperation === 'file_write'),
   );
 }
 
-function hasOnlyExplicitNoopSupersededFailures(unresolved: Map<string, string>): boolean {
-  if (unresolved.size === 0) return true;
-  return [...unresolved.entries()].every(([key, detail]) =>
-    ((key.startsWith('verification:run_tests:') || key.startsWith('verification:run_program:')) &&
-      /tool not allowed for this step: (?:run_tests|run_program)/iu.test(detail)) ||
-    (key.startsWith('path:') && /permission denied for file_write:/iu.test(detail)),
-  );
+/** A run_tests/run_program call Runtime refused because this Step's tool list does not grant it. */
+function isUnauthorizedVerification(key: string, failure: UnresolvedToolFailure): boolean {
+  return (key.startsWith('verification:run_tests:') || key.startsWith('verification:run_program:')) &&
+    failure.executionStatus === 'tool-not-allowed';
 }
 
 function canAcceptDeferredVerificationFailure(
   input: ExecutorRunInput,
-  unresolved: Map<string, string>,
-  calls: ExecutorRunResult['toolCalls'],
+  unresolved: Map<string, UnresolvedToolFailure>,
   assessment: StageQualityAssessment | undefined,
 ): boolean {
   if (!input.debugContext?.deferredVerificationScope || unresolved.size === 0) return false;
   if (!assessment || assessment.blockedBy.length === 0) return false;
-  const hasExecutedFailure = calls.some((call) =>
-    call.tool === 'run_tests' &&
-    !call.ok &&
-    !/permission denied/iu.test(call.error ?? call.summary ?? '')
-  );
-  if (!hasExecutedFailure) return false;
-  return [...unresolved.entries()].every(([key, detail]) =>
+  // Only failures still unresolved now are deferred, and each must be a suite that ran to a verdict.
+  // A refused or unpermitted run_tests never reached the suite, whichever permission outcome refused
+  // it; a run with no verdict is this Step's invocation or unwritten files to fix. Reading the
+  // attempt's history instead let an earlier failure — even one a later pass resolved — carry a
+  // current no-verdict run downstream.
+  return [...unresolved.entries()].every(([key, failure]) =>
     key.startsWith('verification:run_tests:') &&
-    /run_tests FAIL/iu.test(detail),
+    failure.executionStatus === undefined &&
+    !isTestRunWithoutVerdict(failure.code),
   );
 }
 
@@ -2284,7 +2507,8 @@ function canAcceptDeferredNoopHandoff(
   if (classifyDeferredBugNoopProblem(input, calls, disposition)) return false;
   if (input.step.outputs.length === 0) return false;
   const available = new Set([
-    ...(input.contextSnippets ?? []).map((snippet) => normalizeRelPath(snippet.path)),
+    ...(input.contextSnippets ?? []).filter((snippet) => snippet.source !== 'runtime')
+      .map((snippet) => normalizeRelPath(snippet.path)),
     ...calls
       .filter((call) => call.tool === 'read_file' && call.ok && typeof call.args?.path === 'string')
       .map((call) => normalizeRelPath(call.args!.path as string)),
@@ -2311,7 +2535,8 @@ function classifyDeferredBugNoopProblem(
     return { reason: 'owned-artifact', artifacts: ownedArtifacts };
   }
   const available = new Set([
-    ...(input.contextSnippets ?? []).map((snippet) => normalizeComparablePath(snippet.path)),
+    ...(input.contextSnippets ?? []).filter((snippet) => snippet.source !== 'runtime')
+      .map((snippet) => normalizeComparablePath(snippet.path)),
     ...calls
       .filter((call) => call.ok && call.tool === 'read_file' && typeof call.args?.path === 'string')
       .map((call) => normalizeComparablePath(String(call.args!.path))),
@@ -2358,7 +2583,10 @@ export function validationDefectFromTestFailure(
     : undefined;
   return [
     `${phase} executable test gate failed:`,
-    executedTests.length > 0 ? `Cases under test: ${executedTests.join(', ')}` : '',
+    // Runner options (the unit-test gate's coverage flags) are how the cases run, not cases.
+    executedTests.some((arg) => !arg.startsWith('-'))
+      ? `Cases under test: ${executedTests.filter((arg) => !arg.startsWith('-')).join(', ')}`
+      : '',
     prefix
       ? `Supplements under ${VERIFICATION_SUPPLEMENT_DIR}/ reach the product with exactly ` +
         `${prefix}src/… — use that prefix rather than counting the directories.`
@@ -2370,17 +2598,20 @@ export function validationDefectFromTestFailure(
 function validationDefectFromChangeRequestDisposition(
   input: ExecutorRunInput,
   disposition: ChangeRequestDisposition | undefined,
-): string | undefined {
+): { disposition: ChangeRequestDisposition; message: string } | undefined {
   if (
     !input.changeRequest?.originFailures.length ||
     disposition?.outcome !== 'not-applicable' ||
     disposition.reasonCategory !== 'diagnosis-contradicted'
   ) return undefined;
-  return [
-    `Change Request ${input.changeRequest.name} diagnosis was contradicted at ${input.step.id}.`,
-    disposition.rationale,
-    ...disposition.evidence.map((item) => `Evidence: ${item}`),
-  ].join('\n');
+  return {
+    disposition,
+    message: [
+      `Change Request ${input.changeRequest.name} diagnosis was contradicted at ${input.step.id}.`,
+      disposition.rationale,
+      ...disposition.evidence.map((item) => `Evidence: ${item}`),
+    ].join('\n'),
+  };
 }
 
 function normalizeDeferredVerificationAssessment(
@@ -2401,23 +2632,34 @@ function normalizeDeferredVerificationAssessment(
   };
 }
 
-function isOutputCompletionFailure(reason = '', failureLog = ''): boolean {
-  const text = `${reason}\n${failureLog}`;
-  return /max rounds exceeded without satisfying outputs/i.test(text) ||
-    /outputs?\s+(?:still\s+)?missing/i.test(text) ||
-    /missing\s+(?:required\s+)?outputs?/i.test(text) ||
-    /outputs?\s*仍缺失/u.test(text) ||
-    /仍缺失[:：]/u.test(text);
+/** Rechecks the original model-output contract without executing or resolving current Tools. */
+export function validateExecutionTurnResponse(text: string, payload: ExecutionTurnPayload): LLMTurn {
+  const turn = parseTurn(text);
+  const toolMap = new Map(payload.tools.map(tool => [tool.name, tool]));
+  const flags = payload.validation;
+  if (flags.completionQuality) {
+    validateExecutionTurnContract(text, payload.promptContext.step, toolMap, flags.baselineExecutionDeferred);
+  }
+  if (flags.debuggerRecovery) {
+    validateDebuggerRecoveryTurn(text, toolMap, {
+      enforceRecoveryContract: flags.enforceRecoveryContract,
+      requireBugResolutionPlanBeforeAction: flags.requireBugResolutionPlanBeforeAction,
+      allowNovelReadOnlyProbes: flags.allowNovelReadOnlyProbes,
+      seenProbeFingerprints: new Set(flags.seenProbeFingerprints),
+      basisDocumentReads: new Set(flags.basisDocumentReads),
+    });
+  }
+  return turn;
 }
 
 function validateExecutionTurnContract(
   text: string,
   step: Step,
-  toolMap: Map<string, Tool>,
+  toolMap: ReadonlyMap<string, Pick<Tool, 'name' | 'argsSchema'>>,
   baselineExecutionDeferred = false,
 ): void {
   if (!isCompleteTurnJson(text)) {
-    throw new Error('low-quality Executor response: incomplete or invalid JSON turn');
+    throw new ExecutionTurnContractViolation('turn-shape', 'low-quality Executor response: incomplete or invalid JSON turn');
   }
   const turn = parseTurn(text);
   const actions = normalizeActions(turn.actions, toolMap).actions;
@@ -2426,9 +2668,8 @@ function validateExecutionTurnContract(
   const rawAssessment = turn.qualityAssessment ?? turn.quality_assessment;
   const shapeIssues = qualityAssessmentShapeIssues(rawAssessment);
   if (shapeIssues.length > 0) {
-    throw new Error(
-      'low-quality Executor response: invalid qualityAssessment shape; ' +
-      `${shapeIssues.join(', ')}; use arrays such as blockedBy:["CODE owns this work"], never objects`,
+    throw new ExecutionTurnContractViolation('quality-assessment-shape',
+      `low-quality Executor response: invalid qualityAssessment shape; ${shapeIssues.join('; ')}`,
     );
   }
   const assessment = normalizeQualityAssessment(rawAssessment);
@@ -2436,7 +2677,7 @@ function validateExecutionTurnContract(
     baselineExecutionDeferred,
   });
   if (missing.length === 0) return;
-  throw new Error(
+  throw new ExecutionTurnContractViolation('quality-assessment-missing',
     'low-quality Executor response: done=true with actions=[] requires a complete qualityAssessment; ' +
     `missing: ${missing.join(', ')}; return the existing artifact or command evidence without rewriting outputs`,
   );
@@ -2444,12 +2685,13 @@ function validateExecutionTurnContract(
 
 function validateDebuggerRecoveryTurn(
   text: string,
-  toolMap: Map<string, Tool>,
+  toolMap: ReadonlyMap<string, Pick<Tool, 'name' | 'argsSchema'>>,
   options: {
     enforceRecoveryContract?: boolean;
     requireBugResolutionPlanBeforeAction?: boolean;
     allowNovelReadOnlyProbes?: boolean;
     seenProbeFingerprints?: ReadonlySet<string>;
+    basisDocumentReads?: ReadonlySet<string>;
   } = {},
 ): void {
   const turn = parseTurn(text);
@@ -2462,13 +2704,13 @@ function validateDebuggerRecoveryTurn(
     normalized.invalid.length === 0 &&
     turn.done === undefined;
   if (emptyOrUnparsed) {
-    throw new Error(
+    throw new ExecutionTurnContractViolation('debugger-empty-turn',
       'low-quality Debugger response: empty or unparseable JSON turn in read-only recovery mode; ' +
       'produce valid JSON with a repair action, verification action, or concrete blocker',
     );
   }
   if (normalized.invalid.length > 0 && actions.length === 0) {
-    throw new Error(
+    throw new ExecutionTurnContractViolation('debugger-invalid-actions',
       'low-quality Debugger response: invalid tool actions in read-only recovery mode; ' +
       'produce valid tool arguments for a repair action, verification action, or concrete blocker',
     );
@@ -2478,7 +2720,7 @@ function validateDebuggerRecoveryTurn(
     !extractBugResolutionPlan(turn)?.trim() &&
     (allowedActions.some((action) => isRepairEvidenceTool(action.tool)) || turn.done === true)
   ) {
-    throw new Error(
+    throw new ExecutionTurnContractViolation('debugger-plan-required',
       'low-quality Debugger response: bugResolutionPlan is required before repair or verification actions; ' +
       'include the root-cause hypothesis, repair target, and validation command in the same JSON response',
     );
@@ -2486,20 +2728,22 @@ function validateDebuggerRecoveryTurn(
   if (!options.enforceRecoveryContract) return;
   if (actions.length === 0 && turn.done === true) return;
   if (actions.length === 0) {
-    throw new Error(
+    throw new ExecutionTurnContractViolation('debugger-no-actions',
       'low-quality Debugger response: no valid tool actions in read-only recovery mode; ' +
       'produce a repair action, verification action, or concrete blocker instead',
     );
   }
   if (allowedActions.length === 0) {
     const unknownTools = [...new Set(actions.map((action) => action.tool))].join(', ');
-    throw new Error(
+    throw new ExecutionTurnContractViolation('debugger-no-allowed-actions',
       'low-quality Debugger response: no allowed tool actions in read-only recovery mode; ' +
       `unknown or unavailable tools: ${unknownTools || 'none'}; ` +
       'produce an allowed repair action, verification action, or concrete blocker instead',
     );
   }
   if (allowedActions.every(isReadOnlyOrProbeAction)) {
+    if (allowedActions.every((action) => action.tool === 'read_file' && typeof action.args.path === 'string' &&
+      options.basisDocumentReads?.has(normalizeRelPath(action.args.path)))) return;
     const fingerprints = allowedActions.flatMap(recoveryProbeActionFingerprints);
     if (
       options.allowNovelReadOnlyProbes &&
@@ -2507,7 +2751,7 @@ function validateDebuggerRecoveryTurn(
     ) {
       return;
     }
-    throw new Error(
+    throw new ExecutionTurnContractViolation('debugger-repeated-probe',
       'low-quality Debugger response: read-only/probe actions in read-only recovery mode; ' +
       'read a new concrete error-related path/window, produce a repair action, run verification, or provide a concrete blocker instead',
     );
@@ -2537,7 +2781,7 @@ function isRepairEvidenceTool(tool: string): boolean {
   return REPAIR_EVIDENCE_TOOLS.has(tool);
 }
 
-function isOutputMutationTool(tool: string): boolean {
+export function isOutputMutationTool(tool: string): boolean {
   return OUTPUT_MUTATION_TOOLS.has(tool);
 }
 
@@ -2634,6 +2878,17 @@ function didPerformSuccessfulMutation(action: LLMAction, result: ToolResult): bo
     (Array.isArray(result.data.updated) && result.data.updated.length > 0);
 }
 
+/** Every failing case lies in a supplement root this Step owns, so the repair is this Step's. */
+function failuresConfinedToOwnSupplements(result: ToolResult, supplementRoots: readonly string[]): boolean {
+  if (supplementRoots.length === 0) return false;
+  const data = isPlainRecord(result.data) ? result.data : {};
+  const failed = Array.isArray(data.failedTests)
+    ? data.failedTests.filter((test): test is string => typeof test === 'string')
+    : [];
+  const roots = supplementRoots.map((root) => normalizeRelPath(root).replace(/\/?$/u, '/'));
+  return failed.length > 0 && failed.every((test) => roots.some((root) => normalizeRelPath(test).startsWith(root)));
+}
+
 /**
  * An allowlist denial is excluded: it aborts the attempt, and a Step that legitimately needs a path
  * it was not granted should surface as a scope problem rather than burn one of its few attempts.
@@ -2643,15 +2898,15 @@ function shouldTrackRepeatedMutationFailure(result: ToolResult): boolean {
 }
 
 function isDeclarativeOutputPhase(phase: Step['phase']): boolean {
-  return phase === 'REQUIREMENT_ANALYSIS' ||
-    phase === 'HIGH_LEVEL_DESIGN' ||
-    phase === 'DETAILED_DESIGN';
+  return isDeclarativeOutputWork(stepWork(phase));
 }
 
 const COMPLETION_VERIFICATION_TOOLS = new Set([
   'run_program',
   'run_tests',
 ]);
+
+const RETAINED_HISTORY_TOOL_DATA = new Set(['read_file', 'list_dir', 'code_search', ...COMPLETION_VERIFICATION_TOOLS]);
 
 function hasSuccessfulCompletionVerification(calls: readonly ToolCallRecord[]): boolean {
   return calls.some((call) => call.ok && COMPLETION_VERIFICATION_TOOLS.has(call.tool));
@@ -2706,6 +2961,9 @@ function compactActionArgs(tool: string, args: unknown): Record<string, unknown>
   }
   const compact: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(args)) {
+    // A completed replacement carries its target and outcome in the receipt. Its search text can
+    // be an obsolete source revision, and its replacement text is available from the current file.
+    if (tool === 'replace_in_file' && (key === 'find' || key === 'replace')) continue;
     if (typeof value === 'string') {
       compact[key] = truncate(value, 500);
     } else if (Array.isArray(value)) {
@@ -2724,16 +2982,55 @@ function compactActionArgs(tool: string, args: unknown): Record<string, unknown>
   return compact;
 }
 
+/**
+ * A failure still held against the Step, keyed by what a later call must resolve.
+ *
+ * Completion decides on the structured fields. `detail` is what prompts and audit show.
+ */
+interface UnresolvedToolFailure {
+  tool: string;
+  /** Set when Runtime refused the call before the Tool ran. */
+  executionStatus?: ToolCallRecord['executionStatus'];
+  /** The capability a permission-blocked call asked for. */
+  permissionOperation?: ToolPermissionRequest['operationType'];
+  code?: ToolFailureCode;
+  detail: string;
+}
+
+/** Why Runtime refused a call before running it, as the call site knows it. */
+type ToolCallRejection = Pick<UnresolvedToolFailure, 'executionStatus' | 'permissionOperation'>;
+
+function unresolvedFailureTexts(unresolved: Map<string, UnresolvedToolFailure>): string[] {
+  return [...unresolved.values()].map((failure) => failure.detail);
+}
+
 function updateUnresolvedToolFailures(
-  unresolved: Map<string, string>,
+  unresolved: Map<string, UnresolvedToolFailure>,
   action: LLMAction,
   result: ToolResult,
   advisoryFailureTools: Set<string>,
   advisoryFailureRules: AdvisoryFailureRule[] = [],
+  rejection?: ToolCallRejection,
 ): void {
-  const keys = actionResolutionKeys(action);
+  const ran = ranSelectorsKey(action, result);
+  const keys = ran ? [ran.key] : actionResolutionKeys(action);
   if (result.ok) {
     for (const key of keys) unresolved.delete(key);
+    // Correcting a refused invocation resolves its misuse, never a test failure or its evidence.
+    if (action.tool === 'run_tests') {
+      for (const [key, failure] of unresolved) {
+        if (failure.code === 'test_scope_not_allowed') unresolved.delete(key);
+      }
+    }
+    // A passing gated run settles every earlier run of tests it covers, however that run was asked for.
+    if (ran) {
+      for (const key of [...unresolved.keys()]) {
+        const earlier = parseRanSelectorsKey(key);
+        if (earlier && earlier.cwd === ran.cwd && earlier.selectors.every((selector) => ran.selectors.includes(selector))) {
+          unresolved.delete(key);
+        }
+      }
+    }
     const capability = canonicalToolCapability(action.tool);
     if (capability) {
       const aliasPrefix = `alias-capability:${capability}:`;
@@ -2748,7 +3045,7 @@ function updateUnresolvedToolFailures(
   }
   if (advisoryFailureTools.has(action.tool)) return;
   if (matchesAdvisoryFailureRule(action, result, advisoryFailureRules)) return;
-  if (isIgnorableReadOnlyToolFailure(action, result)) return;
+  if (isIgnorableReadOnlyToolFailure(action, result, rejection)) return;
   // A missing manifest is another Step's declared output. Holding it against this Step blocks a
   // completion no role here can earn, which is how REQUIREMENT_ANALYSIS spent its debug rounds
   // repairing tests that were never collected.
@@ -2757,7 +3054,9 @@ function updateUnresolvedToolFailures(
     `${action.tool} FAIL ${result.error ?? result.summary ?? 'unknown error'}`,
     1500,
   );
-  for (const key of keys) unresolved.set(key, detail);
+  for (const key of keys) {
+    unresolved.set(key, { tool: action.tool, ...rejection, ...(result.code ? { code: result.code } : {}), detail });
+  }
 }
 
 function matchesAdvisoryFailureRule(
@@ -2779,11 +3078,35 @@ function matchesAdvisoryFailureRule(
   });
 }
 
-function isIgnorableReadOnlyToolFailure(action: LLMAction, result: ToolResult): boolean {
+function isIgnorableReadOnlyToolFailure(
+  action: LLMAction,
+  result: ToolResult,
+  rejection: ToolCallRejection | undefined,
+): boolean {
   const readOnly = action.tool === 'read_file' || action.tool === 'list_dir' || action.tool === 'code_search';
   if (!readOnly) return false;
-  return result.error?.includes('tool not allowed for this step') === true ||
-    /\bENOENT\b|no such file or directory/iu.test(result.error ?? '');
+  return rejection?.executionStatus === 'tool-not-allowed' || result.code === 'path_not_found';
+}
+
+const RAN_SELECTORS_PREFIX = 'verification:run_tests:ran:';
+
+/** The identity of a gated test run: the tests Runtime ran for it, in the directory it ran them. */
+function ranSelectorsKey(
+  action: LLMAction,
+  result: ToolResult,
+): { key: string; cwd: string; selectors: string[] } | undefined {
+  if (action.tool !== 'run_tests' || !isPlainRecord(result.data) || !Array.isArray(result.data.selectors)) return undefined;
+  const selectors = [...new Set(result.data.selectors.filter((value): value is string => typeof value === 'string'))].sort();
+  const cwd = isPlainRecord(action.args) && typeof action.args.cwd === 'string' && action.args.cwd.trim()
+    ? action.args.cwd
+    : '.';
+  return { key: `${RAN_SELECTORS_PREFIX}${JSON.stringify([cwd, selectors])}`, cwd, selectors };
+}
+
+function parseRanSelectorsKey(key: string): { cwd: string; selectors: string[] } | undefined {
+  if (!key.startsWith(RAN_SELECTORS_PREFIX)) return undefined;
+  const [cwd, selectors] = JSON.parse(key.slice(RAN_SELECTORS_PREFIX.length)) as [string, string[]];
+  return { cwd, selectors };
 }
 
 function actionResolutionKeys(action: LLMAction): string[] {
@@ -2828,7 +3151,8 @@ function verificationActionKey(action: LLMAction): string {
 
 function verificationIdentityArgs(args: unknown): unknown {
   if (!isPlainRecord(args)) return args;
-  const { timeoutMs: _timeoutMs, ...identity } = args;
+  // How long to wait and which exit code the caller expects do not change which command ran.
+  const { timeoutMs: _timeoutMs, expectExitCode: _expectExitCode, ...identity } = args;
   return {
     ...identity,
     cwd: typeof identity.cwd === 'string' && identity.cwd.trim()
@@ -2890,11 +3214,11 @@ export async function syncSandboxIfManifestWritten(
       id: randomUUID(),
       operationType: 'install_dependency',
       target: manifest,
-      reason: `${action.tool} changed ${manifest}; the sandbox must install the declared dependencies before later build and test commands.`,
-      risk: 'The package manager may download code and execute dependency installation scripts.',
+      reason: t().permissionRequest.sandboxSync.reason(action.tool, manifest),
+      risk: t().permissionRequest.sandboxSync.risk,
       scope: 'current workspace sandbox',
       skippable: true,
-      denyBehavior: 'Keep the manifest change but skip sandbox synchronization; later build or test commands will report missing dependencies.',
+      denyBehavior: t().permissionRequest.sandboxSync.denyBehavior,
       stepId: ctx.stepId,
       tool: 'sandbox_sync',
       metadata: { triggerTool: action.tool, manifest },

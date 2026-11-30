@@ -1,0 +1,91 @@
+# Compiler-maintained RuleList. Edit it with `xcompiler rule`, which keeps versions, timestamps,
+# digests and the compiled manifest consistent. Author comments never enter prompts.
+schemaVersion: "2"
+id: 5203461d-9946-55a6-aed5-8e4793f3d59c
+title:
+  en: Implementation
+  zh: 实现
+slot: "0x00011103"
+version: 2.1.0
+ctime: 2026-10-16T15:15:35Z
+mtime: 2026-10-31T20:06:29.407Z
+digest: sha256:995a64b2521821eec1650f0a80cc42930d96f8b4c8f3f1b3f74107eb1c8ac7dd
+rules:
+  - id: bde655b1-df78-5e82-8fbb-2603eb9232ea
+    name: deliverable
+    version: 2.0.0
+    level: required
+    ctime: 2026-10-16T15:15:35Z
+    mtime: 2026-10-19T00:00:00Z
+    digest: sha256:3bf42b1bc633dc2cc69dd62dc344616aabf3eda605c7d2c0270aa7cce6d0226a
+    description:
+      en: "Implementation deliverable: code that realises the design, and repairs of defects found against it."
+      zh: 实现的交付：实现设计的代码，以及针对设计的缺陷修复。
+    instruction:
+      en: You implement the design and repair defects found against it.
+      zh: 你负责实现设计，并修复对照设计发现的缺陷。
+  - id: f399120c-276f-5b8e-a6c6-6e7fdcbd7cbd
+    name: method
+    version: 2.0.0
+    level: required
+    ctime: 2026-10-16T15:15:35Z
+    mtime: 2026-10-19T00:00:00Z
+    digest: sha256:f42c08cdc8646f78d091fa370b1846f3931e9c154fa92a3cdbbf76d172d14bfa
+    description:
+      en: "Implementation method: code and unit tests that satisfy the accepted design and acceptance criteria."
+      zh: 实现的方法：编写满足已接受设计与验收标准的代码和单元测试。
+    instruction:
+      en: Write code and unit tests that satisfy the accepted design and acceptance criteria.
+      zh: 编写满足已接受设计和验收标准的代码与单元测试。
+  - id: 1a501c5a-9e17-5c7c-a111-3636fb290663
+    name: no-test-tampering
+    version: 2.0.0
+    level: forbidden
+    ctime: 2026-10-16T15:15:35Z
+    mtime: 2026-10-19T00:00:00Z
+    digest: sha256:7fb567233385275bf956895bacb37d7c67101f11a95437a59bfa9074bc0d1101
+    description:
+      en: Implementation does not change accepted tests to make itself pass.
+      zh: 实现不为通过而修改已接受的测试。
+    instruction:
+      en: Do not change accepted tests to make an implementation pass.
+      zh: 不要为了让实现通过而修改已接受的测试。
+  - id: 8946bc00-e57a-5b24-8fed-d6816875943b
+    name: ticket-scope
+    version: 2.0.0
+    level: forbidden
+    ctime: 2026-10-16T15:15:35Z
+    mtime: 2026-10-19T00:00:00Z
+    digest: sha256:b8c169a47fc6e56d2cb51a889c98458b8f32379e18cce7d98d272c5fd68cb1cd
+    description:
+      en: Implementation does not expand beyond the assigned Ticket.
+      zh: 实现不超出所分配 Ticket 的范围。
+    instruction:
+      en: Do not expand scope beyond the assigned Ticket.
+      zh: 不要超出所分配 Ticket 的范围。
+  - id: 9504f402-f378-40d7-9ef8-2cfa7184534d
+    name: complete-input-parsing
+    version: 1.0.0
+    level: required
+    ctime: 2026-10-31T20:05:55.519Z
+    mtime: 2026-10-31T20:06:29.407Z
+    digest: sha256:c5184dabe81e36890dbb4e29d960268afc1d2d40fa1f095058e6cafd18ed599e
+    description:
+      en: "Applies when implementing code that parses an external input format: input it does not consume is reported, never dropped silently."
+      zh: 实现解析外部输入格式的代码时适用：未被消费的输入必须报告，不得静默丢弃。
+    instruction:
+      en: "Input parsing: code that reads an external format must notice input it did not consume — an unterminated string, a misread escaped delimiter, an unknown or malformed entry, trailing content — and report it as an error or a visible warning; never return a partial result as complete success. Cover such input in its unit tests."
+      zh: 输入解析：读取外部格式的代码必须察觉没有消费掉的输入——未闭合的字符串、被误读的转义分隔符、未知或格式错误的条目、多余的尾部内容——并以错误或可见的警告报告，不得把部分结果当作完全成功返回。在单元测试中覆盖这类输入。
+  - id: ac41c352-3e4e-4ca7-b54e-08e1fcf96d59
+    name: literal-text-output
+    version: 1.0.0
+    level: required
+    ctime: 2026-10-31T20:05:55.915Z
+    mtime: 2026-10-31T20:06:29.407Z
+    digest: sha256:aa71a5df4000b3d68fb12feeb22123024525435f649c4ab37dbcd2560a03e78d
+    description:
+      en: "Applies when writing text from inputs into a format that interprets cell or field content, such as a spreadsheet: the text is written literally."
+      zh: 把来自输入的文字写入会解释单元格或字段内容的格式（如电子表格）时适用：按原文写出。
+    instruction:
+      en: "Text output: when text taken from inputs goes into a format that interprets cell or field content (a spreadsheet, or CSV a spreadsheet will open), write it as a literal string, so that it is never evaluated as a formula or converted to another type."
+      zh: 文字输出：把来自输入的文字写入会解释单元格或字段内容的格式（电子表格，或会被电子表格打开的 CSV）时，按字面字符串写出，使它不会被当作公式求值，也不会被转换成其他类型。

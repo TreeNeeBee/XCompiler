@@ -21,6 +21,7 @@ export type {
   ToolPermissionOperation,
   ToolPermissionRequest,
   ToolPermissionRequester,
+  ContractBasisGate, ContractBasisProposal, ContractBasisVerdict,
   ToolResult,
 } from './types.js';
 export { EditGuard } from './guard.js';

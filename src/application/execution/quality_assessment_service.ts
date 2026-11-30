@@ -2,6 +2,7 @@ import { createObjectEnvelope } from '../../domain/objects/object_envelope.js';
 import type { Step } from '../../domain/steps/step.js';
 import type { Phase } from '../../domain/phases/phase.js';
 import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
+import type { PhaseGateExecution } from '../../domain/quality/phase_gate_execution.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import {
   KpiObservationSchema,
@@ -9,6 +10,7 @@ import {
   calculateQuality,
   evaluateKpi,
   type QualityAssessment,
+  type VerificationRun,
 } from '../../domain/quality/quality.js';
 
 export interface QualityMetricInput {
@@ -24,8 +26,10 @@ export class QualityAssessmentService {
     step: Step;
     metrics: readonly QualityMetricInput[];
     evidence?: string[];
+    verificationRuns?: readonly VerificationRun[];
     gaps?: string[];
     findings?: readonly DeliveryGateFinding[];
+    scope?: QualityAssessment['scope'];
     now?: string;
   }): Promise<QualityAssessment> {
     const kpis = await Promise.all(input.step.kpiIds.map(async (id) => {
@@ -68,12 +72,14 @@ export class QualityAssessmentService {
         now: observedAt,
       }),
       subject: { id: input.step.id, objectType: 'step' },
+      scope: input.scope ?? 'full-step',
       observations,
       score: result.score,
       passed: result.passed && (input.gaps?.length ?? 0) === 0 && (input.findings?.length ?? 0) === 0,
       gaps: [...missingFunctional, ...failedMetrics, ...(input.gaps ?? [])],
       unavailableMetrics,
       evidence: input.evidence ?? [],
+      ...(input.verificationRuns === undefined ? {} : { verificationRuns: input.verificationRuns }),
       findings: input.findings ?? [],
     });
     await this.repository.insert(assessment, assessment.passed ? 'passed' : 'failed');
@@ -85,6 +91,7 @@ export class QualityAssessmentService {
     passed: boolean;
     evidence: readonly string[];
     findings?: readonly DeliveryGateFinding[];
+    phaseGateExecution?: PhaseGateExecution;
     now?: string;
   }): Promise<QualityAssessment> {
     const observedAt = input.now ?? new Date().toISOString();
@@ -103,6 +110,7 @@ export class QualityAssessmentService {
       gaps: findings.map((finding) => `${finding.category}: ${finding.summary}`),
       evidence: input.evidence,
       findings,
+      phaseGateExecution: input.phaseGateExecution,
     });
     await this.repository.insert(assessment, assessment.passed ? 'passed' : 'failed');
     return assessment;

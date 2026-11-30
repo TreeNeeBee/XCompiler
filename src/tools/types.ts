@@ -1,7 +1,7 @@
 import type { Workspace } from '../workspace/workspace.js';
 import type { Sandbox } from '../sandbox/types.js';
 import type { AuditLogger } from '../audit/audit.js';
-import type { Language } from '../core/plan.js';
+import type { Language } from '../domain/planning/execution_plan.js';
 import type { StepType } from '../domain/steps/step.js';
 import type { RecordReplayController } from '../application/record_replay/controller.js';
 import type { FileTreeSink } from './workspace_write.js';
@@ -31,6 +31,18 @@ export interface ToolPermissionRequest {
   stepId?: string;
   tool?: string;
   metadata?: Record<string, unknown>;
+}
+
+/**
+ * A permission Runtime cannot proceed without was refused — by the user, the configured policy, or
+ * because nothing could ask. That is a decision to honour, not a defect, so callers recognise it by
+ * type and report what was refused and how to continue rather than an unhandled error.
+ */
+export class PermissionDeniedError extends Error {
+  constructor(readonly request: ToolPermissionRequest, readonly decisionReason?: string) {
+    super(`permission denied for ${request.operationType}: ${request.target}`);
+    this.name = 'PermissionDeniedError';
+  }
 }
 
 export interface ToolPermissionDecision {
@@ -112,8 +124,27 @@ export interface ToolContext {
   readChunkBytes?: number;
   /** Runtime-owned executable gate. Model-provided selectors cannot replace or widen this scope. */
   testGateArgs?: string[];
+  /** Original file-qualified test scopes bound to the delivered Bug under reporter verification. */
+  originalBugTestSelectors?: readonly string[];
+  /** Retain verified execution evidence for independent review of a Change Request. */
+  captureVerificationEvidence?: boolean;
+  /** Retain individual test verdicts from the delivered Bug's reporter verification run. */
+  captureBugVerificationCases?: boolean;
+  /** The source repair cannot execute the downstream Bug's verification in this attempt. */
+  baselineExecutionDeferred?: boolean;
   /** Verification-owned directory scanned at run_tests time and appended to the baseline gate. */
   supplementalTestRoot?: string;
+  /** Earlier Phases' tests this Step inherited and may update: files, or supplement roots ending in `/`. */
+  inheritedTestAssets?: string[];
+  /**
+   * The inherited tests the gate runs, resolved at run_tests time: a test Step runs its level
+   * complete, a development Step only the inherited tests it has changed in this attempt.
+   */
+  inheritedGateTests?: () => Promise<string[]>;
+  /** The documents this Step may cite as the basis for changing an inherited test. */
+  contractBasisDocuments?: string[];
+  /** Decides, before any permission or write, whether a write to inherited tests may proceed. */
+  contractBasisGate?: ContractBasisGate;
   /** Incremental Tickets may create files but must patch, rather than overwrite, accepted files. */
   preserveExistingFiles?: boolean;
   /**
@@ -134,6 +165,27 @@ export interface ToolContext {
 }
 
 /** Stable identifiers for failures other modules must recognise without reading the message. */
+/** Whether a write to inherited tests may proceed, and how to record it once it has. */
+/** `record` is called once the write ran; a judged group registers only after every one of its writes has. */
+export type ContractBasisVerdict = { error: string } | { record: () => Promise<void> };
+
+export interface ContractBasisProposal {
+  targets: readonly string[];
+  basis: unknown;
+  tool: string;
+  args: Record<string, unknown>;
+}
+
+export interface ContractBasisGate {
+  /**
+   * A turn's writes, answered in the same order; undefined for a write that touches no inherited test,
+   * and for a slot given none. Writes to one test are judged together and stand or fall together:
+   * judged one at a time, a rename refused beside an accepted use of the new name left a test that
+   * could not even be collected. A refusal says what the Step has to change.
+   */
+  checkTurn(proposals: readonly (ContractBasisProposal | undefined)[]): Promise<(ContractBasisVerdict | undefined)[]>;
+}
+
 export type ToolFailureCode =
   | 'write_denied'
   /** The run could not happen: an artifact another Step owns does not exist yet. */
@@ -141,7 +193,33 @@ export type ToolFailureCode =
   /** The dependency manifest belongs to another phase; the need has to travel there. */
   | 'dependency_not_owned'
   /** The command needs product source that CODE has not written yet. */
-  | 'product_not_implemented';
+  | 'product_not_implemented'
+  /** The test runner started but reached no verdict: the invocation was rejected or found no tests. */
+  | 'test_run_without_verdict'
+  /** The requested tests are outside this Runtime-owned gate; none were executed. */
+  | 'test_scope_not_allowed'
+  | 'baseline_execution_deferred'
+  /** run_tests refused: this Step's own declared test files are not written yet. */
+  | 'declared_tests_unwritten'
+  /** The call's arguments are malformed: a wrong type or a missing required value. */
+  | 'invalid_args'
+  /** A file tool was given no usable file path: absent, blank, or the workspace root itself. */
+  | 'path_argument_missing'
+  /** write_file/append_file content is not a string. */
+  | 'content_argument_invalid'
+  /** A write to an inherited test carried no contract basis this Step may cite. */
+  | 'contract_basis_refused'
+  /** The path resolves outside the project directory. */
+  | 'path_outside_project'
+  /** The path names nothing in the workspace. */
+  | 'path_not_found'
+  /** replace_in_file found its find text a different number of times than it expected. */
+  | 'replace_count_mismatch'
+  /**
+   * A path Runtime itself owns resolves outside the project. Nothing the Step does changes that, and
+   * access outside the project cannot be authorised, so the attempt stops as permission blocked.
+   */
+  | 'runtime_path_outside_project';
 
 /**
  * Whether a failure describes a condition this Step does not own and cannot repair.
@@ -155,6 +233,18 @@ export function isUnownedStepFailure(code: ToolFailureCode | undefined): boolean
   return code === 'manifest_missing' ||
     code === 'dependency_not_owned' ||
     code === 'product_not_implemented';
+}
+
+/**
+ * Whether a failed test run is no evidence about the product: no test ran to a verdict.
+ *
+ * Rejected invocations, unwritten files and an explicitly deferred baseline cannot support a
+ * verdict. A live UNIT_TEST Step whose first invocation pytest rejected as a usage error was
+ * handed to CODE as if it had demonstrated a product defect.
+ */
+export function isTestRunWithoutVerdict(code: ToolFailureCode | undefined): boolean {
+  return code === 'test_run_without_verdict' || code === 'declared_tests_unwritten' ||
+    code === 'baseline_execution_deferred' || code === 'test_scope_not_allowed';
 }
 
 /** 单次工具调用的结果统一结构。 */

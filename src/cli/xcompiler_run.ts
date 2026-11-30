@@ -1,11 +1,11 @@
 import { Command } from 'commander';
 import { XCOMPILER_VERSION, XCompilerRuntime, type ExecuteResult } from '../runtime.js';
 import { setLocale, t } from '../i18n/index.js';
-import { configureLocalizedHelp, localeFromArgv, parseLocale, parseRecordReplayMode } from './arguments.js';
+import { configureLocalizedHelp, parseLocale, parseRecordReplayMode, startupLocale } from './arguments.js';
 import { xcEnv } from '../config/env.js';
 import { createCliRuntimeIO, isCliCancellation, runCliAbortable } from './runtime_adapter.js';
 
-setLocale(localeFromArgv(process.argv) ?? xcEnv('LANG') ?? 'en');
+setLocale(startupLocale(process.argv, xcEnv('LANG')));
 const runtime = new XCompilerRuntime({ io: createCliRuntimeIO() });
 
 const program = new Command();
@@ -23,6 +23,11 @@ program
   .option('--dry-run', t().cli.optDryRun, false)
   .option('--force', t().cli.optForce, false)
   .option('--project-file <file>', t().cli.optProjectFile)
+  .option('--change-request <file>', t().cli.optChangeRequest)
+  .option('--retry-cr-review <request-id>', t().cli.optRetryCrReview)
+  .option('--phase-gate-correction <file>', t().cli.optPhaseGateCorrection)
+  .option('--recheck-cr-diagnosis <review-id>', t().cli.optRecheckCrDiagnosis)
+  .option('--retry-cr-diagnosis <request-id>', t().cli.optRetryCrDiagnosis)
   .option('--debug-wiki-path <dir>', t().cli.optDebugWikiPath)
   .option('--record-replay <mode>', t().cli.optRecordReplay, parseRecordReplayMode)
   .option('--record-replay-path <dir>', t().cli.optRecordReplayPath)
@@ -37,6 +42,11 @@ program
       dryRun: !!opts.dryRun,
       force: !!opts.force,
       projectFilePath: opts.projectFile,
+      changeRequestPath: opts.changeRequest,
+      phaseGateCorrectionPath: opts.phaseGateCorrection,
+      retryCrReviewRequestId: opts.retryCrReview,
+      recheckCrDiagnosisId: opts.recheckCrDiagnosis,
+      retryCrDiagnosisRequestId: opts.retryCrDiagnosis,
       debugWikiPath: opts.debugWikiPath,
       recordReplayMode: opts.recordReplay,
       recordReplayPath: opts.recordReplayPath,

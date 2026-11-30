@@ -2,8 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import type { Workspace } from '../workspace/workspace.js';
 import type { AuditLogger } from '../audit/audit.js';
 import type { XCompilerConfig } from '../config/config.js';
-import type { Language } from '../core/plan.js';
-import { getLanguageProfile } from '../core/language.js';
+import type { Language } from '../domain/planning/execution_plan.js';
+import { getLanguageProfile } from '../application/execution/language_support.js';
 import type { Sandbox } from './types.js';
 import { SubprocessSandbox } from './subprocess.js';
 import { DockerSandbox } from './docker.js';
@@ -55,6 +55,7 @@ export function createSandbox(
    * a cache per environment until that exists.
    */
   downloadCacheRoot?: string,
+  options: { privateStorage?: boolean } = {},
 ): Sandbox {
   const languageSandbox = cfg.agent.sandboxes[language];
   const kind = languageSandbox.mode;
@@ -87,6 +88,7 @@ export function createSandbox(
     language,
     environmentRoot,
     downloadCacheRoot,
+    privateStorage: options.privateStorage,
     pythonBin: languageSandbox.local.python_bin,
     registry: languageSandbox.local.registry,
     inheritEnv: languageSandbox.local.inherit_env,
