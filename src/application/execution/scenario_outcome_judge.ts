@@ -144,9 +144,9 @@ export function frozenRequirementsFor(path: string, text: string | undefined): F
   return text?.trim() ? { path, text: truncate(text, MAX_FROZEN_REQUIREMENT_CHARS) } : undefined;
 }
 
-const MAX_ARTIFACTS = 3;
-const MAX_ARTIFACT_BYTES = 4_000;
-const MAX_STREAM_CHARS = 4_000;
+export const MAX_ARTIFACTS = 3;
+export const MAX_ARTIFACT_BYTES = 4_000;
+export const MAX_STREAM_CHARS = 4_000;
 
 /**
  * Decides whether what a scenario produced meets what the scenario said to expect.

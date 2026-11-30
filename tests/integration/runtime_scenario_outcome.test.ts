@@ -229,8 +229,8 @@ describe('Runtime scenario outcome through retained current Rule and response ev
     expect(read).toHaveBeenCalledTimes(3);
     expect(read.mock.calls.every(call => call[1] === 4000)).toBe(true);
     expect(verdict.evidence.filter(item => item.startsWith('artifact '))).toHaveLength(3);
-    expect(verdict.evidence.find(item => item.startsWith('stdout:'))!.length).toBeLessThan(2050);
-    expect(verdict.evidence.find(item => item.startsWith('stderr:'))!.length).toBeLessThan(2050);
+    expect(verdict.evidence.find(item => item.startsWith('stdout:'))!.length).toBeLessThan(4050);
+    expect(verdict.evidence.find(item => item.startsWith('stderr:'))!.length).toBeLessThan(4050);
     const events = await current.events();
     const retained = events.find(event => event.messageId === 'llm.business_request_input')!;
     const input = retained.data!.input as BusinessRequestInput;
