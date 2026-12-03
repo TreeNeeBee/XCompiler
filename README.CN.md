@@ -18,6 +18,8 @@
 
 语言: [EN](README.md) (默认) · **简体中文**
 
+**[观看 XCompiler 演示视频](https://github.com/TreeNeeBee/XCompiler/blob/master/docs/assets/demo-github.mp4)**（3 分 49 秒）
+
 ---
 
 ## XCompiler 做什么

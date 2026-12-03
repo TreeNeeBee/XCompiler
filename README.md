@@ -18,6 +18,8 @@
 
 Languages: **EN** (default) · [简体中文](README.CN.md)
 
+**[Watch the XCompiler demo](https://github.com/TreeNeeBee/XCompiler/blob/master/docs/assets/demo-github.mp4)** (3:49)
+
 ---
 
 ## What XCompiler Does
