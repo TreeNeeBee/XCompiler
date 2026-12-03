@@ -18,7 +18,16 @@
 
 ## XCompiler 能做什么
 
-XCompiler 是一款 AI 工程交付工具，支持从自然语言需求构建 Python 和 TypeScript 工程。它采用迭代式 V 模型，将需求、设计和实现与对应的测试配对。每个阶段通过自动化测试和真实用户场景验收后，交付可运行的代码、可复跑的测试和可追溯的验收记录。
+XCompiler 是一款 AI 工程交付工具，支持从自然语言需求构建 Python 和 TypeScript 工程。它采用迭代式 V 模型，将需求、设计和实现与对应的测试配对。验证发现问题时，流程回到相关环节修正并复测。每个阶段通过自动化测试和真实用户场景验收后，交付可运行的代码、可复跑的测试和可追溯的验收记录。
+
+![XCompiler 迭代式 V 模型流程](docs/assets/iterative-v-model-pipeline.svg)
+
+## 演示视频
+
+https://github.com/user-attachments/assets/5c3656f6-051d-43cd-94b0-21e4fe39c305
+
+想复现演示中的 DBC 转 Excel，可以下载 [已澄清的需求样例](examples/dbc2excel/topic.md)，然后用
+`xcompiler build -t <topic.md> --yes` 构建计划。
 
 ## 安装
 
@@ -27,12 +36,12 @@ XCompiler 是一款 AI 工程交付工具，支持从自然语言需求构建 Py
 ```bash
 npm install -g @xcompiler/cli
 mkdir xcompiler-quickstart && cd xcompiler-quickstart
-cp "$(npm root -g)/@xcompiler/cli/config.example.yaml" config.yaml
-cp "$(npm root -g)/@xcompiler/cli/.env.example" .env
+xcompiler config init
+xcompiler doctor
 ```
 
-在 `.env` 中填入 `OPENROUTER_API_KEY`，然后运行 `xcompiler doctor`。模板默认使用 OpenRouter Free。
-模型选择和其他 OpenAI-compatible 服务的配置见 [模型配置指南](docs/openrouter.md)。
+向导会配置第一个 Provider 并将它分配给默认模型池。API Key 可以在终端隐藏输入并保存到本地 `.env`，也可以引用已有环境变量。
+之后用 `xcompiler config edit` 修改配置。更多模型和服务选项见 [模型配置指南](docs/openrouter.md)。
 
 ## 快速开始
 
@@ -52,13 +61,6 @@ xcompiler run ./csv-summary/phasePlan.json
 `xcompiler load ./csv-summary/csv-summary.xc` 即可续跑。排查失败时先看
 `csv-summary/.xcompiler/audit/summary.md`。
 
-## 演示视频
-
-https://github.com/user-attachments/assets/5c3656f6-051d-43cd-94b0-21e4fe39c305
-
-想复现演示中的 DBC 转 Excel，可以下载 [已澄清的需求样例](examples/dbc2excel/topic.md)，然后用
-`xcompiler build -t <topic.md> --yes` 构建计划。
-
 ## 常用命令
 
 | 命令 | 用途 |
@@ -68,6 +70,7 @@ https://github.com/user-attachments/assets/5c3656f6-051d-43cd-94b0-21e4fe39c305
 | `xcompiler run <phasePlan.json>` | 执行当前阶段 |
 | `xcompiler load <name.xc>` | 恢复已保存的工程 |
 | `xcompiler append <name.xc> -i <file> --yes` | 给已有工程追加需求 |
+| `xcompiler config init` / `config edit` | 交互式创建或编辑本地配置 |
 | `xcompiler doctor` | 检查配置、模型服务和沙盒 |
 
 用 `xcompiler --help` 查看所有命令，用 `xcompiler <命令> --help` 查看参数。

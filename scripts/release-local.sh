@@ -12,7 +12,7 @@ Usage:
 
 Prepares a local XCompiler release without pushing anything:
   1. Sync package.json, package-lock.json, and src/version.ts to the tag version.
-  2. Run release gates: version:check, npm audit, typecheck, lint, test, build, package:verify.
+  2. Run release gates: version:check, npm audit, license:scan, typecheck, lint, test, build, package:verify.
   3. Commit the version metadata as "chore: release <tag>".
   4. Create an annotated local git tag.
 
@@ -108,6 +108,7 @@ else
   echo "Skipping npm audit (--skip-audit)"
 fi
 
+npm run license:scan
 npm run typecheck
 npm run lint
 npm run test

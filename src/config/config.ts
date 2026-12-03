@@ -27,7 +27,7 @@ const JsonResponseFormatSchema = z.enum(['json_object', 'json_schema', 'none']);
 const ProviderTagsSchema = z.array(z.string().min(1)).optional().transform((tags) =>
   tags?.map((tag) => tag.trim().toLowerCase()).filter(Boolean),
 );
-const ContextWindowSchema = z.preprocess((value) => {
+export const ContextWindowSchema = z.preprocess((value) => {
   if (value === undefined || value === null || value === '') return undefined;
   if (typeof value === 'number') return value;
   if (typeof value !== 'string') return value;
@@ -513,10 +513,7 @@ export async function loadConfigWithPath(explicitPath?: string): Promise<LoadedC
       const raw = await fs.readFile(abs, 'utf8');
       // Parse first so comments are not treated as active placeholders and substituted values stay
       // strings even when a key happens to look numeric (for example, `1111`).
-      const expanded = expandEnvValues(YAML.parse(raw));
-      const parsed = ConfigSchema.safeParse(expanded.value);
-      if (!parsed.success) throw new Error(describeConfigFailure(abs, parsed.error));
-      return { config: parsed.data, path: abs, missingEnv: expanded.missing };
+      return validateConfigValue(abs, YAML.parse(raw));
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw err;
@@ -528,6 +525,18 @@ export async function loadConfigWithPath(explicitPath?: string): Promise<LoadedC
       `or create a local config.yaml from config.example.yaml before running XCompiler. ` +
       `The npm package ships config.example.yaml as a template; config.yaml is your local runtime config.`,
   );
+}
+
+/** Validate parsed YAML using the same rules for loading a file and preparing an edit. */
+export function validateConfigValue(
+  configPath: string,
+  input: unknown,
+  lookupEnv: (name: string) => string | undefined = (name) => process.env[name],
+): LoadedConfig {
+  const expanded = expandEnvValues(input, lookupEnv);
+  const parsed = ConfigSchema.safeParse(expanded.value);
+  if (!parsed.success) throw new Error(describeConfigFailure(configPath, parsed.error));
+  return { config: parsed.data, path: configPath, missingEnv: expanded.missing };
 }
 
 /**
@@ -558,13 +567,13 @@ function describeConfigFailure(configPath: string, error: z.ZodError): string {
   return lines.join('\n');
 }
 
-function expandEnvValues(input: unknown): { value: unknown; missing: string[] } {
+function expandEnvValues(input: unknown, lookupEnv: (name: string) => string | undefined): { value: unknown; missing: string[] } {
   const missing = new Set<string>();
 
   const visit = (value: unknown): unknown => {
     if (typeof value === 'string') {
       return value.replace(/\$\{([A-Z0-9_]+)\}/g, (_, name: string) => {
-        const environmentValue = process.env[name];
+        const environmentValue = lookupEnv(name);
         if (environmentValue === undefined || environmentValue === '') {
           missing.add(name);
           return '';

@@ -20,8 +20,18 @@
 
 XCompiler is an AI tool for delivering Python and TypeScript projects from natural-language
 requirements. It uses an iterative V-model to pair requirements, design, and implementation with
-their corresponding tests. Each phase passes automated tests and real-user scenarios before
+their corresponding tests. When verification finds a problem, the workflow returns to the relevant
+step for correction and retesting. Each phase passes automated tests and real-user scenarios before
 delivering runnable code, repeatable tests, and traceable acceptance records.
+
+![XCompiler iterative V-model pipeline](docs/assets/iterative-v-model-pipeline.svg)
+
+## Demo
+
+https://github.com/user-attachments/assets/5c3656f6-051d-43cd-94b0-21e4fe39c305
+
+Try the [DBC-to-Excel example](examples/dbc2excel/topic.md) from the repository with
+`xcompiler build -t <topic.md> --yes`.
 
 ## Install
 
@@ -31,13 +41,14 @@ Python 3.11 or later.
 ```bash
 npm install -g @xcompiler/cli
 mkdir xcompiler-quickstart && cd xcompiler-quickstart
-cp "$(npm root -g)/@xcompiler/cli/config.example.yaml" config.yaml
-cp "$(npm root -g)/@xcompiler/cli/.env.example" .env
+xcompiler config init
+xcompiler doctor
 ```
 
-Set `OPENROUTER_API_KEY` in `.env`, then run `xcompiler doctor`. The starter configuration uses
-OpenRouter Free. See the [provider setup guide](docs/openrouter.md) for model selection and
-other OpenAI-compatible providers.
+The wizard sets up a provider and assigns it to the default model pools. Enter the API key in the
+terminal to save it to your local `.env`, or reference an existing environment variable. Use
+`xcompiler config edit` to change your settings later. See the [provider setup guide](docs/openrouter.md)
+for more model and provider options.
 
 ## Quick start
 
@@ -57,13 +68,6 @@ The generated project is under `csv-summary/worktrees/master/`. If execution sto
 from the same directory with `xcompiler load ./csv-summary/csv-summary.xc`. Start with
 `csv-summary/.xcompiler/audit/summary.md` when investigating a failed run.
 
-## Demo
-
-https://github.com/user-attachments/assets/5c3656f6-051d-43cd-94b0-21e4fe39c305
-
-Try the [DBC-to-Excel example](examples/dbc2excel/topic.md) from the repository with
-`xcompiler build -t <topic.md> --yes`.
-
 ## Common commands
 
 | Command | When to use it |
@@ -73,6 +77,7 @@ Try the [DBC-to-Excel example](examples/dbc2excel/topic.md) from the repository 
 | `xcompiler run <phasePlan.json>` | Execute the current phase |
 | `xcompiler load <name.xc>` | Resume the saved project |
 | `xcompiler append <name.xc> -i <file> --yes` | Add a requirement to an existing project |
+| `xcompiler config init` / `config edit` | Create or edit the local configuration interactively |
 | `xcompiler doctor` | Check the configuration, providers and sandbox |
 
 Run `xcompiler --help` or `xcompiler <command> --help` for options.

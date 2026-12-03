@@ -4,7 +4,7 @@ import type { Locale, Messages } from './types.js';
 import { resolveLocale, UnsupportedLocaleError } from '../domain/locale.js';
 
 // Adapters reach the locale registry through here, never through the domain layer itself.
-export { localeFlags, resolveLocale, UnsupportedLocaleError } from '../domain/locale.js';
+export { LOCALES, localeFlags, resolveLocale, UnsupportedLocaleError } from '../domain/locale.js';
 
 export type { Locale, Messages } from './types.js';
 

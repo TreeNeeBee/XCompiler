@@ -508,7 +508,7 @@ Use Node.js 24 or newer. Apply the gates appropriate to the change's blast radiu
 - `npm run typecheck` and `npm run lint`: static correctness and repository style. Typecheck covers product source and tests (`tests/tsconfig.json`, which editors also use for files under `tests/`); a test that builds a deliberately invalid input says so with a commented cast.
 - `npm run build`: Runtime, adapters, CLI, and declarations.
 - `npm run version:check` plus the relevant package command: release metadata and artifacts.
-- Release work also runs the npm package dry run and production-dependency security audit.
+- Release work also runs the npm package dry run, production-dependency security audit, and license declaration scan.
 
 Mocks are suitable for deterministic domain contracts, but they are not the only evidence for
 filesystem, process, protocol, packaging, permission, Record/Replay, or network integration changes.

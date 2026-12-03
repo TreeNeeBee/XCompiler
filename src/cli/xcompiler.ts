@@ -7,6 +7,7 @@ import {
 } from '../runtime.js';
 import { runLs, runShow } from './inspect.js';
 import { runDoctorCli } from './doctor.js';
+import { registerConfigCommand } from './config_wizard.js';
 import { registerRuleCommand } from './rule.js';
 import { getLocale, setLocale, t } from '../i18n/index.js';
 import { xcEnv } from '../config/env.js';
@@ -322,6 +323,7 @@ program
   });
 
 registerRuleCommand(program, () => getLocale());
+registerConfigCommand(program);
 
 program
   .command('acp')

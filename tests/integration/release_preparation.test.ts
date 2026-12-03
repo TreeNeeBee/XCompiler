@@ -9,7 +9,7 @@ import { parse } from 'yaml';
 const execute = promisify(execFile);
 const repositoryRoot = path.resolve(__dirname, '..', '..');
 
-it('keeps an existing release tag until package verification succeeds', async () => {
+it('keeps an existing release tag until license scan and package verification succeed', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-release-tag-'));
   const git = async (...args: string[]) => (await execute('git', args, { cwd: root })).stdout.trim();
   try {
@@ -21,7 +21,11 @@ it('keeps an existing release tag until package verification succeeds', async ()
     await fs.writeFile(path.join(root, 'package-lock.json'), '{}\n');
     await fs.writeFile(path.join(root, 'src', 'version.ts'), '\n');
     await fs.writeFile(path.join(root, 'scripts', 'npm'), `#!/usr/bin/env bash
-if [[ "$*" == 'run package:verify' ]]; then exit "$VERIFY_STATUS"; fi
+case "$*" in
+  'audit --omit=dev') exit 29 ;;
+  'run license:scan') exit "$LICENSE_SCAN_STATUS" ;;
+  'run package:verify') exit "$VERIFY_STATUS" ;;
+esac
 `, { mode: 0o755 });
     await git('init');
     await git('config', 'user.name', 'Release Fixture');
@@ -33,19 +37,41 @@ if [[ "$*" == 'run package:verify' ]]; then exit "$VERIFY_STATUS"; fi
     await git('tag', '-a', 'v0.4.0', '-m', 'old release');
     const oldTag = await git('rev-parse', 'refs/tags/v0.4.0');
     await git('commit', '--allow-empty', '-m', 'new release candidate');
-    const prepare = (status: string) => execute('bash', [script, 'v0.4.0', '--replace-local-tag', '--skip-audit'], {
+    const prepare = ({ licenseScan = '0', verify = '0' } = {}) => execute('bash', [script, 'v0.4.0', '--replace-local-tag', '--skip-audit'], {
       cwd: root,
-      env: { ...process.env, PATH: `${path.join(root, 'scripts')}${path.delimiter}${process.env.PATH ?? ''}`, VERIFY_STATUS: status },
+      env: {
+        ...process.env,
+        PATH: `${path.join(root, 'scripts')}${path.delimiter}${process.env.PATH ?? ''}`,
+        LICENSE_SCAN_STATUS: licenseScan,
+        VERIFY_STATUS: verify,
+      },
     });
 
-    await expect(prepare('19')).rejects.toMatchObject({ code: 19 });
+    await expect(prepare({ licenseScan: '18', verify: '19' })).rejects.toMatchObject({ code: 18 });
     expect(await git('rev-parse', 'refs/tags/v0.4.0')).toBe(oldTag);
-    await prepare('0');
+    await expect(prepare({ verify: '19' })).rejects.toMatchObject({ code: 19 });
+    expect(await git('rev-parse', 'refs/tags/v0.4.0')).toBe(oldTag);
+    await prepare();
     expect(await git('cat-file', '-t', 'refs/tags/v0.4.0')).toBe('tag');
     expect(await git('rev-parse', 'refs/tags/v0.4.0^{commit}')).toBe(await git('rev-parse', 'HEAD'));
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+it.each([
+  { file: 'ci.yml', job: 'gates' },
+  { file: 'release.yml', job: 'release' },
+])('requires a license scan before packaging in $file', async ({ file, job }) => {
+  const workflow = parse(await fs.readFile(path.join(repositoryRoot, '.github', 'workflows', file), 'utf8')) as {
+    jobs: Record<string, { steps: Array<{ run?: string; if?: string; 'continue-on-error'?: boolean }> }>;
+  };
+  const steps = workflow.jobs[job]!.steps;
+  const scan = steps.findIndex(step => step.run === 'npm run license:scan');
+  expect(scan).toBeGreaterThanOrEqual(0);
+  expect(scan).toBeLessThan(steps.findIndex(step => step.run === 'npm run build'));
+  expect(steps[scan]!.if).toBeUndefined();
+  expect(steps[scan]!['continue-on-error'] ?? false).toBe(false);
 });
 
 it.each([

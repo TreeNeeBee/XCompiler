@@ -8,6 +8,7 @@ const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'
 const files = new Set(manifest.files);
 const nativeAttachments = new Set([
   'README.md', 'LICENSE', 'NOTICE', 'config.example.yaml', '.env.example', 'docs/agent_skills.md',
+  'docs/assets/iterative-v-model-pipeline.svg',
 ]);
 const sharedResourceRoots = new Set(['rules', 'debug-wiki', 'skills']);
 

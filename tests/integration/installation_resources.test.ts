@@ -163,6 +163,8 @@ main().catch((error) => { console.error(error); process.exitCode = 1; });
 });
 
 describe('compiler rule release attachments', () => {
+  const readmeDiagram = 'docs/assets/iterative-v-model-pipeline.svg';
+
   it('includes every released compiler Rule source in the npm package file list', async () => {
     const temporaryRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-npm-resources-'));
     try {
@@ -227,8 +229,9 @@ describe('compiler rule release attachments', () => {
     await fs.mkdir(tools);
     await fs.mkdir(pkgDirectory, { recursive: true });
     await fs.cp(path.join(repositoryRoot, 'rules'), path.join(temporaryRoot, 'rules'), { recursive: true });
-    await fs.mkdir(path.join(temporaryRoot, 'docs'));
+    await fs.mkdir(path.join(temporaryRoot, path.dirname(readmeDiagram)), { recursive: true });
     await fs.writeFile(path.join(temporaryRoot, 'docs', 'agent_skills.md'), 'Fixture skill documentation');
+    await fs.copyFile(path.join(repositoryRoot, readmeDiagram), path.join(temporaryRoot, readmeDiagram));
     for (const name of ['README.md', 'LICENSE', 'NOTICE', 'config.example.yaml', '.env.example']) {
       await fs.writeFile(path.join(temporaryRoot, name), 'Fixture attachment');
     }
@@ -301,6 +304,10 @@ PROGRAM
       const output = path.join(temporaryRoot, 'dist', 'pkg');
       const archive = path.join(output, 'xcompiler-linux-x64.tar.gz');
       const checksums = path.join(output, 'SHA256SUMS');
+      const { stdout: archivedDiagram } = await execute('tar', [
+        '-xOzf', archive, `xcompiler-linux-x64/${readmeDiagram}`,
+      ], { encoding: 'buffer', timeout: 10_000 });
+      expect(archivedDiagram).toEqual(await fs.readFile(path.join(repositoryRoot, readmeDiagram)));
       const originalArchive = await fs.readFile(archive);
       const originalChecksums = await fs.readFile(checksums, 'utf8');
 

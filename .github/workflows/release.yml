@@ -63,6 +63,9 @@ jobs:
       - name: Audit production dependencies
         run: npm audit --omit=dev
 
+      - name: License Scan
+        run: npm run license:scan
+
       - name: Build npm package
         run: npm run build
 

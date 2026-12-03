@@ -38,6 +38,25 @@ npm ci
 
 ### 1.2 配置
 
+源码目录运行 `npm run dev -- config init` 可通过终端向导创建配置。安装 CLI 后，可直接使用
+`xcompiler config init` 和 `xcompiler config edit`。用 `-c <file>` 指定要编辑的配置文件。
+
+初始化时，向导会把第一个 Provider 加入所有内置模型池，Python 和 TypeScript 沙盒直接沿用
+模板的 `subprocess` 默认设置。通过 `config edit` 可以单独调整 Provider、模型池、语言和沙盒。
+编辑时，沙盒菜单中的 `Docker (unsupport)` 暂时不可选，已有 Docker 配置会显示「保留当前 Docker 配置」。
+
+向导的语言选项使用 ISO 639-1 两字母代码。`en` 对应英文，`zh` 对应中文。所选代码写入
+`config.yaml` 的 `locale` 字段。
+
+API Key 可引用已有环境变量，也可隐藏输入并保存到向导显示的本地 `.env`。终端录入时，向导将
+Provider 名转成大写并追加 `_API_KEY`。短横线转为下划线，数字开头则补一个前导下划线。
+例如 `my-provider` 对应 `MY_PROVIDER_API_KEY`。向导保存到 `.env` 时会在值外加引号，
+XCompiler 读取时会去掉包裹的引号。
+默认使用启动目录的 `.env`，即使 `-c` 指定了其他目录的配置文件。Git 工作区中的 `.env` 应被忽略且未被跟踪。
+保存前可查看变更摘要，保存后运行 `xcompiler doctor -c <file>` 检查指定配置。
+
+也可以手动复制模板并编辑。
+
 ```bash
 cp .env.example .env
 # 编辑 .env：
