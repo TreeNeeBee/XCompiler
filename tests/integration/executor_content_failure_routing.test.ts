@@ -637,6 +637,217 @@ describe('a legacy CR returning to its target Step', () => {
   });
 });
 
+describe('required outputs on a functional CR candidate', () => {
+  const guide = 'docs/operator-guide.md';
+  const summary = 'docs/acceptance-summary.md';
+  const existing = 'docs/delivery-notes.md';
+  const existingContent = '# Delivery notes\nKeep the accepted operating procedure.\n';
+  const guideContent = '# Operator guide\nStart the calculation via its CLI.\n';
+  const summaryContent = '# Acceptance summary\nThe accepted calculation case passes.\n';
+  const runBaseline = {
+    thoughts: 'Run the frozen acceptance case before recording its results.',
+    actions: [{ tool: 'run_tests', args: {} }], done: false,
+  };
+
+  it('commits newly delivered exact outputs on a rejected attempt and on its successful retry', async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-cr-candidate-')));
+    try {
+      const candidate = await setupFunctionalCandidate(root, [`./${guide}`, summary, existing], existingContent);
+      const { canonical, git, workspace, report, originalReport, baseline, ticketId, repository, runTests, send } = candidate;
+      const revisedReport = '# Functional report\nThe revised acceptance criteria were exercised.\n';
+      const { result: rejected } = await candidate.execute(runBaseline, {
+        thoughts: 'Update the acceptance report and start the remaining delivery.',
+        actions: [
+          { tool: 'write_file', args: { path: `${guide}/stray.txt`, content: 'This is outside the exact grant.\n' } },
+          { tool: 'write_file', args: { path: guide, content: guideContent } },
+          { tool: 'replace_in_file', args: { path: report, find: originalReport, replace: revisedReport, expectedCount: 1 } },
+          { tool: 'replace_in_file', args: { path: existing, find: existingContent, replace: summaryContent, expectedCount: 1 } },
+        ],
+        done: false,
+      });
+      expect(rejected.executor?.toolCalls, rejected.failureLog ?? rejected.reason).toEqual([
+        expect.objectContaining({ tool: 'run_tests', ok: true }),
+        expect.objectContaining({ tool: 'write_file', ok: false, code: 'write_denied' }),
+        expect.objectContaining({ tool: 'write_file', ok: true }),
+        expect.objectContaining({ tool: 'replace_in_file', ok: true }),
+        expect.objectContaining({ tool: 'replace_in_file', ok: false, code: 'write_denied' }),
+      ]);
+      expect(rejected, rejected.reason).toMatchObject({ ok: false, commit: expect.any(String) });
+      expect(rejected.reason).toContain(summary);
+      await expect(git.raw().show([`${rejected.commit}:${guide}`])).resolves.toBe(guideContent);
+      expect(await git.raw().show([`${rejected.commit}:${report}`])).toBe(revisedReport);
+      expect(await workspace.exists(summary)).toBe(false);
+
+      send.mockClear();
+      const { result: verified } = await candidate.execute(runBaseline, {
+        thoughts: 'Complete the remaining acceptance summary and leave the existing guide intact.',
+        actions: [{ tool: 'write_file', args: { path: summary, content: summaryContent } }],
+        done: false,
+      }, {
+        thoughts: 'Confirm the candidate covers the revised acceptance criteria.', actions: [], done: true,
+        changeRequestDisposition: { outcome: 'applied', reasonCategory: 'contract-applied',
+          rationale: 'The revised acceptance criteria are recorded and the functional case passed.',
+          inspectedArtifacts: [report, guide, summary], evidence: [report, summary] },
+        qualityAssessment: { completion: 1, upstreamAlignment: 1,
+          metrics: { endToEndPassRate: 1, functionalCoverage: 1, requirementCoverage: 1 },
+          tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 },
+          evidence: [report, guide, summary], gaps: [], blockedBy: [], unavailableMetrics: [] },
+      });
+      expect(verified, verified.reason).toMatchObject({ ok: true, commit: expect.any(String), changedFiles: [summary] });
+      const retryWrites = send.mock.calls[0]![0].payload.promptContext.ctx.allowedWrites;
+      expect(retryWrites).toEqual(expect.arrayContaining([report, summary]));
+      expect(retryWrites).not.toContain(guide);
+      expect(verified.executor?.toolCalls).toEqual([
+        expect.objectContaining({ tool: 'run_tests', ok: true }),
+        expect.objectContaining({ tool: 'write_file', ok: true }),
+      ]);
+      expect(runTests.mock.calls.map(([args]) => args)).toEqual([[baseline], [baseline]]);
+      expect(await git.raw().show([`${verified.commit}:${guide}`])).toBe(guideContent);
+      expect(await git.raw().show([`${verified.commit}:${summary}`])).toBe(summaryContent);
+      expect(await git.raw().show([`${verified.commit}:${existing}`])).toBe(existingContent);
+      expect(await repository.read(ticketId)).toMatchObject({ commits: expect.arrayContaining([
+        expect.objectContaining({ revision: rejected.commit, kind: 'attempt' }),
+        expect.objectContaining({ revision: verified.commit, kind: 'verified' }),
+      ]) });
+      expect(await canonical.exists(guide)).toBe(false);
+      expect(await canonical.exists(summary)).toBe(false);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('stops on an existing empty required output outside the CR delta without spending an attempt', async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-cr-preflight-')));
+    try {
+      const candidate = await setupFunctionalCandidate(root, [existing], '');
+      const { repository, projectId, ticketId, targetStep } = candidate;
+      const ticketIds = async () => (await repository.list({ objectType: 'ticket', projectId })).map(ticket => ticket.id).sort();
+      const initialTickets = await ticketIds();
+      const { result, work } = await candidate.execute();
+      expect(result, result.reason).toMatchObject({ ok: false, changedFiles: [], failure: {
+        code: 'required_output_not_writable', retryable: false, switchProvider: false,
+      } });
+      expect(result.failureLog).toContain(existing);
+      expect(candidate.openRequest).not.toHaveBeenCalled();
+      expect(candidate.chat).not.toHaveBeenCalled();
+      expect(candidate.runTests).not.toHaveBeenCalled();
+      expect(await candidate.workspace.readFile(existing)).toBe('');
+      expect((await candidate.git.raw().status()).isClean()).toBe(true);
+      expect(work.ticket.attempts).toBeGreaterThan(0);
+      expect(work.step.attempts).toBeGreaterThan(0);
+      await expect(candidate.process(work, result)).resolves.toMatchObject({ action: 'stop', stop: {
+        code: 'framework_execution_failed', ticketName: work.ticket.name, detail: expect.stringContaining(existing),
+      } });
+      expect(await ticketIds()).toEqual(initialTickets);
+      expect(await repository.read(ticketId)).toMatchObject({ state: 'pending', pendingReason: 'interrupted', attempts: work.ticket.attempts - 1 });
+      expect(await repository.read(targetStep.id)).toMatchObject({ state: 'pending', pendingReason: 'interrupted', attempts: work.step.attempts - 1 });
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('stops before generation when a missing output would be ignored by Git', async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-cr-ignored-output-')));
+    try {
+      const candidate = await setupFunctionalCandidate(root, [summary], existingContent, [summary]);
+      const { result } = await candidate.execute();
+      expect(result.failure).toMatchObject({ code: 'required_output_not_writable', details: { blocked: [
+        { path: summary, reason: expect.stringContaining('ignored') },
+      ] } });
+      expect(candidate.openRequest).not.toHaveBeenCalled();
+      expect(await candidate.workspace.exists(summary)).toBe(false);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  async function setupFunctionalCandidate(root: string, additionalOutputs: string[], deliveryNotes: string, ignored: string[] = []) {
+    const plan = samplePlan();
+    const source = plan.steps.find(step => step.phase === 'REQUIREMENT_ANALYSIS')!;
+    const target = plan.steps.find(step => step.phase === 'FUNCTIONAL_TEST')!;
+    target.tools = ['read_file', 'write_file', 'replace_in_file', 'run_tests'];
+    const report = phaseDocForIteration('FUNCTIONAL_TEST', 'P1')!;
+    const originalReport = '# Functional report\nExercise the original contract.\n';
+    const container = new ProjectContainer(path.join(root, 'project'));
+    const { workspace: canonical } = container.canonical();
+    if (ignored.length > 0) await canonical.writeFile('.gitignore', `${ignored.join('\n')}\n`);
+    for (const output of target.outputs) await canonical.writeFile(output, originalReport);
+    target.outputs.push(...additionalOutputs);
+    const baseline = source.outputs.find(file => file.endsWith('.py'))!;
+    await canonical.writeFile(existing, deliveryNotes);
+    await canonical.writeFile(testPlanDocForIteration('FUNCTIONAL_TEST', 'P1')!, '# Functional test plan\nValidate the CLI calculation.\n');
+    await canonical.writeFile('src/main.py', 'def calculate(value):\n    return value\n');
+    await canonical.writeFile(baseline, 'from src.main import calculate\n\ndef test_calculation():\n    assert calculate(1) == 1\n');
+    const canonicalGit = new GitService(canonical);
+    await canonicalGit.raw().init();
+    await canonicalGit.raw().addConfig('commit.gpgsign', 'false');
+    await canonicalGit.snapshot(target.id, 0, 'Accept the initial functional report');
+
+    const graph = materializeProjectGraph({ draft: plan, topic: 'Deliver a verified calculation.', projectName: 'cr-candidate' });
+    const repository = new DomainObjectRepository(container.state);
+    await repository.load();
+    await new ProjectGraphPersistenceService(repository).persistGraph(graph);
+    const phase = graph.phases[0]!;
+    const sourceStep = graph.steps.find(step => step.type === source.phase)!;
+    const targetStep = graph.steps.find(step => step.type === target.phase)!;
+    const registration = new TicketRegistrationService(repository);
+    const creator = await registration.discovererActorIdForStep(sourceStep.id);
+    const sourceStory = graph.tickets.find(ticket => ticket.type === 'story' && ticket.stepId === sourceStep.id)!;
+    const request = await new TicketWorkflow(repository).openChangeRequest({
+      changeKind: 'work-correction', creatorActorId: creator, sourceTicketIds: [sourceStory.id],
+      triggerStepId: sourceStep.id, sourceStepId: sourceStep.id, targetStepId: targetStep.id, propagationStepIds: [targetStep.id],
+      contractDelta: { summary: 'Apply the revised functional criteria.', before: [], after: ['The revised acceptance case passes.'], affectedArtifacts: [report] },
+      implementationPlan: ['Update the report and finish the functional delivery.'], verificationGate: ['The functional tests pass.'],
+    });
+    const controller = new ProjectController(repository);
+    const handle = container.ticket(request.id, 'functional-cr-candidate');
+    await fs.mkdir(path.dirname(handle.workspace.root), { recursive: true });
+    await canonicalGit.raw().raw(['worktree', 'add', '-b', handle.branch, handle.workspace.root]);
+    const git = new GitService(handle.workspace);
+
+    const configPath = path.join(root, 'config.yaml');
+    await fs.writeFile(configPath, YAML.stringify({ llm: {
+      providers: { local: { type: 'openai', api_key: '', model: 'fixture-model', context_window: 131072 } },
+      pools: Object.fromEntries(DEFAULT_MODEL_POOLS.map(role => [role, ['local']])), fallbacks: [],
+    }, agent: {} }));
+    const { config } = await loadConfigWithPath(configPath);
+    const audit = new AuditLogger({ root: container.root, stateRoot: container.state.root, command: 'cr-candidate' });
+    await audit.start();
+    const effects = vi.fn(async (): Promise<never> => { throw new Error('Unexpected sandbox action'); });
+    const runTests = vi.fn<Sandbox['runTests']>(async () => ({
+      exitCode: 0, stdout: '1 passed in 0.01s\n', stderr: '', timedOut: false, durationMs: 10,
+    }));
+    const sandbox: Sandbox = { kind: 'subprocess', build: async () => ({ rebuilt: false, reason: 'No dependency change.' }),
+      exec: effects, runProgram: effects, runTests, installDeps: effects };
+    const turns: object[] = [];
+    const chat = vi.fn(async () => JSON.stringify(turns.shift() ?? {
+      thoughts: 'The attempt ended without finishing the remaining output.', actions: [], done: false,
+    }));
+    const requestPort = fixtureExecutionRequest({ name: 'fixture-model', chat });
+    const send = vi.fn(requestPort.send);
+    const openRequest = vi.fn(() => ({ ...requestPort, send }));
+    const runner = new DomainAttemptRunner({ workspace: canonical, git: canonicalGit, sandbox,
+      resolveScope: async () => ({ kind: handle.kind, workspace: handle.workspace, git, sandbox }),
+      router: new LLMRouter(config, audit), audit, repository, plugins: new PluginHost(), maxDebugRoundsPerStep: 4,
+      requestPermission: async () => ({ approved: true }), executionRequests: openRequest,
+    }, plan.language);
+    await runner.initialize();
+    const execute = async (...responses: object[]) => {
+      turns.splice(0, turns.length, ...responses);
+      const work = await controller.start({ phase, step: targetStep, ticket: (await registration.routeAndAssign(request.id)).ticket });
+      const projection = projectExecutionPlan(plan, work.phase, graph.steps);
+      const result = await runner.run({ plan: projection.plan, executionStep: projection.byDomainStepId.get(targetStep.id)!,
+        domainStep: work.step, ticket: work.ticket, mode: 'change-request' });
+      return { result, work };
+    };
+    const processor = new AttemptResultProcessor({ repository, controller, tickets: registration, audit, onTransition: async () => {} });
+    const process = (work: Awaited<ReturnType<typeof execute>>['work'], result: AttemptResult) =>
+      processor.process({ phase: work.phase, work, steps: graph.steps, result });
+    return { canonical, workspace: handle.workspace, git, report, originalReport, baseline,
+      projectId: graph.project.id, ticketId: request.id, targetStep, repository, openRequest, send, chat, runTests, execute, process };
+  }
+});
+
 function samplePlan() {
   const specification: Array<{ phase: Phase; outputs: string[]; inputs?: string[] }> = [
     { phase: 'REQUIREMENT_ANALYSIS', outputs: [phaseDocForIteration('REQUIREMENT_ANALYSIS', 'P1')!,

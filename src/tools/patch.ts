@@ -2,7 +2,7 @@ import { writeWorkspaceFile } from './workspace_write.js';
 import { toolText } from './tool_text.js';
 import { promises as fs } from 'node:fs';
 import { deniedWrite, isAllowedWrite, type Tool } from './types.js';
-import { resolveWorkspacePath } from './path_guard.js';
+import { resolveWorkspacePath, type WorkspacePathResult } from './path_guard.js';
 import { suspiciousTextTruncationError } from './content_guard.js';
 
 /**
@@ -21,16 +21,20 @@ export const applyPatchTool: Tool<{ patch: string }, { changedFiles: string[] }>
   async run(args, ctx) {
     const fileDiffs = parseUnifiedDiff(args.patch);
     if (fileDiffs.length === 0) return { ok: false, error: toolText().applyPatch.noFileDiff, code: 'invalid_args' };
-    const changed: string[] = [];
+    const targets: Array<{ fd: FileDiff; resolved: WorkspacePathResult }> = [];
     for (const fd of fileDiffs) {
       const resolved = await resolveWorkspacePath(ctx.ws, fd.target, 'apply_patch', {
         forWrite: true,
         relativePathHints: ctx.allowedWrites,
       });
       if (!resolved.ok) return { ok: false, error: resolved.error, code: resolved.code };
-      if (!isAllowedWrite(resolved.rel, ctx.allowedWrites)) {
+      if (!isAllowedWrite(resolved.rel, ctx.allowedWrites, ctx.exactWritePaths)) {
         return deniedWrite('write', resolved.rel, ctx.allowedWrites);
       }
+      targets.push({ fd, resolved });
+    }
+    const changed: string[] = [];
+    for (const { fd, resolved } of targets) {
       const abs = resolved.abs;
       let original = '';
       try {

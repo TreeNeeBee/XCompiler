@@ -286,6 +286,12 @@ only authority that changes Ticket state.
   product defect for its owner.
 - Every Step has a delivery gate. A failed gate creates complete evidence and an appropriate
   corrective route; it is never converted into a silent pass.
+- A CR may complete a concrete required output of its target Step that is absent from the attempt
+  baseline. This authorizes only that file. Existing outputs and paths outside the target Step
+  retain their ordinary write restrictions. Before requesting model execution, Runtime checks that
+  the remaining known outputs have a writable destination. The same scope governs tool writes and
+  candidate commits. A write-scope conflict stops execution without spending a model retry or
+  creating a project defect.
 - Every delivery-gate finding carries a stable machine code. Findings with the same category, target,
   and code merge evidence; findings with different codes remain independent even when their rendered
   summaries happen to match.

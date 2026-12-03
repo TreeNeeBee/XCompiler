@@ -139,6 +139,7 @@ import {
 import { resolveCorrectionChainOrigin } from './correction_provenance.js';
 import { moveIntoRuntimeTemp, stepAttemptTempDir, workingChanges } from '../../workspace/runtime_temp.js';
 import { runtimeOwnedFile } from '../../domain/workspace/runtime_owned_file.js';
+import { preflightOutputWrites, type AttemptWriteScope } from './attempt_output_writes.js';
 
 export {
   prioritizeAttemptFailureEvidence,
@@ -188,6 +189,10 @@ export interface ExecutionScope {
   sandbox: Sandbox;
   /** Environment preparation failed before the model was invoked. */
   preparationError?: string;
+}
+
+interface AttemptExecutionScope extends ExecutionScope {
+  writeScope: AttemptWriteScope;
 }
 
 export interface AttemptRunnerOptions {
@@ -329,7 +334,10 @@ export class DomainAttemptRunner {
   }
 
   private async runAttempt(input: AttemptInput): Promise<AttemptResult> {
-    const scope = await this.options.resolveScope?.(input) ?? this.canonicalScope();
+    const scope: AttemptExecutionScope = {
+      ...(await this.options.resolveScope?.(input) ?? this.canonicalScope()),
+      writeScope: { allowedWrites: [], exactWritePaths: [] },
+    };
     // Every scope starts at a committed branch head. Use that head as the rollback point without
     // manufacturing an empty baseline commit on master for every attempted Step. Build-owned
     // product documents or environment preparation may be dirty before the first Step; those are
@@ -366,6 +374,28 @@ export class DomainAttemptRunner {
         true,
       );
       if (existingContractFailure) return existingContractFailure;
+      const { writeScope, blocked } = await this.prepareWrites(scope, input);
+      scope.writeScope = writeScope;
+      if (blocked.length > 0) {
+        const code = 'required_output_not_writable';
+        const message = `Required output paths for ${input.ticket.name} cannot be written before execution:\n` +
+          blocked.map(({ path, reason }) => `- ${path}: ${reason}`).join('\n');
+        await this.options.audit.event('note', message, {
+          messageId: 'domain.required_output_write_blocked',
+          code, baseline, blocked,
+          projectId: input.domainStep.projectId,
+          phaseId: input.domainStep.phaseId,
+          stepId: input.domainStep.id,
+          ticketId: input.ticket.id,
+        });
+        return {
+          ok: false, changedFiles: [], wikiEntryIds: [], testOutcomes: [],
+          failureKind: 'infrastructure', reason: message,
+          failureLog: message,
+          failure: { kind: 'infrastructure', category: 'internal', code, message, retryable: false,
+            switchProvider: false, details: { baseline, blocked } },
+        };
+      }
       if (isVerification(input.domainStep)) {
         const inspection = await this.testValidator(scope).inspect(input.plan, input.executionStep);
         verificationInspection = inspection;
@@ -681,6 +711,7 @@ export class DomainAttemptRunner {
         input.plan,
         input.executionStep,
       );
+      if (scope.writeScope.exactWritePaths.length > 0) await this.setAsideRunOutputs(scope, input);
       const status = await scope.git.raw().status();
       const changedFiles = status.files.map((file) => normalizeGitPath(file.path));
       const changes = status.files.map((file) => ({
@@ -868,7 +899,7 @@ export class DomainAttemptRunner {
     }
   }
 
-  private async buildEnvironment(scope: ExecutionScope, input: AttemptInput, attemptBaseline: string, debugSuggestions?: string) {
+  private async buildEnvironment(scope: AttemptExecutionScope, input: AttemptInput, attemptBaseline: string, debugSuggestions?: string) {
     const incremental = input.mode !== 'normal';
     const verificationScope = resolveAttemptVerificationScope(
       input.plan,
@@ -920,7 +951,7 @@ export class DomainAttemptRunner {
     const supplementalTestRoot = isVerification(input.domainStep)
       ? this.testValidator(scope).supplementalRoot(input.executionStep)
       : undefined;
-    const allowedWrites = input.mode === 'verification' ? [] : await this.attemptAllowedWrites(scope, input);
+    const allowedWrites = input.mode === 'verification' ? [] : scope.writeScope.allowedWrites;
     const earlierTestOwners = await this.earlierTestOwners(input);
     const inheritedTests = inheritedTestAssets(input.domainStep.type, earlierTestOwners, input.plan.language);
     const retryFeedback = await this.latestAttemptFailure(input);
@@ -960,6 +991,7 @@ export class DomainAttemptRunner {
       sandbox: scope.sandbox,
       audit: this.options.audit,
       allowedWrites,
+      exactWritePaths: scope.writeScope.exactWritePaths,
       stepId: input.domainStep.id,
       phase: input.domainStep.type,
       language: input.plan.language,
@@ -1183,7 +1215,7 @@ export class DomainAttemptRunner {
    * a command that artifact made impossible.
    */
   private async rejectInvalidProjectContract(
-    scope: ExecutionScope,
+    scope: AttemptExecutionScope,
     baseline: string,
     input: AttemptInput,
     executor?: ExecutorRunResult,
@@ -1307,6 +1339,16 @@ export class DomainAttemptRunner {
   }
 
   /** What this attempt may write: its own outputs, and a verifier's supplement and fixture roots. */
+  private async prepareWrites(scope: ExecutionScope, input: AttemptInput) {
+    const allowedWrites = await this.attemptAllowedWrites(scope, input);
+    if (input.mode === 'verification') return { writeScope: { allowedWrites, exactWritePaths: [] }, blocked: [] };
+    return preflightOutputWrites(
+      scope.workspace, input.plan, input.executionStep, allowedWrites,
+      input.mode === 'change-request' && input.ticket.type === 'change-request',
+      (file) => scope.git.isIgnored(file),
+    );
+  }
+
   private async attemptAllowedWrites(scope: ExecutionScope, input: AttemptInput): Promise<string[]> {
     const inherited = inheritedTestAssets(input.domainStep.type, await this.earlierTestOwners(input), input.plan.language);
     const baseWrites = input.mode !== 'normal'
@@ -1588,10 +1630,17 @@ export class DomainAttemptRunner {
    * so anything found there was produced by a run. A live functional-test Step committed the
    * workbook its CLI wrote, which a Phase gate then overwrote in the canonical working copy.
    */
-  private async setAsideRunOutputs(scope: ExecutionScope, input: AttemptInput): Promise<void> {
-    const allowed = await this.attemptAllowedWrites(scope, input);
-    const strays = (await workingChanges(scope.git.raw())).filter((change) =>
-      !isAllowedWrite(change.path, allowed) && !isRuntimeMaintained(change.path, input.plan.language));
+  private async setAsideRunOutputs(scope: AttemptExecutionScope, input: AttemptInput): Promise<void> {
+    const { allowedWrites, exactWritePaths } = scope.writeScope;
+    const strays = [];
+    for (const change of await workingChanges(scope.git.raw())) {
+      if (isRuntimeMaintained(change.path, input.plan.language)) continue;
+      if (!isAllowedWrite(change.path, allowedWrites, exactWritePaths) ||
+        (exactWritePaths.includes(change.path) &&
+          !(await fs.lstat(scope.workspace.abs(change.path)).then((entry) => entry.isFile(), () => false)))) {
+        strays.push(change);
+      }
+    }
     if (strays.length === 0) return;
     const tempDir = stepAttemptTempDir(input.domainStep.name, input.domainStep.attempts);
     const moved = await moveIntoRuntimeTemp(scope.workspace, scope.git.raw(), strays, tempDir);
@@ -1607,7 +1656,7 @@ export class DomainAttemptRunner {
   }
 
   private async recordTicketCommit(
-    scope: ExecutionScope,
+    scope: AttemptExecutionScope,
     input: AttemptInput,
     kind: TicketCommit['kind'],
     summary: string,
@@ -1646,7 +1695,7 @@ export class DomainAttemptRunner {
   }
 
   private async failAttempt(
-    scope: ExecutionScope,
+    scope: AttemptExecutionScope,
     baseline: string,
     input: AttemptInput,
     failure: Omit<AttemptResult, 'ok' | 'changedFiles' | 'wikiEntryIds' | 'testOutcomes' | 'gateFindings'> & {

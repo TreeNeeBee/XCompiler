@@ -27,21 +27,19 @@ export interface WorkingChange {
   path: string;
   /** Whether HEAD has this path, so its committed content can be put back. */
   tracked: boolean;
+  stagedAddition?: boolean;
 }
 
 /** Every path that differs from HEAD, untracked files one by one; ignored files are not listed. */
 export async function workingChanges(git: SimpleGit): Promise<WorkingChange[]> {
-  const raw = await git.raw(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  // Check the source and destination of a rename separately against the write scope.
+  const raw = await git.raw(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames']);
   const entries = raw.split('\0').filter(Boolean);
-  const changes: WorkingChange[] = [];
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index]!;
+  return entries.map((entry) => {
     const code = entry.slice(0, 2);
-    changes.push({ path: entry.slice(3), tracked: code !== '??' });
-    // A rename or copy is followed by its source path, which is not a change of its own here.
-    if (code.includes('R') || code.includes('C')) index += 1;
-  }
-  return changes;
+    const stagedAddition = code.startsWith('A');
+    return { path: entry.slice(3), tracked: code !== '??' && !stagedAddition, ...(stagedAddition ? { stagedAddition } : {}) };
+  });
 }
 
 /**
@@ -60,13 +58,14 @@ export async function moveIntoRuntimeTemp(
   for (const change of changes) {
     const source = ws.abs(change.path);
     const target = ws.abs(path.posix.join(tempDir, change.path));
-    const exists = await fs.stat(source).then((stat) => stat.isFile(), () => false);
-    if (exists) {
+    const entry = await fs.lstat(source).catch(() => undefined);
+    if (entry?.isFile() || entry?.isSymbolicLink()) {
       await fs.mkdir(path.dirname(target), { recursive: true });
-      if (change.tracked) await fs.copyFile(source, target);
+      if (change.tracked) await fs.cp(source, target, { verbatimSymlinks: true });
       else await fs.rename(source, target);
     }
-    if (change.tracked) await git.raw(['checkout', 'HEAD', '--', change.path]);
+    if (change.tracked) await git.raw(['--literal-pathspecs', 'checkout', 'HEAD', '--', change.path]);
+    if (change.stagedAddition) await git.raw(['--literal-pathspecs', 'reset', 'HEAD', '--', change.path]);
     moved.push(change.path);
   }
   return moved;

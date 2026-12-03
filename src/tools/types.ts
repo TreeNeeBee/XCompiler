@@ -93,6 +93,8 @@ export interface ToolContext {
   audit?: AuditLogger;
   /** 当前 Step 的 outputs 白名单（写操作必须落在白名单内）。 */
   allowedWrites: string[];
+  /** Entries in allowedWrites that grant only the named file, never its descendants. */
+  exactWritePaths?: readonly string[];
   /**
    * The shared project file tree, when Runtime has one.
    *
@@ -305,9 +307,10 @@ export class ToolRegistry {
  * Only decides *which* in-workspace path a Step may write; containment is enforced separately when
  * the path is resolved, so a pattern can never reach outside the workspace.
  */
-export function isAllowedWrite(rel: string, allowed: string[]): boolean {
+export function isAllowedWrite(rel: string, allowed: readonly string[], exactPaths: readonly string[] = []): boolean {
   const norm = normalizeRel(rel);
   return allowed.some((a) => {
+    if (exactPaths.includes(a)) return rel === a;
     const an = normalizeRel(a);
     if (norm === an) return true;
     if (isGlob(an)) return globToRegExp(an).test(norm);

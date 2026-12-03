@@ -48,6 +48,21 @@ describe('moving run outputs into the runtime temp directory', () => {
     // The temp directory is ignored, so the working copy is clean again.
     expect(await workingChanges(git.raw())).toEqual([]);
   });
+
+  it('keeps both sides of a staged rename visible to output-scope checks', async () => {
+    await git.raw().mv('artifacts/signals.xlsx', 'artifacts/renamed.xlsx');
+    const changes = await workingChanges(git.raw());
+    expect(changes).toEqual(expect.arrayContaining([
+      { path: 'artifacts/signals.xlsx', tracked: true },
+      { path: 'artifacts/renamed.xlsx', tracked: false, stagedAddition: true },
+    ]));
+
+    await moveIntoRuntimeTemp(workspace, git.raw(), changes, '.xc-tmp/gates/P1-delivery/now');
+
+    expect(await workspace.readFile('artifacts/signals.xlsx')).toBe('committed workbook');
+    expect(await workspace.readFile('.xc-tmp/gates/P1-delivery/now/artifacts/renamed.xlsx')).toBe('committed workbook');
+    expect(await workingChanges(git.raw())).toEqual([]);
+  });
 });
 
 describe('an attempt whose run wrote outside its scope', () => {

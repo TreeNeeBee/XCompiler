@@ -37,7 +37,7 @@ export const replaceInFileTool: Tool<
     // protect — no existence check can widen this.
     const owned = runtimeOwnedFile(resolved.rel, ctx.language);
     if (owned) return deniedRuntimeOwnedWrite('write', owned);
-    if (!isAllowedWrite(resolved.rel, ctx.allowedWrites)) {
+    if (!isAllowedWrite(resolved.rel, ctx.allowedWrites, ctx.exactWritePaths)) {
       return deniedWrite('write', resolved.rel, ctx.allowedWrites);
     }
     if (!args.find) return { ok: false, error: 'find must be non-empty' };

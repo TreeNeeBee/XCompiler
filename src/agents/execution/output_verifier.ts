@@ -6,7 +6,7 @@ import { isPathPattern, matchesPathPattern } from '../../tools/types.js';
 
 export interface OutputVerificationInput {
   step: Pick<Step, 'outputs'>;
-  ctx: Pick<ToolContext, 'ws'>;
+  ctx: Pick<ToolContext, 'ws' | 'exactWritePaths'>;
 }
 
 export async function verifyOutputs(
@@ -51,6 +51,8 @@ async function hasSubstantiveOutputContent(
   input: OutputVerificationInput,
   output: string,
 ): Promise<boolean> {
+  if (input.ctx.exactWritePaths?.includes(output.replace(/^\.\//u, '')) &&
+    !(await fs.lstat(input.ctx.ws.abs(output)).then((entry) => entry.isFile(), () => false))) return false;
   if (output.endsWith('/__init__.py') || output.endsWith('/.gitkeep')) return true;
   const stat = await fs.stat(input.ctx.ws.abs(output)).catch(() => undefined);
   if (!stat?.isFile() || stat.size === 0) return false;

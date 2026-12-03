@@ -94,6 +94,11 @@ export class GitService {
     return r.commit;
   }
 
+  async isIgnored(file: string): Promise<boolean> {
+    // The relative prefix keeps the literal filename from being interpreted as pathspec magic.
+    return (await this.git.raw(['check-ignore', '--no-index', '--', `./${file}`])).length > 0;
+  }
+
   private async prepareSnapshotIndex(): Promise<void> {
     await this.ensureRuntimeExcludes();
     await this.untrackRuntimeArtifacts();

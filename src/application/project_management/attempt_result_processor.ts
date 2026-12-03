@@ -215,7 +215,7 @@ export class AttemptResultProcessor {
       reason: result.reason,
       failureLog: result.failureLog,
     });
-    if (result.failure?.code === 'framework_execution_failed') {
+    if (result.failure?.code === 'framework_execution_failed' || result.failure?.code === 'required_output_not_writable') {
       const reason = result.failure.message;
       await this.options.controller.deferFrameworkExecutionFailure(work, reason);
       return stopFor({ code: 'framework_execution_failed', ticketName: work.ticket.name, detail: result.failureLog ?? reason });

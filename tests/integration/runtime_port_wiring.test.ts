@@ -12,6 +12,7 @@ import YAML from 'yaml';
 import { buildPlan } from '../../src/agents/planner.js';
 import { DomainAttemptRunner } from '../../src/application/execution/attempt_runner.js';
 import type { AttemptInput, ExecutionScope } from '../../src/application/execution/attempt_runner.js';
+import type { AttemptWriteScope } from '../../src/application/execution/attempt_output_writes.js';
 import { projectExecutionPlan } from '../../src/application/execution/execution_adapter.js';
 import type { StepExecutor } from '../../src/agents/executor.js';
 import type { Tool, ToolContext } from '../../src/tools/types.js';
@@ -695,11 +696,18 @@ describe('Runtime initializes the configured knowledge store', () => {
         await initialize.call(this);
         const internal = this as unknown as {
           canonicalScope(): ExecutionScope;
-          buildEnvironment(scope: ExecutionScope, input: AttemptInput): Promise<{ executor: StepExecutor; tools: Tool[]; context: ToolContext; hints: string[] }>;
+          prepareWrites(scope: ExecutionScope, input: AttemptInput): Promise<{
+            writeScope: AttemptWriteScope; blocked: Array<{ path: string; reason: string }>;
+          }>;
+          buildEnvironment(scope: ExecutionScope & { writeScope: AttemptWriteScope }, input: AttemptInput):
+            Promise<{ executor: StepExecutor; tools: Tool[]; context: ToolContext; hints: string[] }>;
         };
         // Keep Run composition and the production environment/request invocation real. The surrounding
         // lifecycle is stopped here because this test checks wiring, not Step delivery.
-        const environment = await internal.buildEnvironment(internal.canonicalScope(), attempt);
+        const scope = internal.canonicalScope();
+        const { writeScope, blocked } = await internal.prepareWrites(scope, attempt);
+        expect(blocked).toEqual([]);
+        const environment = await internal.buildEnvironment({ ...scope, writeScope }, attempt);
         const executed = await environment.executor.run({ step: attempt.executionStep, role: actualRole, work,
           tools: environment.tools, ctx: environment.context, skillHints: environment.hints, baselineTestExecution: 'defer',
           baselineTestExecutionReason: mode === 'debug' ? 'source-delivery' : 'initial-pre-code',

@@ -212,14 +212,17 @@ describe('attempt verification scope', () => {
         seen.push(args);
         return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 };
       } } as unknown as ExecutionScope['sandbox'];
-      const scope = { kind: 'ticket', workspace, sandbox } as ExecutionScope;
+      const scope = {
+        ...({ kind: 'ticket', workspace, sandbox } as ExecutionScope),
+        writeScope: { allowedWrites: [], exactWritePaths: [] },
+      };
       const runner = new DomainAttemptRunner(withFixtureExecutionRequests({
         workspace, sandbox, repository: singlePhaseRepository(), plugins: { size: 0 },
         router: { resolvePool: () => ({}), forPool: () => ({ name: 'fixture' }) },
         audit: { artifactPath: (file: string) => workspace.abs(file) },
       } as never), 'python');
       const internals = runner as unknown as {
-        buildEnvironment(scope: ExecutionScope, input: AttemptInput, baseline: string): Promise<{ context: ToolContext }>;
+        buildEnvironment(attemptScope: typeof scope, input: AttemptInput, baseline: string): Promise<{ context: ToolContext }>;
         contextSnippets(): Promise<[]>;
       };
       internals.contextSnippets = async () => [];
@@ -1058,6 +1061,7 @@ describe('manifest delivery', () => {
       ...input.ticket,
       type: 'enhancement',
       targetStepId: input.domainStep.id,
+      affectedArtifacts: ['package.json'],
     } as Ticket;
 
     await runner.run(input);

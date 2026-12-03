@@ -153,7 +153,7 @@ export const writeFileTool: Tool<{ path: string; content: string }, WriteFileDat
     if (owned && !runtimeOwnedAllows(owned, 'write', await ctx.ws.exists(resolved.rel))) {
       return deniedRuntimeOwnedWrite('write', owned);
     }
-    if (!owned && !isAllowedWrite(resolved.rel, ctx.allowedWrites)) {
+    if (!owned && !isAllowedWrite(resolved.rel, ctx.allowedWrites, ctx.exactWritePaths)) {
       return deniedWrite('write', resolved.rel, ctx.allowedWrites);
     }
     const size = Buffer.byteLength(args.content);
@@ -252,7 +252,7 @@ export const appendFileTool: Tool<{ path: string; content: string }, { path: str
     // Append-owned paths are reachable without being in the allowlist: no plan declares conftest.py,
     // and requiring both the grant and the declaration is how the permission drifted from the
     // instruction the first time.
-    if (!owned && !isAllowedWrite(resolved.rel, ctx.allowedWrites)) {
+    if (!owned && !isAllowedWrite(resolved.rel, ctx.allowedWrites, ctx.exactWritePaths)) {
       return deniedWrite('append', resolved.rel, ctx.allowedWrites);
     }
     const size = Buffer.byteLength(args.content);

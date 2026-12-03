@@ -83,7 +83,7 @@ export const httpFetchTool: Tool<HttpFetchArgs, HttpFetchData> = {
       if (!resolved.ok) return { ok: false, error: resolved.error, code: resolved.code };
       saveAsAbs = resolved.abs;
       const { isAllowedWrite } = await import('./types.js');
-      if (!isAllowedWrite(resolved.rel, ctx.allowedWrites)) {
+      if (!isAllowedWrite(resolved.rel, ctx.allowedWrites, ctx.exactWritePaths)) {
         return {
           ok: false,
           error: `http_fetch: saveAs "${resolved.rel}" is not in allowedWrites=[${ctx.allowedWrites.join(', ')}]`,
