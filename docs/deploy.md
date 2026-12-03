@@ -46,7 +46,7 @@ cp .env.example .env
 #   OPENROUTER_MODEL=qwen/qwen3-coder:free
 
 cp config.example.yaml config.yaml
-# 关键字段（详见 README.md 与 docs/openrouter.md）：
+# 关键字段（详见 config.example.yaml 与 docs/openrouter.md）
 #   llm.providers.<name>.type: openai | ollama
 #   llm.pools.{management|planning|design|coding|testing}: provider 名数组
 #   llm.fallbacks: 角色默认池共用的可选 provider 名数组
@@ -398,3 +398,71 @@ docker rmi xcompiler:latest
     ├── src/
     └── tests/
 ```
+
+## 5. 项目恢复与高级命令
+
+运行中断后，执行 `xcompiler load <name.xc>` 恢复已保存的项目。也可以使用
+`xcompiler run <phasePlan.json>` 继续执行当前 Phase。先查看 `.xcompiler/audit/summary.md`，
+再打开对应的审计行和票据版本确认卡点。
+
+### 提交当前 Phase 的契约变更
+
+以 `change.yaml` 为例，目标可以是 `requirement-analysis`、`high-level-design`、
+`detailed-design` 或 `code`。涉及的文件应归目标 Step 或后续 Step 所有，也可以是它们继承的测试。
+
+```yaml
+id: failed-file-discards-warnings
+target: high-level-design
+summary: A file that fails to parse contributes no warnings.
+expected: A failed file yields an error row and nothing else.
+evidence:
+  - Two appendices disagree about what a failed file leaves behind.
+affectedArtifacts:
+  - docs/iterations/P2/02-high-level-design.md
+  - src/main.py
+```
+
+```bash
+xcompiler run --change-request change.yaml --dry-run
+xcompiler run --change-request change.yaml
+```
+
+该命令面向进行中的 Phase。同一 ID 和内容重复提交会复用原 CR，同一 ID 对应不同内容会被拒绝。
+后续 Step 根据传导决定处理各自的受影响文件，最终仍由 Phase 门禁验收。
+
+### 恢复 CR 传导或诊断
+
+| 命令 | 使用条件 |
+| --- | --- |
+| `xcompiler run --retry-cr-review <request-id>` | 已关闭 CR 的待处理传导判断有确证的终止性模型失败。使用审计里的逻辑请求 ID |
+| `xcompiler run --recheck-cr-diagnosis <review-id>` | 当前 Phase 有待补证据的首轮驳回诊断。使用 `problemReviews` 中的复核 ID，由原验证者在同一候选上复核一次 |
+| `xcompiler run --retry-cr-diagnosis <request-id>` | 当前诊断轮已记录终止性服务失败，且没有响应候选。使用审计里的逻辑请求 ID |
+
+普通 `run` 会恢复已保存的请求身份，适合继续中断的处理。显式重试只为经过确证的失败发起一次后续请求。
+诊断复核保留原裁决，现有两轮限制仍适用。复核通过后，修复和关票按原验证流程进行。
+
+### 修订 Phase 检查参数
+
+```bash
+xcompiler run --phase-gate-correction correction.json --dry-run
+xcompiler run --phase-gate-correction correction.json
+```
+
+| JSON 字段 | 填写内容 |
+| --- | --- |
+| `phaseId`、`expectedPhaseRevision`、`expectedGateDigest` | 当前 Phase ID、整数版本号和以 `sha256:` 开头的门禁摘要 |
+| `failedAssessmentId`、`candidateRevision`、`findingCode`、`scenarioName` | 失败评估 ID、候选的完整 Git 提交、问题代码和场景名 |
+| `inspectionIndex`、`argumentIndex`、`artifactPath` | 从零开始的检查命令序号、`args` 中选项值的下标和工程相对产物路径 |
+| `previousValue`、`replacementValue`、`reason` | 原值、建议替换值和修订理由，均为字符串 |
+
+执行时会在冻结的候选提交上复现原失败，对同一产物运行原检查和修订检查，并按既有业务预期裁决。
+回放需匹配记录的产物、其他文件参数和输入的摘要。历史评估缺少产物摘要时，先重跑原门禁，再引用新评估。
+修订生效后，交付仍需通过完整 Phase 门禁。
+
+### 其他操作入口
+
+- `xcompiler ls` 或 `xcompiler show <stepId>` 查看进度和近期审计记录。
+- `xcompiler fixtures --help` 查看外部依赖的录制、检查和刷新命令。
+- `xcompiler rule --help` 查看规则检查和本地覆盖管理命令。
+- `xcompiler run --debug-wiki-path <dir>` 复用共享 Debug Wiki。
+- 模型池与路由设置见 [OpenRouter 指南](openrouter.md)，其余选项见 [配置模板](../config.example.yaml)。
