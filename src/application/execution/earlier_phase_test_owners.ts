@@ -1,15 +1,6 @@
 import type { ObjectId } from '../../domain/identity/object_id.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
-import { pythonInspectorPaths, type TestAssetOwnerStep } from '../../domain/quality/test_assets.js';
-import type { Phase } from '../../domain/phases/phase.js';
-import type { Step } from '../../domain/steps/step.js';
-
-/** In the durable graph the architecture module test paths are carried by both design and module verification. */
-export function materializedInspectorPaths(phase: Phase, steps: readonly Step[]): Set<string> {
-  const design = steps.find(step => step.type === 'HIGH_LEVEL_DESIGN');
-  const verifier = steps.find(step => step.type === 'MODULE_TEST');
-  return pythonInspectorPaths(phase.deliveryGate, design?.outputs.filter(file => verifier?.inputs.includes(file)));
-}
+import { testAssetContext, type TestAssetOwnerStep } from '../../domain/quality/test_assets.js';
 
 /**
  * The Steps of every Phase before `phaseId` in its Project, as test owners: which iteration each
@@ -35,9 +26,9 @@ export async function earlierPhaseTestOwners(
       if (step.objectType !== 'step') throw new Error(`Object ${stepId} is not a Step`);
       return step;
     }));
-    const inspectors = materializedInspectorPaths(earlier, steps);
+    const testAssets = testAssetContext(earlier.deliveryGate, earlier.moduleTestPaths);
     for (const step of steps) {
-      owners.push({ iteration: earlier.name, phase: step.type, outputs: step.outputs, inspectors });
+      owners.push({ iteration: earlier.name, phase: step.type, outputs: step.outputs, testAssets });
     }
   }
   return owners;

@@ -253,6 +253,8 @@ export interface ExecutorRunResult {
   diagnosisResponse?: ExecutionResponseIdentity;
   /** Structured completion/alignment/coverage evidence evaluated by the Runtime quality gate. */
   qualityAssessment?: StageQualityAssessment;
+  /** Executed frozen gate whose failure the final, post-tool assessment diagnosed. */
+  diagnosedTestCallId?: string;
   error?: string;
   /** Producer-owned failure identity; presentation text must not choose defect routing. */
   failure?: AttemptFailure;
@@ -392,6 +394,7 @@ export class StepExecutor {
     // run_program succeeded. Keep the executable baseline generation independent.
     let baselineTestVerifiedMutationGeneration = -1;
     let successfulTestRequest: { generation: number; args: string; callId: string; result: ToolResult } | undefined;
+    let failedGate: { callId: string; key: string; reason: string } | undefined;
     let actualRounds = 0;
     let consecutiveReadOnlyRounds = 0;
     let consecutiveNoProgressRounds = 0;
@@ -1208,6 +1211,12 @@ export class StepExecutor {
         await syncSandboxIfManifestWritten(a, r, inp.ctx);
         updateUnresolvedToolFailures(unresolvedToolFailures, a, r, advisoryFailureTools, advisoryFailureRules);
         const successfulMutation = didPerformSuccessfulMutation(a, r);
+        if (successfulMutation || a.tool === 'run_tests') {
+          const scope = ranSelectorsKey(a, r);
+          failedGate = scope?.selectors.length && !r.ok && !r.code && isPlainRecord(r.data) &&
+            r.data.exitCode === 1 && r.data.timedOut === false
+            ? { callId, key: scope.key, reason: r.error ?? r.summary ?? 'Test gate failed.' } : undefined;
+        }
         // Only now: a basis covers a change that happened, never a write refused or denied on the way.
         // Every write of a judged group has to run for the group to count, including one that found
         // the file already as wanted; the gate registers only once all of them have.
@@ -1468,7 +1477,22 @@ export class StepExecutor {
       const unsupportedValidationDefect = validationDefect && !supportedValidationDefect
         ? validationDefect
         : undefined;
-      if (supportedValidationDefect) {
+      // A malformed assessment is not an absent one: name what is wrong with it, not every field.
+      const qualityAssessmentMissing = !qualityAssessment && qualityAssessmentShapeProblems.length > 0
+        ? qualityAssessmentShapeProblems
+        : missingQualityAssessmentFields(
+          inp.step,
+          qualityAssessment,
+          qualityAssessmentRound > lastToolActionRound,
+          { baselineExecutionDeferred: inp.baselineTestExecution === 'defer' },
+        );
+      // Only a final post-tool diagnosis of this candidate can accompany the failed gate to PM.
+      const diagnosedGate = failedGate && turn.done && actions.length === 0 && actorRequestedNoActions &&
+        qualityAssessmentRound === round && qualityAssessmentRound > lastToolActionRound &&
+        qualityAssessmentMissing.length === 0 && qualityAssessment?.findings?.length && verify.ok &&
+        (V_MODEL_TEST_PHASES as readonly string[]).includes(inp.step.phase) &&
+        unresolvedToolFailures.size === 1 && unresolvedToolFailures.has(failedGate.key) ? failedGate : undefined;
+      if (supportedValidationDefect || diagnosedGate) {
         const metrics = computeMetrics({
           rounds: actualRounds,
           parseFailures,
@@ -1487,6 +1511,7 @@ export class StepExecutor {
             phase: inp.step.phase,
             round,
             validationDefect,
+            ...(diagnosedGate ? { diagnosedTestCallId: diagnosedGate.callId, findings: qualityAssessment?.findings } : {}),
           },
         );
         return {
@@ -1495,11 +1520,11 @@ export class StepExecutor {
           toolCalls: calls,
           finalThought,
           bugResolutionPlan,
-          changeRequestDisposition: contradictedChangeRequest?.disposition,
+          changeRequestDisposition: contradictedChangeRequest?.disposition ?? (diagnosedGate ? disposition : undefined),
           diagnosisResponse,
-          validationDefect,
-          validationDefectSource: 'role-asserted',
-          error: `validation defect reported: ${validationDefect}`,
+          ...(supportedValidationDefect ? { validationDefect, validationDefectSource: 'role-asserted' as const } : {}),
+          ...(diagnosedGate ? { diagnosedTestCallId: diagnosedGate.callId, qualityAssessment } : {}),
+          error: diagnosedGate?.reason ?? `validation defect reported: ${validationDefect}`,
           metrics,
         };
       }
@@ -1527,15 +1552,6 @@ export class StepExecutor {
         verify.ok &&
         isDeclarativeOutputPhase(inp.step.phase) &&
         turnResults.some((result) => result.ok && isOutputMutationTool(result.tool));
-      // A malformed assessment is not an absent one: name what is wrong with it, not every field.
-      const qualityAssessmentMissing = !qualityAssessment && qualityAssessmentShapeProblems.length > 0
-        ? qualityAssessmentShapeProblems
-        : missingQualityAssessmentFields(
-          inp.step,
-          qualityAssessment,
-          qualityAssessmentRound > lastToolActionRound,
-          { baselineExecutionDeferred: inp.baselineTestExecution === 'defer' },
-        );
       const invalidCompletionRound =
         turn.done === true &&
         actions.length === 0 &&

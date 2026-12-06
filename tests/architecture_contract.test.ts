@@ -356,6 +356,21 @@ describe('V-model architecture contract', () => {
     expect(markdown).toContain('M006 export');
   });
 
+  it('rejects setup or fixture code declared as a module contract case', () => {
+    const plan = complexPlan();
+    const module = plan.architectureModules![0]!;
+    const setup = 'tests/setup/test_config.py';
+    const fixture = 'tests/fixtures/test_sample.py';
+    module.testPaths.push(setup, fixture);
+
+    const errors = lintPlan(plan).filter((issue) => issue.level === 'error');
+    for (const path of [setup, fixture]) {
+      expect(errors).toContainEqual(expect.objectContaining({
+        message: expect.stringContaining(`testPath must be an executable target-language case under tests/: ${path}`),
+      }));
+    }
+  });
+
   it('accepts cohesive modules without enforcing the heuristic module-count estimate', () => {
     const plan = complexPlan();
     const demand = analyzeArchitectureDemand(plan, plan.language);

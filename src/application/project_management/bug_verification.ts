@@ -125,6 +125,11 @@ export function partitionBugReplayFailure(
   const repeated: string[] = [];
   const independent: string[] = [];
   const passedOriginal: string[] = [];
+  // A finding's category/code identify its diagnosis. Reporter replay observes the test runner's
+  // verdict. A recorded diagnosed receipt lets that verdict speak for the same exact case.
+  const matchesRecordedFailure = bug.failure.category === failure.category && bug.failure.code === failure.code;
+  const replaysDiagnosedGate = bug.bugKind === 'quality-gate' && typeof bug.failure.details?.diagnosedTestCallId === 'string' &&
+    failure.category === 'test' && failure.code === 'test_command_failed';
   for (const [selector, verdict] of verdicts) {
     if (!hasExecutableTestPath(selector)) continue;
     if (verdict === 'passed') {
@@ -132,7 +137,8 @@ export function partitionBugReplayFailure(
     } else if (!coversOriginal(selector)) {
       independent.push(selector);
     } else {
-      if (bug.failure.category !== failure.category || bug.failure.code !== failure.code) return undefined;
+      if (!matchesRecordedFailure && !(replaysDiagnosedGate && required.includes(selector) &&
+        testSelectorPath(selector) !== selector)) return undefined;
       repeated.push(selector);
     }
   }

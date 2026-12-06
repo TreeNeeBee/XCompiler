@@ -254,6 +254,7 @@ export function compilePhaseMaterialization(input: {
       draftPhase.id,
       draftPhase.verificationGate?.checks ?? [],
     ),
+    moduleTestPaths: input.draft.architectureModules?.flatMap(module => module.testPaths),
     stepIds: compiled.steps.map((step) => step.id),
   });
   const phasePlan = PhasePlanSchema.parse({
@@ -403,6 +404,9 @@ export function compileProjectGraph(input: CompileProjectGraphInput, bindings: P
         draftPhase.id,
         draftPhase.verificationGate?.checks ?? [],
       ),
+      moduleTestPaths: draftPhase.id === activeDraftPhase.id
+        ? input.draft.architectureModules?.flatMap(module => module.testPaths)
+        : undefined,
     });
   });
 

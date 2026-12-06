@@ -111,6 +111,27 @@ describe('domain plan compiler', () => {
     expect(graph.tickets.some((ticket) => ['feature', 'sub-task'].includes(ticket.type))).toBe(false);
   });
 
+  it('materializes declared module case paths without assigning them to planned Phases', () => {
+    const draft = samplePlan();
+    const testPaths = ['tests/modules/report.behavior.ts'];
+    draft.architectureModules = [{
+      id: 'M001',
+      name: 'Report',
+      responsibility: 'Build the user-facing report.',
+      sourcePaths: ['src/main.ts'],
+      testPaths,
+      dependencies: [],
+    }];
+    const graph = materializeProjectGraph({
+      draft,
+      topic: 'Build a TypeScript reporting application.',
+      projectName: 'report',
+    });
+
+    expect(graph.phases.find(phase => phase.name === 'P1')?.moduleTestPaths).toEqual(testPaths);
+    expect(graph.phases.find(phase => phase.name === 'P2')?.moduleTestPaths).toBeUndefined();
+  });
+
   // From a live run: three Tickets in one Phase were all named `P1-S004-T01S`, because a subtask was
   // numbered within its own parent but named after the Step. Names are the identity every log line,
   // audit entry, and evidence bundle shows.

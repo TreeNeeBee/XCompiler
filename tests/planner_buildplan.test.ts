@@ -30,20 +30,27 @@ describe('buildPlan — Step id 规整', () => {
   it('preserves ownership of a scenario inspection script while assigning executable cases to the paired source', () => {
     const inspector = 'tests/tools/read_artifact.py';
     const testFile = 'tests/acceptance_cases.py';
+    const helper = 'tests/helpers/read_report.py';
     const gate = phaseDeliveryGate('P1');
     gate.scenarios = [{ name: 'Inspect report', description: 'Read report rows', operation: 'read',
-      environment: 'controlled', expected: 'The report has rows', inspect: [{ command: 'python', args: [inspector] }] }];
+      environment: 'controlled', expected: 'The report has rows',
+      inspect: [{ command: 'python', args: [inspector] }, { command: 'pytest', args: [`${testFile}::test_report`] }] }];
     const plan = buildPlan({ requirementDigest: 'Render a report', globalPrompt: 'Render',
       dependencies: [], implementationPhases: [{ id: 'P1', status: 'current', title: 'Core', objective: 'Render',
         scope: ['report'], deliverables: ['report'], dependsOn: [], deliveryGate: gate }],
       steps: [baseStep({}), baseStep({ id: 'S008', phase: 'FUNCTIONAL_TEST', dependsOn: ['S001'],
-        outputs: [testFile, inspector] })] });
+        outputs: [testFile, inspector, helper] })] });
     const source = plan.steps.find(step => step.phase === 'REQUIREMENT_ANALYSIS')!;
     const verifier = plan.steps.find(step => step.phase === 'FUNCTIONAL_TEST')!;
     expect(source.outputs).toContain(testFile);
     expect(source.outputs).not.toContain(inspector);
     expect(verifier.outputs).toContain(inspector);
+    expect(source.outputs).toContain(helper);
+    expect(verifier.outputs).not.toContain(helper);
+    expect(verifier.inputs).toContain(helper);
     expect(verifier.inputs).toContain(testFile);
+    expect(verifier.systemPrompt).toContain(testFile);
+    expect(verifier.systemPrompt).not.toContain(helper);
     expect(lintPlan(plan).filter(issue => issue.message.includes(inspector))).toEqual([]);
 
     verifier.outputs = verifier.outputs.filter(file => file !== inspector);

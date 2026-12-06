@@ -27,13 +27,15 @@ import {
 } from '../context/context_assembler.js';
 import {
   buildDownstreamContextSnippet,
+  changedTestSupportPaths,
   computeIncrementalAllowedWrites,
   computeStepAllowedWrites,
   stepContextChars,
 } from './execution_context.js';
 import { earlierPhaseTestOwners } from './earlier_phase_test_owners.js';
 import {
-  contractBasisDocuments, inheritedTestAssets, isExecutableTestPath, requiresContractBasisJudgement,
+  contractBasisDocuments, developmentBaselineTestAssetPaths, inheritedBaselineTestAssets, inheritedTestAssets,
+  planTestAssetContext, requiresContractBasisJudgement,
   type TestAssetOwnerStep,
 } from '../../domain/quality/test_assets.js';
 import type { Phase } from '../../domain/phases/phase.js';
@@ -96,6 +98,7 @@ import {
   type ToolRegistry,
 } from '../../tools/index.js';
 import type { Workspace } from '../../workspace/workspace.js';
+import { discoverSupplementalTestPaths } from '../../workspace/test_assets.js';
 import type { GitService } from '../../workspace/git.js';
 import { isCancellationError } from '../../util/cancellation.js';
 import { AuditPersistenceError } from '../../audit/errors.js';
@@ -600,6 +603,7 @@ export class DomainAttemptRunner {
       if (!result.success) {
         const failedTests = unresolvedTestFailures(result.toolCalls);
         const lastTestFailure = failedTests.at(-1);
+        const diagnosedGate = result.diagnosedTestCallId && failedTests.find(call => call.callId === result.diagnosedTestCallId);
         const failure = lastTestFailure
           ? {
               kind: 'execution' as const,
@@ -608,7 +612,8 @@ export class DomainAttemptRunner {
               message: lastTestFailure.error ?? lastTestFailure.summary ?? result.error ?? 'Test command failed.',
               retryable: true,
               switchProvider: false,
-              details: { testFailures: failedTests, ...(result.failure ? { executorFailure: result.failure } : {}) },
+              details: { testFailures: failedTests, ...(diagnosedGate ? { diagnosedTestCallId: diagnosedGate.callId } : {}),
+                ...(result.failure ? { executorFailure: result.failure } : {}) },
             }
           : result.failure ?? classifyFailure(result.error);
         const failureKind = failure.kind;
@@ -636,6 +641,7 @@ export class DomainAttemptRunner {
           failureKind,
           failure,
           executor: result,
+          gateFindings: diagnosedGate ? result.qualityAssessment?.findings : undefined,
           changeRequestDisposition: result.changeRequestDisposition,
           dependencyRequest: dependencyRequestFrom(result.toolCalls),
           wikiEntryIds: wikiMatches.map((match) => match.entry.id),
@@ -1007,6 +1013,7 @@ export class DomainAttemptRunner {
       captureBugVerificationCases: input.ticket.type === 'bug' &&
         input.ticket.verificationContract.verificationStepId === input.domainStep.id,
       supplementalTestRoot,
+      testAssetContext: planTestAssetContext(input.plan),
       inheritedTestAssets: inheritedTests,
       inheritedGateTests: this.inheritedGateTests(scope, input, earlierTestOwners, attemptBaseline),
       contractBasisDocuments: inheritedTests.length > 0 ? contractBasisDocuments(input.domainStep.type, input.plan.phaseId) : undefined,
@@ -1370,9 +1377,8 @@ export class DomainAttemptRunner {
   /**
    * The earlier Phases' tests the gate runs, resolved when run_tests runs. A test Step runs its level
    * complete — the source level's earlier baselines and its own earlier supplements; a development
-   * Step runs, beside its own baselines, the inherited tests it has changed in this attempt and those
-   * the Bug it repairs names. Without the latter its gate passes while the Bug stands, and a live
-   * Step took that pass as the repair.
+   * Step runs changed inherited cases, suites affected by support changes, and inherited cases the
+   * Bug it repairs names. A support file belongs to the suite but is never selected as a case.
    */
   private inheritedGateTests(
     scope: ExecutionScope,
@@ -1385,18 +1391,28 @@ export class DomainAttemptRunner {
     const existing = async (paths: readonly string[]) =>
       (await Promise.all(paths.map(async (file) => (await scope.workspace.exists(file) ? [file] : [])))).flat();
     if (isVerification(input.domainStep)) {
-      const level = [
-        ...inheritedTestAssets(VERIFICATION_TO_SOURCE_STEP[type as VerificationStepType], earlier, language),
-        ...inheritedTestAssets(type, earlier, language),
-      ];
-      return () => existing(level);
+      const baselines = inheritedBaselineTestAssets(VERIFICATION_TO_SOURCE_STEP[type as VerificationStepType], earlier, language);
+      const supplementRoots = inheritedTestAssets(type, earlier, language);
+      return async () => {
+        const supplements = await Promise.all(supplementRoots.map(root => discoverSupplementalTestPaths(scope.workspace, root, language)));
+        return [...await existing(baselines), ...supplements.flat()];
+      };
     }
-    const owned = inheritedTestAssets(type, earlier, language);
+    const baselineCases = new Set(inheritedBaselineTestAssets(type, earlier, language));
+    const owners = earlier.filter(owner => owner.phase === type);
     const reported = input.ticket.type === 'bug'
       ? input.ticket.verificationContract.testSelectors.map(testSelectorPath)
       : [];
-    return async () => existing([...new Set([...reported, ...await this.ticketChangedFiles(scope, input, attemptBaseline)])]
-      .filter((file) => isAllowedWrite(file, owned) && isExecutableTestPath(file, language)));
+    return async () => {
+      const changed = await this.ticketChangedFiles(scope, input, attemptBaseline);
+      const cases = new Set([...reported, ...changed].filter(file => baselineCases.has(file)));
+      for (const owner of owners) {
+        if (changedTestSupportPaths(owner, changed, language, owner.testAssets).length > 0) {
+          developmentBaselineTestAssetPaths(owner, language, owner.testAssets).forEach(file => cases.add(file));
+        }
+      }
+      return existing([...cases]);
+    };
   }
 
   /**
@@ -1788,6 +1804,7 @@ export class DomainAttemptRunner {
         failureLog: failure.failureLog,
         failureCategory: brief.category,
         structuredFailure: classified,
+        ...(failure.gateFindings?.length ? { gateFindings: failure.gateFindings } : {}),
         changeRequestDisposition: failure.changeRequestDisposition,
         diagnosisRevision,
         testOutcomes,
@@ -1874,6 +1891,8 @@ function isVerification(step: Step): boolean {
 export function renderExecutorFailure(result: ExecutorRunResult): string {
   return [
     result.error ?? 'Executor failed.',
+    ...(result.diagnosedTestCallId ? (result.qualityAssessment?.findings ?? []).map(finding =>
+      `[${finding.code}] ${finding.target}: ${finding.summary} (${finding.affectedArtifacts.join(', ')})`) : []),
     // Tool errors name the category (for example `npm test exit=1`); their summaries carry the
     // bounded stderr/stdout evidence. Persisting the shorter error first discarded failed test names,
     // assertions, and stacks before the Bug Ticket was created.

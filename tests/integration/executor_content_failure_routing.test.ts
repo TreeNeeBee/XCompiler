@@ -29,6 +29,7 @@ import { TicketSchema } from '../../src/domain/tickets/ticket.js';
 import { type Phase } from '../../src/domain/planning/execution_plan.js';
 import { DEFAULT_MODEL_POOLS } from '../../src/domain/workflow/role.js';
 import { phaseDocForIteration, testPlanDocForIteration } from '../../src/domain/planning/document_contract.js';
+import { verificationSupplementRoot } from '../../src/domain/quality/test_assets.js';
 import { DomainObjectRepository } from '../../src/infrastructure/repository/domain_object_repository.js';
 import { FileDebugWiki } from '../../src/infrastructure/knowledge/file_debug_wiki.js';
 import { LLMRouter } from '../../src/llm/router.js';
@@ -648,6 +649,71 @@ describe('required outputs on a functional CR candidate', () => {
     thoughts: 'Run the frozen acceptance case before recording its results.',
     actions: [{ tool: 'run_tests', args: {} }], done: false,
   };
+
+  it.each(['mixed', 'report-only', 'stale', 'changed-candidate', 'timed-out'] as const)(
+    'routes the independent diagnoses of a failed CR gate with %s evidence', async scenario => {
+      const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-cr-findings-')));
+      try {
+        const candidate = await setupFunctionalCandidate(root, [], existingContent);
+        const supplement = verificationSupplementRoot({ id: candidate.targetStep.id, iterationId: 'P1', phase: 'FUNCTIONAL_TEST' }) + 'test_limits.py';
+        await candidate.workspace.writeFile(supplement, 'def test_limits():\n    assert False\n');
+        await candidate.git.snapshot(candidate.targetStep.id, 0, 'Freeze the supplemental case');
+        const failedCase = supplement + '::test_limits';
+        candidate.runTests.mockImplementation(async args => {
+          expect(args).toContain(supplement);
+          return { exitCode: 1, stdout: `FAILED ${failedCase} - AssertionError\n1 failed\n`, stderr: '',
+            timedOut: scenario === 'timed-out', durationMs: 1 };
+        });
+        const findings = [
+          { category: 'product-defect', code: 'boundary_value', target: 'code', affectedArtifacts: ['src/main.py'] },
+          { category: 'test-defect', code: 'wrong_expectation', target: 'current-step', affectedArtifacts: [supplement] },
+          { category: 'quality-shortfall', code: 'report_outdated', target: 'current-step', affectedArtifacts: [candidate.report] },
+        ].filter(finding => scenario !== 'report-only' || finding.category === 'quality-shortfall')
+          .map(finding => ({ ...finding, summary: finding.code, evidence: [failedCase], dependencyPackages: [] }));
+        const qualityAssessment = { metrics: { functionalCoverage: 1, requirementCoverage: 1, endToEndPassRate: 0 },
+          evidence: [failedCase], gaps: [], findings };
+        const gate = scenario === 'stale' ? { ...runBaseline, qualityAssessment } : runBaseline;
+        const writes = scenario === 'changed-candidate' ? [{ done: false, thoughts: 'Revise the report.',
+          actions: [{ tool: 'replace_in_file', args: { path: candidate.report, find: candidate.originalReport,
+            replace: '# Updated report\nThe measurement changed.\n', expectedCount: 1 } }] }] : [];
+        const { result, work } = await candidate.execute(gate, ...writes, {
+          thoughts: 'Report the mixed findings from the frozen gate.', done: true, actions: [],
+          changeRequestDisposition: { outcome: 'not-applicable', reasonCategory: 'already-aligned',
+            rationale: 'The original change is present.', inspectedArtifacts: [candidate.report], evidence: [candidate.report] },
+          ...(scenario === 'stale' ? {} : { qualityAssessment }),
+        });
+        if (scenario === 'stale' || scenario === 'timed-out') {
+          expect(result, result.reason).toMatchObject({ ok: false, gateFindings: [], failure: { code: 'test_command_failed' } });
+          return;
+        }
+        if (scenario === 'changed-candidate') {
+          const calls = result.executor!.toolCalls;
+          expect(calls.map(call => [call.tool, call.ok])).toEqual([['run_tests', false], ['replace_in_file', true], ['run_tests', false]]);
+          expect(result.executor!.diagnosedTestCallId).toBe(calls[2]!.callId);
+          expect(result.gateFindings).toEqual(findings);
+          return;
+        }
+        expect(result, result.reason).toMatchObject({ ok: false, failure: { code: 'test_command_failed' },
+          gateFindings: findings, testOutcomes: [expect.objectContaining({ status: 'failed', failedTests: [failedCase] })] });
+        expect(result.failureLog).toContain('report_outdated');
+        await candidate.process(work, result);
+        const tickets = await candidate.repository.list({ objectType: 'ticket' });
+        const children = tickets.filter(ticket => ticket.objectType === 'ticket' && ticket.parentTicketId === work.ticket.id);
+        if (scenario === 'report-only') {
+          expect(children).toMatchObject([{ type: 'bug', failure: { code: 'test_command_failed' } }]);
+          return;
+        }
+        expect(children).toHaveLength(2);
+        expect(children).toEqual(expect.arrayContaining([
+          expect.objectContaining({ type: 'bug', failure: expect.objectContaining({ targetStepType: 'CODE', code: 'boundary_value' }) }),
+          expect.objectContaining({ type: 'bug', failure: expect.objectContaining({ targetStepType: 'FUNCTIONAL_TEST' }) }),
+        ]));
+        expect(await candidate.repository.read(work.ticket.id)).toMatchObject({ state: 'pending', deliveries: [] });
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('commits newly delivered exact outputs on a rejected attempt and on its successful retry', async () => {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-cr-candidate-')));

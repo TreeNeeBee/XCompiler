@@ -70,3 +70,40 @@ it('retains individual Vitest verdicts from a failed reporter suite within its f
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+it('loads Vitest setup and a supplemental helper while executing only the frozen cases', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xc-vitest-setup-'));
+  try {
+    const ws = new Workspace(root);
+    const require = createRequire(import.meta.url);
+    const modules = path.dirname(path.dirname(require.resolve('vitest/package.json')));
+    await fs.symlink(modules, ws.abs('node_modules'), 'dir');
+    const supplementRoot = 'tests/verification/p2/module-test/s007/';
+    const supplement = `${supplementRoot}risk.spec.ts`;
+    const setup = `${supplementRoot}setup.ts`;
+    await ws.writeFile('package.json', JSON.stringify({ scripts: { test: 'vitest run' } }));
+    await ws.writeFile('vitest.config.cjs', `module.exports = { test: { globals: true, setupFiles: [${JSON.stringify(setup)}] } };\n`);
+    await ws.writeFile(setup, 'process.env.REPORT_TEST_PREFIX = "report";\n');
+    await ws.writeFile(`${supplementRoot}helper.ts`, 'export const reportName = () => `${process.env.REPORT_TEST_PREFIX}.json`;\n');
+    await ws.writeFile(supplement, `import { reportName } from './helper';
+test('uses the setup and helper', () => expect(reportName()).toBe('report.json'));
+`);
+    const baseline = 'tests/modules/report.test.ts';
+    await ws.writeFile(baseline, "test('baseline', () => expect(true).toBe(true));\n");
+    await ws.writeFile('tests/modules/outside.test.ts', "test('outside gate', () => expect(true).toBe(false));\n");
+    const sandbox = new SubprocessSandbox({ ws, language: 'typescript', environmentRoot: path.join(root, 'environment'),
+      limits: { cpu: 1, memory_mb: 256, wall_seconds: 15, network: 'off' } });
+
+    const result = await runTestsTool.run({}, {
+      ws, sandbox, language: 'typescript', allowedWrites: [], stepId: 'S007', testGateArgs: [baseline],
+      supplementalTestRoot: supplementRoot, captureBugVerificationCases: true,
+    });
+
+    expect(result).toMatchObject({ ok: true, data: {
+      selectors: [baseline, supplement], effectiveArgs: [baseline, supplement],
+      caseResults: { passed: [`${baseline} > baseline`, `${supplement} > uses the setup and helper`] },
+    } });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

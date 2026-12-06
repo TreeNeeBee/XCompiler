@@ -239,6 +239,25 @@ describe('lintPlan', () => {
     expect(lintPlan(makePlan()).filter((i) => i.level === 'error')).toEqual([]);
   });
 
+  it('requires a runnable case even when a paired baseline has setup, and rejects verification-owned helper code', () => {
+    const plan = makePlan();
+    const code = plan.steps.find((step) => step.phase === 'CODE')!;
+    const unit = plan.steps.find((step) => step.phase === 'UNIT_TEST')!;
+    const setup = 'tests/conftest.py';
+    const helper = 'tests/helpers/factory.py';
+    code.outputs = [...code.outputs.filter((output) => !output.startsWith('tests/')), setup];
+    unit.inputs = [...unit.inputs.filter((input) => !input.startsWith('tests/')), setup];
+    unit.outputs.push(helper);
+
+    const errors = lintPlan(plan).filter((issue) => issue.level === 'error');
+    expect(errors).toContainEqual(expect.objectContaining({
+      stepId: code.id, message: expect.stringContaining('must synchronously author executable UNIT_TEST test cases'),
+    }));
+    expect(errors).toContainEqual(expect.objectContaining({
+      stepId: unit.id, message: expect.stringContaining(`must not own implementation or baseline test code; risk supplements are runtime-owned under tests/verification/: ${helper}`),
+    }));
+  });
+
   it('requires all core V-model macro phases', () => {
     const plan = makePlan();
     plan.steps = plan.steps.filter((s) => s.phase !== 'DETAILED_DESIGN');

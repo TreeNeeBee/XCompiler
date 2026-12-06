@@ -1,12 +1,27 @@
 import { describe, expect, it } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { AuditLogger } from '../src/audit/audit.js';
 import type { AttemptResult } from '../src/application/execution/attempt_runner.js';
+import { QualityAssessmentService } from '../src/application/execution/quality_assessment_service.js';
+import { materializeProjectGraph, ProjectGraphPersistenceService } from '../src/application/planning/project_graph_persistence_service.js';
 import {
   AttemptResultProcessor,
   correctiveAffectedArtifacts,
   isAgentExecutionStall,
   renderFindingMessage,
 } from '../src/application/project_management/attempt_result_processor.js';
+import { ProjectController } from '../src/application/project_management/project_controller.js';
+import { TicketLifecycleService } from '../src/application/project_management/ticket_lifecycle_service.js';
+import { TicketRegistrationService } from '../src/application/project_management/ticket_registration_service.js';
+import { TicketWorkflow } from '../src/application/project_management/ticket_workflow.js';
+import { PLAN_VERSION, type Plan } from '../src/domain/planning/execution_plan.js';
 import type { Step } from '../src/domain/steps/step.js';
+import { DomainObjectRepository } from '../src/infrastructure/repository/domain_object_repository.js';
+import { Workspace } from '../src/workspace/workspace.js';
+import { failedTestOutcome } from './helpers/ticket_fixtures.js';
+import { asTicket, objectsOf } from './support/domain_objects.js';
 
 describe('development failures stay on the original work', () => {
   it.each(['REQUIREMENT_ANALYSIS', 'HIGH_LEVEL_DESIGN', 'DETAILED_DESIGN', 'CODE'] as const)(
@@ -230,6 +245,76 @@ describe('renderFindingMessage', () => {
 });
 
 describe('corrective routing evidence', () => {
+  it.each([
+    ['product-defect', true], ['test-defect', true], ['product-defect', false],
+  ] as const)('uses the receipt-backed %s case verdict for recurrence (original case known: %s)', async (category, originalCaseKnown) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'xcompiler-finding-replay-'));
+    try {
+      const repository = new DomainObjectRepository(new Workspace(root));
+      await repository.load();
+      const graph = materializeProjectGraph({ draft: replayPlan(), topic: 'Return the specified value.', projectName: 'replay' });
+      await new ProjectGraphPersistenceService(repository).persistGraph(graph);
+      const tickets = new TicketRegistrationService(repository);
+      await tickets.registerProjectTickets(graph.project.id);
+      const controller = new ProjectController(repository);
+      const workflow = new TicketWorkflow(repository);
+      const lifecycle = new TicketLifecycleService(repository);
+      const processor = new AttemptResultProcessor({ repository, controller, tickets,
+        audit: { event: async () => {} } as unknown as AuditLogger, onTransition: async () => {} });
+      const phase = graph.phases[0]!;
+      const source = graph.steps.find(step => step.type === 'CODE')!;
+      const verifier = graph.steps.find(step => step.type === 'UNIT_TEST')!;
+      const selector = 'tests/unit/value.test.ts > returns the specified value';
+      const discoveryCall = 'original-test-receipt';
+      const originalScope = originalCaseKnown ? selector : 'tests/unit/value.test.ts';
+      const receipt = { ...failedTestOutcome(verifier, [originalScope]), args: ['tests/unit/value.test.ts'],
+        caseEvidenceRequested: true, failedCaseSelectors: originalCaseKnown ? [selector] : undefined, callId: discoveryCall };
+      const oldReceipt = failedTestOutcome(verifier, ['tests/unit/other.test.ts > earlier failure']);
+      const failed: AttemptResult = { ok: false, changedFiles: [], wikiEntryIds: [], testOutcomes: [oldReceipt, receipt],
+        failure: { kind: 'execution', category: 'test', code: 'test_command_failed', message: 'Expected a different value.',
+          retryable: true, switchProvider: false, details: { diagnosedTestCallId: discoveryCall } } };
+      const story = await workflow.storyForStep(verifier.id);
+      const assignedStory = await tickets.routeAndAssign(story.id);
+      const discovering = await lifecycle.transition(assignedStory.ticket, 'in_progress');
+      const readBugs = async () => objectsOf(await repository.list({ objectType: 'ticket' }), 'ticket')
+        .filter(ticket => ticket.type === 'bug');
+      await processor.process({ phase, work: { phase, step: verifier, ticket: discovering }, steps: graph.steps,
+        result: { ...failed, gateFindings: [{ category, code: 'incorrect_value', summary: 'The assertion failed.',
+          evidence: [selector], target: 'paired-source', affectedArtifacts: source.outputs, dependencyPackages: [] }] } });
+      const [bug] = await readBugs();
+      expect(bug?.failure.code).toContain('incorrect_value');
+      expect(bug?.verificationContract.testSelectors).toEqual([originalScope]);
+      const repair = await tickets.routeAndAssign(bug!.id);
+      await lifecycle.transition(repair.ticket, 'in_progress');
+      await workflow.setSolution(bug!.id, { status: 'proposed', approach: 'Correct the returned value.',
+        rationale: 'The discovered case checks the accepted value.', changes: ['src/main.ts'], verification: [],
+        updatedAt: new Date().toISOString() });
+      const kpis = await Promise.all(source.kpiIds.map(id => repository.read(id)));
+      const assessment = await new QualityAssessmentService(repository).assessStep({ step: source,
+        metrics: kpis.flatMap(item => item.objectType === 'kpi' ? [{ metric: item.metric, value: 1 }] : []) });
+      await workflow.awaitVerification(bug!.id, { stepId: source.id, qualityAssessmentId: assessment.id });
+      const reporter = await tickets.routeAndAssign(bug!.id);
+      expect(reporter.assignment.assigneeActorId).toBe(bug!.reporterActorId);
+      const replay = { ...failed, failure: { ...failed.failure!, details: undefined },
+        testOutcomes: [{ ...receipt, callId: 'replay-test-receipt', failedCaseSelectors: [selector] }] };
+      const replayWork = { phase, work: { phase, step: verifier, ticket: reporter.ticket }, steps: graph.steps };
+      expect(await processor.process({ ...replayWork, result: {
+        ...replay, testOutcomes: [{ ...replay.testOutcomes[0]!, failedCaseSelectors: undefined }],
+      } })).toMatchObject({ action: 'stop', stop: { code: 'gate_unjudged' } });
+      if (!originalCaseKnown) {
+        expect(await processor.process({ ...replayWork, result: replay })).toMatchObject({ action: 'stop', stop: { code: 'gate_unjudged' } });
+        return;
+      }
+      expect(await processor.process({ ...replayWork, result: replay })).toEqual({ action: 'continue', integrate: false });
+      expect(await readBugs()).toHaveLength(1);
+      expect(asTicket(await repository.read(bug!.id), 'bug')).toMatchObject({
+        state: 'reopened', failure: bug!.failure, verificationContract: bug!.verificationContract,
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps an owned development quality gap on the original Ticket', async () => {
     const { AttemptResultProcessor } = await import(
       '../src/application/project_management/attempt_result_processor.js');
@@ -557,6 +642,22 @@ describe('corrective routing evidence', () => {
     expect(registered).toEqual([]);
   });
 });
+
+function replayPlan(): Plan {
+  const phases = ['REQUIREMENT_ANALYSIS', 'HIGH_LEVEL_DESIGN', 'DETAILED_DESIGN', 'CODE', 'UNIT_TEST',
+    'INTEGRATION_TEST', 'MODULE_TEST', 'FUNCTIONAL_TEST'] as const;
+  return { version: PLAN_VERSION, language: 'typescript', intent: 'greenfield', phaseId: 'P1', projectType: 'application',
+    requirementDigest: 'Return the specified value.',
+    complexityAssessment: { level: 'simple', rationale: 'Single value.', splitRecommended: false, userForcedPhaseSplit: false },
+    implementationPhases: [{ id: 'P1', title: 'Value', objective: 'Return a value.', status: 'current',
+      scope: ['Value'], deliverables: ['src/main.ts'], dependsOn: [] }],
+    globalPrompt: '', baselineSummary: '', dependencies: [], userAddenda: '', createdAt: new Date(0).toISOString(),
+    steps: phases.map((phase, index) => ({ id: `S00${index + 1}`, iterationId: 'P1', phase, title: phase,
+      description: phase, systemPrompt: 'Keep the value contract.', tools: ['read_file'], inputs: [],
+      outputs: phase === 'CODE' ? ['src/main.ts', 'tests/unit/value.test.ts'] : [`docs/${index + 1}.md`],
+      dependsOn: index ? [`S00${index}`] : [], acceptance: 'The contract passes.', maxAttempts: 2 })),
+  };
+}
 
 describe('isAgentExecutionStall', () => {
   it('distinguishes agent loops from generated-project test failures', () => {

@@ -9,7 +9,7 @@ import { testSelectorPath } from '../../domain/tickets/failure_identity.js';
 import { DeliveryGateSceneSchema } from '../../domain/quality/delivery_gate.js';
 import { failedInspectorSourcePaths, failedPhaseFindingScene, PhaseGateCandidateSchema, phaseGateDigest } from '../../domain/quality/phase_gate_execution.js';
 import { STEP_TYPE_ORDER } from '../../domain/steps/step.js';
-import { isActiveTicket, workStepId, type BugTicket, type ChangeRequestTicket, type Ticket, type WorkTicket } from '../../domain/tickets/ticket.js';
+import { isActiveTicket, workStepId, type BugTicket, type ChangeRequestTicket, type Ticket } from '../../domain/tickets/ticket.js';
 import { ProblemConfirmationVerdictSchema, type ProblemReview } from '../../domain/tickets/ticket_review.js';
 import type { ExecutionResponseIdentity } from '../execution/execution_turn_request.js';
 import type { AttemptResult } from '../execution/attempt_runner.js';
@@ -21,6 +21,7 @@ import type { TicketAcceptanceOptions } from './ticket_acceptance_service.js';
 import { TicketLifecycleService } from './ticket_lifecycle_service.js';
 import { TicketBlockerService } from './ticket_blocker_service.js';
 import { TicketRegistrationService } from './ticket_registration_service.js';
+import { TicketWorkflow } from './ticket_workflow.js';
 import { ProjectStateService } from './project_state_service.js';
 
 type Evidence = TicketReviewPayload['evidence'];
@@ -287,14 +288,12 @@ export class RejectedDiagnosisService {
   }
 
   private async withdraw(phase: Phase, pmActorId: ObjectId, source: ChangeRequestTicket, record: ProblemReview, bugs: BugTicket[]) {
-    const [bug] = bugs;
-    const chain = bug && await this.exclusiveChain(source, bug);
+    const [reviewedBug] = bugs;
     const tickets = (await this.repository.list({ objectType: 'ticket', projectId: phase.projectId }))
       .filter((ticket): ticket is Ticket => ticket.objectType === 'ticket' && ticket.phaseId === phase.id);
-    const activeRelations = bug && tickets.filter(ticket => isActiveTicket(ticket) && ticket.id !== source.id && ticket.id !== bug.id &&
-        (ticket.parentTicketId === source.id || ticket.parentTicketId === bug.id || ticket.blockedByTicketIds.includes(source.id) ||
-          (ticket.type !== 'story' && ticket.blockedByTicketIds.includes(bug.id)) ||
-          (ticket.type === 'change-request' && ticket.sourceTicketIds.includes(bug.id))));
+    const bug = tickets.find((ticket): ticket is BugTicket => ticket.type === 'bug' && ticket.id === reviewedBug?.id &&
+      ticket.reporterActorId === reviewedBug.reporterActorId);
+    const chain = bug && await this.exclusiveChain(source, bug);
     if (!bug || source.sourceTicketIds.length !== 1 || bug.state !== 'pending' || bug.pendingReason !== 'change-request' ||
       !chain ||
       ruleEvidenceDigest(source.originFailures.map(failure => failure.identity)) !== ruleEvidenceDigest([bug.failure.identity])) {
@@ -310,18 +309,27 @@ export class RejectedDiagnosisService {
       await this.defer(phase, record, `Review the recorded changes and delivery of ${source.name} and ${bug.name} before withdrawal.`);
       return;
     }
-    if (activeRelations?.length) {
+    const blockers = new TicketBlockerService(this.repository);
+    const duplicateWaiters = await blockers.duplicateReportingWaiters(bug, tickets);
+    const activeRelations = tickets.filter(ticket => isActiveTicket(ticket) && ticket.id !== source.id && ticket.id !== bug.id &&
+      (ticket.parentTicketId === source.id || ticket.parentTicketId === bug.id || ticket.blockedByTicketIds.includes(source.id) ||
+        (ticket.type !== 'story' && ticket.blockedByTicketIds.includes(bug.id) && !duplicateWaiters.has(ticket.id)) ||
+        (ticket.type === 'change-request' && ticket.sourceTicketIds.includes(bug.id))));
+    if (activeRelations.length > 0) {
       await this.defer(phase, record, `Resolve the related work before withdrawal: ${activeRelations.map(ticket => ticket.name).join(', ')}.`);
       return;
     }
-    const transitions = await Promise.all([source, bug].map(ticket => this.lifecycle.prepareTransition(ticket, 'cancelled', {
-      initiatorActorId: pmActorId, rejection: { action: 'withdraw', reviewId: record.id },
+    const withdrawal = {
+      initiatorActorId: pmActorId, rejection: { action: 'withdraw' as const, reviewId: record.id },
       reasonCode: 'ticket.diagnosis_invalidated', evidenceRefs: [record.id],
-    })));
-    const blockers = new TicketBlockerService(this.repository);
-    const stories = tickets.filter((ticket): ticket is WorkTicket => ticket.type === 'story' && isActiveTicket(ticket) &&
-      ticket.blockedByTicketIds.includes(bug.id));
-    const release = await Promise.all(stories.map(story => blockers.prepareReleaseFrom(story, bug.id, { resume: false })));
+    };
+    const [cancelledSource, cancelledBug] = await Promise.all([
+      this.lifecycle.prepareTransition(source, 'cancelled', withdrawal),
+      this.lifecycle.prepareTransition(bug, 'cancelled', withdrawal),
+    ]);
+    const waiters = tickets.filter(ticket => isActiveTicket(ticket) && ticket.blockedByTicketIds.includes(bug.id) &&
+      (ticket.type === 'story' || duplicateWaiters.has(ticket.id)));
+    const release = await Promise.all(waiters.map(ticket => blockers.prepareReleaseFrom(ticket, bug.id, { resume: false })));
     const state = new ProjectStateService(this.repository);
     const restored: PersistedDomainObject[] = [];
     const touchedSteps = new Set([bug.failure.targetStepId, bug.verificationContract.verificationStepId, ...chain.map(hop => hop.targetStepId)]);
@@ -331,12 +339,13 @@ export class RejectedDiagnosisService {
       if (!story || (story.state !== 'closed' && story.state !== 'resolved') || step.state === 'closed' ||
         step.state === 'created' || (step.state === 'pending' && step.pendingReason !== 'manual-review' && step.pendingReason !== 'defect') ||
         story.blockedByTicketIds.some(blocker => blocker !== bug.id && blocker !== source.id) ||
-        tickets.some(ticket => ticket.id !== bug.id && ticket.id !== source.id && isActiveTicket(ticket) &&
+        tickets.some(ticket => ticket.id !== bug.id && ticket.id !== source.id && ticket.duplicateOfTicketId !== bug.id && isActiveTicket(ticket) &&
           (ticket.type === 'bug' || ticket.type === 'change-request' || ticket.type === 'enhancement') && workStepId(ticket) === id)) continue;
       restored.push(...await state.prepareRestoreAcceptedStep(step, story.state === 'closed' ? 'closed' : 'delivered'));
     }
     await this.save(phase, { ...record, rejection: { ...record.rejection!, status: 'withdrawn' } },
-      'withdrawn', [...transitions.flatMap(transition => transition.objects), ...release.flat(), ...restored]);
+      'withdrawn', [...cancelledSource.objects, ...cancelledBug.objects, ...release.flat(), ...restored]);
+    await new TicketWorkflow(this.repository).reconcileTerminalBugDuplicates(cancelledBug.ticket);
   }
 
   private async exclusiveChain(request: ChangeRequestTicket, bug: BugTicket): Promise<ChangeRequestTicket[] | undefined> {

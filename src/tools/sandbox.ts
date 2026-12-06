@@ -7,14 +7,17 @@ import type { StepType } from '../domain/steps/step.js';
 import { testSelectorPath } from '../domain/tickets/failure_identity.js';
 import type { TestCaseResults, TestRunExtra, TestRunResult } from '../sandbox/types.js';
 import { RUNTIME_TEMP_DIR } from '../workspace/runtime_temp.js';
+import { discoverSupplementalTestPaths } from '../workspace/test_assets.js';
 import { detectNetworkApiFailureInExec } from '../application/execution/network_failure.js';
 import { isCoverageArgument, normalizeTypeScriptTestArgs } from '../sandbox/test_args.js';
 import { resolveTypeScriptProgramCommand, stripPythonInterpreterPrefix } from '../sandbox/program_args.js';
 import { resolveWorkspacePath } from './path_guard.js';
-import { isExecutableTestPath } from '../domain/quality/test_assets.js';
+import { isExecutableTestPath, testSelectors, TEST_OPTIONS_WITHOUT_VALUE } from '../domain/quality/test_assets.js';
 import { failingTestsIn } from '../application/execution/debug_brief.js';
 import { pytestExecutionReceipt } from './pytest_execution_receipt.js';
 import { vitestCaseReportArgs, vitestCaseResults, vitestPassedExactFile, vitestVerificationArgs } from './vitest_verification.js';
+
+export { testSelectors } from '../domain/quality/test_assets.js';
 
 /** 截取多行文本最后 N 行，用于在 ToolResult.summary 里给 LLM 直接看的失败上下文。
  * 仅在失败时调用——成功路径上 stdout 通常很长且无价值，没必要塞回 prompt。 */
@@ -235,7 +238,7 @@ async function resolvedTestScope(
     const resolved = await resolveWorkspacePath(ctx.ws, path.resolve(cwd.abs ?? ctx.ws.root, file),
       'verification.testScope', { mustExist: true });
     if (!resolved.ok) return undefined;
-    if (requireTestFile && (!isExecutableTestPath(resolved.rel, ctx.language ?? 'python') ||
+    if (requireTestFile && (!isExecutableTestPath(resolved.rel, ctx.language ?? 'python', ctx.testAssetContext) ||
       !await fs.stat(resolved.abs).then(entry => entry.isFile(), () => false))) return undefined;
     const relativeFile = path.posix.relative(cwd.rel, resolved.rel) || '.';
     if (relativeFile === '..' || relativeFile.startsWith('../')) return undefined;
@@ -333,14 +336,21 @@ export const runTestsTool: Tool<
       : requestedArgs;
     // Runtime owns the exact paired selectors. S005-S008 add only their isolated supplement root;
     // neighbouring undeclared tests remain an incomplete-suite Enhancement instead of leaking in.
+    const supplements = ctx.supplementalTestRoot
+      ? await discoverSupplementalTestPaths(ctx.ws, ctx.supplementalTestRoot, ctx.language ?? 'python')
+      : [];
     const gateArgs = [...new Set([
-      ...await appendVerificationSupplements(ctx, ctx.testGateArgs ?? []),
+      ...ctx.testGateArgs ?? [],
+      ...supplements,
       ...await ctx.inheritedGateTests?.() ?? [],
     ])];
     const originalScope = await resolveOriginalBugTestScope(ctx, cwd.rel, testSelectors(gateArgs));
     if (!originalScope.ok) return originalScope;
     gateArgs.push(...originalScope.selectors);
     const gateSelectors = testSelectors(gateArgs);
+    if (gateSelectors.length === 0 && (ctx.testGateArgs !== undefined || ctx.supplementalTestRoot || gateArgs.length > 0)) {
+      return { ok: false, code: 'test_scope_not_allowed', error: toolText().runTests.emptyGate };
+    }
     const outside = gateSelectors.length > 0
       ? testSelectors(requestedEffectiveArgs).filter(selector => !gateSelectors.includes(selector)) : [];
     if (outside.length > 0) {
@@ -506,36 +516,6 @@ function scopedCaseResults(results: TestCaseResults, scope: ExplicitTestScope): 
   return { passed: results.passed.filter(inScope), failed: results.failed.filter(inScope) };
 }
 
-async function appendVerificationSupplements(
-  ctx: ToolContext,
-  gateArgs: readonly string[],
-): Promise<string[]> {
-  if (!ctx.supplementalTestRoot) return [...gateArgs];
-  const supplements: string[] = [];
-  await walkTestFiles(
-    ctx.ws.abs(ctx.supplementalTestRoot),
-    ctx.supplementalTestRoot.replace(/\/$/u, ''),
-    ctx.language ?? 'python',
-    supplements,
-  );
-  return [...new Set([...gateArgs, ...supplements.sort()])];
-}
-
-async function walkTestFiles(
-  abs: string,
-  rel: string,
-  language: NonNullable<ToolContext['language']>,
-  out: string[],
-): Promise<void> {
-  const entries = await fs.readdir(abs, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
-    const childAbs = path.join(abs, entry.name);
-    const childRel = `${rel}/${entry.name}`;
-    if (entry.isDirectory()) await walkTestFiles(childAbs, childRel, language, out);
-    else if (isExecutableTestPath(childRel, language)) out.push(childRel);
-  }
-}
-
 /**
  * Says why a run could not happen at all, rather than reporting it as a failing suite.
  *
@@ -687,16 +667,6 @@ async function readPytestCoverage(file: string): Promise<MeasuredCoverage | unde
 }
 
 /**
- * Output options that stand alone, so the token after one is never taken as its value: after `-v`,
- * a path is a selector, and selectors are the Runtime's.
- */
-const OPTIONS_WITHOUT_VALUE: ReadonlySet<string> = new Set([
-  '-v', '-vv', '-vvv', '-q', '-qq', '-s', '-l', '--verbose', '--quiet', '--no-header', '--no-summary', '--disable-warnings',
-  '--showlocals', '--strict-markers', '--strict-config', '--runxfail', '--cache-clear', '--setup-show', '--ff',
-  '--failed-first', '--nf', '--new-first', '--silent', '--coverage', '--cov', '--cov-branch', '--no-cov',
-]);
-
-/**
  * The caller options a gate passes on: those that change only what the run prints.
  *
  * This used to be the other way round — options known to narrow a run were refused and everything
@@ -769,7 +739,7 @@ function mergeTestGateArgs(
     if (!arg.startsWith('-')) continue;
     if (isCoverageArgument(arg)) {
       const next = requestedArgs[index + 1];
-      const option = !arg.includes('=') && !OPTIONS_WITHOUT_VALUE.has(arg) && next !== undefined && !next.startsWith('-')
+      const option = !arg.includes('=') && !TEST_OPTIONS_WITHOUT_VALUE.has(arg) && next !== undefined && !next.startsWith('-')
         ? [arg, next]
         : [arg];
       index += option.length - 1;
@@ -785,21 +755,6 @@ function mergeTestGateArgs(
     if (tokens.length === 1 ? !merged.includes(arg) : true) merged.push(...tokens);
   }
   return { args: merged, refused };
-}
-
-/** The selectors among a run's arguments: every token that is neither an option nor an option's value. */
-export function testSelectors(args: readonly string[]): string[] {
-  const selectors: string[] = [];
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
-    if (!arg.startsWith('-')) {
-      selectors.push(arg);
-      continue;
-    }
-    const next = args[index + 1];
-    if (!arg.includes('=') && !OPTIONS_WITHOUT_VALUE.has(arg) && next !== undefined && !next.startsWith('-')) index += 1;
-  }
-  return selectors;
 }
 
 async function resolveSandboxCwd(

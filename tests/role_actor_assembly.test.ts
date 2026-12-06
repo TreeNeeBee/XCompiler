@@ -217,8 +217,13 @@ describe('actor assembly', () => {
       ...graph, actors: initialActors,
       managementPlan: { ...graph.managementPlan, actorRegistrationIds: initialActors.map(actor => actor.id) },
     });
+    const moduleCases = ['tests/modules/cache.behavior.ts'];
     const next = {
       ...draft, phaseId: 'P2',
+      architectureModules: [{
+        id: 'M001', name: 'Cache', responsibility: 'Cache computed results.',
+        sourcePaths: ['src/cache.ts'], testPaths: moduleCases, dependencies: [],
+      }],
       implementationPhases: draft.implementationPhases.map(phase => ({
         ...phase, status: phase.id === 'P2' ? 'current' as const : 'complete' as const,
       })),
@@ -230,6 +235,7 @@ describe('actor assembly', () => {
 
     await new PhaseMaterializationService(repository).materialize({ projectId: graph.project.id, phaseId: phase.id, plan: next });
 
+    expect(await repository.read(phase.id)).toMatchObject({ moduleTestPaths: moduleCases });
     const actors = await new RoleRegistry(repository).actors(graph.project.id);
     const testActor = actors.find(actor => actor.roleId === 'test-engineer')!;
     expect(testActor).toBeDefined();

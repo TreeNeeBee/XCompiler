@@ -499,19 +499,29 @@ describe('TicketWorkflow', () => {
     }
   });
 
-  it.each(['typescript', 'python'] as const)('routes a skipped legacy %s paired baseline back to its verifier after closing the target CR', async language => {
+  it.each([
+    { language: 'typescript', changed: 'case' },
+    { language: 'python', changed: 'case' },
+    { language: 'typescript', changed: 'support' },
+    { language: 'python', changed: 'support' },
+    { language: 'typescript', changed: 'config' },
+    { language: 'python', changed: 'config' },
+  ] as const)('restores the skipped $language verifier after a $changed change', async ({ language, changed }) => {
     const plan = samplePlan();
     plan.language = language;
-    const baseline = language === 'typescript' ? 'tests/integration/contract.test.ts' : 'tests/integration/cases.py';
+    const baseline = language === 'typescript' ? 'tests/integration/contract.test.ts' : 'tests/integration/test_contract.py';
+    const support = language === 'typescript' ? 'tests/integration/setup.ts' : 'tests/integration/conftest.py';
+    const config = language === 'typescript' ? 'vitest.config.ts' : 'pytest.ini';
     const inspector = 'tests/tools/read_result.py';
-    const changedPaths = language === 'python' ? [baseline, inspector] : [baseline];
+    const changedAsset = { case: baseline, support, config }[changed];
+    const changedPaths = language === 'python' ? [changedAsset, inspector] : [changedAsset];
     if (language === 'python') {
       const gate = phaseDeliveryGate('P1');
       gate.scenarios = [{ name: 'Inspect result', description: 'Read generated result', operation: 'read', expected: 'Result matches',
         environment: 'controlled', inspect: [{ command: 'python', args: [inspector] }] }];
       plan.implementationPhases[0]!.deliveryGate = gate;
     }
-    plan.steps.find(step => step.phase === 'DETAILED_DESIGN')!.outputs.push(...changedPaths);
+    plan.steps.find(step => step.phase === 'DETAILED_DESIGN')!.outputs.push(...new Set([baseline, ...changedPaths]));
     const { graph, repository, registration, workflow } = await setup(plan);
     const phase = graph.phases[0]!;
     const source = graph.steps.find(step => step.type === 'HIGH_LEVEL_DESIGN')!;
@@ -544,7 +554,7 @@ describe('TicketWorkflow', () => {
       solution: { status: 'applied', approach: 'Repair the contract', rationale: 'A contract test failed',
         changes: [], verification: [], updatedAt: new Date().toISOString() },
       affectedStepIds: [design.id, integration.id, module.id],
-      contractDelta: { summary: 'Carry the corrected contract', before: ['old contract'], after: ['updated contract'], affectedArtifacts: [baseline] },
+      contractDelta: { summary: 'Carry the corrected contract', before: ['old contract'], after: ['updated contract'], affectedArtifacts: [changedAsset] },
       implementationPlan: ['Align the integration baseline'], verificationGate: ['Own gate passes'],
       sourceChange: { summary: 'Corrected the contract', entries: [], verification: [] },
     }))!;
@@ -586,7 +596,8 @@ describe('TicketWorkflow', () => {
       ticket.type === 'change-request' && ticket.parentChangeRequestId === parent.id && ticket.targetStepId === integration.id);
     expect(corrections).toHaveLength(1);
     expect(await repository.read(integration.id)).toMatchObject({ state: 'reopened' });
-    expect(corrections[0]).toMatchObject({ sourceTicketIds: [bug.id], contractDelta: { affectedArtifacts: [baseline] } });
+    expect(corrections[0]).toMatchObject({ sourceTicketIds: [bug.id], contractDelta: { affectedArtifacts: [changedAsset] },
+      verificationGate: [`Pass the ${integration.name} gate on the updated baseline: ${baseline}.`] });
     expect(await repository.read(bug.id)).toMatchObject({ state: 'pending', reporterActorId: originalReporter, verificationRecords: [] });
     const integrationWork = await start(corrections[0]!.id, integration);
     await controller.completeChangeRequestStep({
@@ -908,6 +919,60 @@ describe('TicketWorkflow', () => {
     expect(next?.ticket.id).toBe(bug.id);
   });
 
+  it('hands a verifier-owned Bug’s upstream findings to the code owner and resumes only after both corrections', async () => {
+    const { graph, repository, registration, workflow } = await setup();
+    const phase = graph.phases[0]!;
+    const coding = graph.steps.find(step => step.type === 'CODE')!;
+    const unit = graph.steps.find(step => step.type === 'UNIT_TEST')!;
+    const controller = new ProjectController(repository, { reviewTicket: noFurtherPropagation });
+    for (const step of graph.steps.slice(0, 4)) {
+      const story = await workflow.storyForStep(step.id);
+      const normal = await controller.start({ phase, step, ticket: (await registration.routeAndAssign(story.id)).ticket });
+      await controller.deliverNormal(normal, await passingAssessment(repository, normal.step));
+    }
+    const selector = 'tests/verification/p1/unit-test/s5/test_cli.py::test_missing_path';
+    const bug = await workflow.openBug({
+      creatorActorId: await registration.discovererActorIdForStep(unit.id), failedStep: unit, targetStep: unit, verificationStep: unit,
+      kind: 'test-failure', severity: 'high', message: 'Original test failure', summary: 'Original test failure',
+      category: 'test', code: 'test_command_failed', retryable: true, switchProvider: false, correlationId: createObjectId(),
+      ...bugContracts(unit, unit, unit, { category: 'test', code: 'test_command_failed', testSelectors: [selector] }),
+    });
+    const work = await controller.start({ phase, step: unit, ticket: (await registration.routeAndAssign(bug.id)).ticket });
+    const result = scoredResult('tester', false);
+    const callId = createObjectId();
+    result.failure = { kind: 'execution', category: 'test', code: 'test_command_failed', message: 'Frozen cases failed',
+      retryable: true, switchProvider: false, details: { diagnosedTestCallId: callId } };
+    result.testOutcomes = [{ ...failedTestOutcome(unit, [selector]), callId }];
+    result.gateFindings = ['missing_path', 'directory_extension'].map(code => ({
+      category: 'product-defect', code, target: 'paired-source', summary: code, evidence: [selector],
+      affectedArtifacts: [`src/${code}.py`], dependencyPackages: [],
+    }));
+    const processor = new AttemptResultProcessor({ repository, controller, tickets: registration,
+      audit: { event: async () => {} } as unknown as AuditLogger, onTransition: async () => {} });
+    await expect(processor.process({ phase, work, steps: graph.steps, result })).resolves.toMatchObject({ action: 'continue' });
+
+    const requests = objectsOf(await repository.list({ objectType: 'ticket' }), 'ticket')
+      .filter(ticket => ticket.type === 'change-request' && ticket.sourceTicketIds.includes(bug.id));
+    expect(requests).toHaveLength(2);
+    expect(await repository.read(bug.id)).toMatchObject({
+      state: 'pending', blockedByTicketIds: requests.map(request => request.id),
+      failure: bug.failure, verificationContract: bug.verificationContract,
+    });
+    await repository.load();
+    for (const request of requests) {
+      const next = await controller.next(phase.id);
+      expect(next).toMatchObject({ ticket: { id: request.id }, step: { id: coding.id } });
+      const assigned = await registration.routeAndAssign(request.id);
+      const correction = await controller.start({ phase, step: next!.step, ticket: assigned.ticket });
+      await controller.completeChangeRequestStep({ work: correction, entries: [],
+        summary: 'Correct the verified behavior', commit: 'b'.repeat(40),
+        qualityAssessmentId: await passingAssessment(repository, correction.step) });
+      await controller.resumePropagation(request.id);
+    }
+    expect(await controller.next(phase.id)).toMatchObject({ ticket: { id: bug.id }, step: { id: unit.id } });
+    expect(await repository.read(bug.id)).toMatchObject({ state: 'in_progress', verificationRecords: [] });
+  });
+
   it('migrates legacy Bug acceptance to the original verifier once without closing or changing evidence', async () => {
     const { graph, repository, registration } = await setup();
     const coding = graph.steps.find(step => step.type === 'CODE')!;
@@ -979,12 +1044,12 @@ describe('TicketWorkflow', () => {
     expect(await state.requireTicket(request.id)).toEqual(legacy);
   });
 
-  it('preserves duplicate Bug reports while PM parks and reconciles the later Ticket', async () => {
+  it.each(['independent', 'original-repair', 'forwarded-repair'] as const)('preserves duplicate Bug reports and schedules the %s CR through reconciliation', async relation => {
     const { graph, repository, workflow, registration } = await setup();
     const integration = graph.steps.find((step) => step.type === 'INTEGRATION_TEST')!;
     const detailed = graph.steps.find((step) => step.type === 'DETAILED_DESIGN')!;
     const tester = graph.actors.find((actor) => actor.roleId === 'test-engineer')!;
-    const open = async (summary: string) => workflow.openBug({
+    const open = async (summary: string, parentChangeRequestId?: Ticket['id']) => workflow.openBug({
       creatorActorId: await new TicketRegistrationService(repository).discovererActorIdForStep(integration.id),
       failedStep: integration,
       targetStep: detailed,
@@ -998,6 +1063,7 @@ describe('TicketWorkflow', () => {
       retryable: true,
       switchProvider: false,
       correlationId: createObjectId(),
+      parentChangeRequestId,
       ...bugContracts(integration, detailed, integration, {
         category: 'test',
         code: 'adapter_contract_failed',
@@ -1005,11 +1071,36 @@ describe('TicketWorkflow', () => {
       }),
     });
 
-    const original = await open('The adapter omitted source in the first captured run.');
+    const origin = relation === 'independent' ? await openChangeRequestFor(repository, graph, [integration.id], tester.id) : undefined;
+    if (origin) {
+      const routed = await registration.routeAndAssign(origin.id);
+      await new TicketLifecycleService(repository).transition(routed.ticket, 'in_progress');
+    }
+    const original = await open('The adapter omitted source in the first captured run.', origin?.id);
     await registration.register(original.id);
     await new Promise((resolve) => setTimeout(resolve, 2));
-    const second = await open('A later run rendered different prose for the same adapter failure.');
+    const parent = await openChangeRequestFor(repository, graph, [integration.id], tester.id);
+    if (relation !== 'independent') {
+      const hop = asTicket(parent, 'change-request');
+      if (relation === 'forwarded-repair') {
+        const prior = asTicket(await openChangeRequestFor(repository, graph, [detailed.id]), 'change-request');
+        await repository.update(TicketSchema.parse({ ...prior, ...reviseObjectEnvelope(prior), state: 'closed', sourceTicketIds: [original.id] }));
+        await repository.update(TicketSchema.parse({ ...hop, ...reviseObjectEnvelope(hop), parentChangeRequestId: prior.id }));
+      } else {
+        await repository.update(TicketSchema.parse({ ...hop, ...reviseObjectEnvelope(hop), sourceTicketIds: [original.id] }));
+      }
+    }
+    const assigned = await registration.routeAndAssign(parent.id);
+    await new TicketLifecycleService(repository).transition(assigned.ticket, 'in_progress');
+    const second = await open('A later run rendered different prose for the same adapter failure.', parent.id);
     const duplicate = await registration.register(second.id);
+    await repository.load();
+    const waiting = relation === 'independent'
+      ? { state: 'pending', blockedByTicketIds: [original.id] }
+      : { state: 'in_progress', blockedByTicketIds: [] };
+    expect(await repository.read(parent.id)).toMatchObject(waiting);
+    await registration.register(second.id);
+    expect(await repository.read(parent.id)).toMatchObject(waiting);
 
     expect(second.id).not.toBe(original.id);
     expect(duplicate).toMatchObject({
@@ -1027,6 +1118,11 @@ describe('TicketWorkflow', () => {
       decision.evidenceRefs.includes(original.id) &&
       decision.evidenceRefs.includes(duplicate.id))).toBe(true);
     await expect(registration.routeAndAssign(duplicate.id)).rejects.toThrow(/must not be assigned/u);
+    if (relation !== 'independent') {
+      // The repair actor still owns this hop. Its own gate must run before original reporter replay.
+      expect((await registration.routeAndAssign(parent.id)).assignment.id).toBe(assigned.assignment.id);
+      return;
+    }
 
     await registration.routeAndAssign(original.id);
     await workflow.setSolution(original.id, {
@@ -1050,6 +1146,8 @@ describe('TicketWorkflow', () => {
 
     const reconciled = await repository.read(duplicate.id);
     expect(reconciled.objectType === 'ticket' && reconciled.state).toBe('cancelled');
+    expect(await repository.read(parent.id)).toMatchObject({ state: 'pending', blockedByTicketIds: [] });
+    expect(await repository.read(origin!.id)).toMatchObject({ state: 'pending', blockedByTicketIds: [] });
   });
 
   it('inherits the discovering Ticket worktree when opening a corrective Ticket', async () => {
@@ -2903,6 +3001,36 @@ describe('Change Request hop merging', () => {
     expect(folded.state).toBe('pending');
     expect((folded as Ticket & { changeRequestTicketIds: string[] }).changeRequestTicketIds)
       .toContain(a.id);
+  });
+
+  it('opens a separate repair hop when the matching hop already waits on its source Bug', async () => {
+    const { graph, repository, workflow, registration } = await setup();
+    const first = await bugOn(repository, workflow, registration, graph, 'Adapter mismatch.', 'adapter_mismatch');
+    const hop = hopFor(graph, 'INTEGRATION_TEST');
+    const contractDelta = {
+      summary: 'Align the adapter contract.',
+      before: ['adapter omits source'],
+      after: ['adapter includes source'],
+      affectedArtifacts: ['docs/03-detailed-design.md'],
+    };
+    const waiting = await workflow.openChangeRequest({ ...hop, sourceTicketIds: [first.id], contractDelta });
+    const second = await bugOn(repository, workflow, registration, graph, 'Result mismatch.', 'result_mismatch');
+    const duplicate = await workflow.openBug({
+      creatorActorId: second.creatorActorId,
+      failedStep: graph.steps.find(step => step.id === second.failure.failedStepId)!,
+      targetStep: graph.steps.find(step => step.id === second.failure.targetStepId)!,
+      verificationStep: graph.steps.find(step => step.id === second.failure.verificationStepId)!,
+      kind: second.bugKind, severity: second.severity, message: second.failure.message, summary: second.failure.summary,
+      category: second.failure.category, code: second.failure.code, retryable: true, switchProvider: false,
+      correlationId: createObjectId(), parentChangeRequestId: waiting.id,
+      identity: second.failure.identity, verificationContract: second.verificationContract,
+    });
+    expect(await registration.register(duplicate.id)).toMatchObject({ duplicateOfTicketId: second.id });
+    expect(await repository.read(waiting.id)).toMatchObject({ blockedByTicketIds: [second.id] });
+    const repair = await workflow.openChangeRequest({ ...hop, sourceTicketIds: [second.id], contractDelta });
+    expect(repair.id).not.toBe(waiting.id);
+    expect(repair.blockedByTicketIds).toEqual([]);
+    expect(await repository.read(second.id)).toMatchObject({ changeRequestTicketIds: [repair.id] });
   });
 
   it('keeps a different route as its own hop', async () => {

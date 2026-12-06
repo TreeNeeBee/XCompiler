@@ -11,41 +11,113 @@ import { phaseDocForIteration } from '../planning/document_contract.js';
 import { getLanguageContract } from '../planning/language_contract.js';
 import { inspectorSourcePath, type DeliveryGate } from './delivery_gate.js';
 
-/** Python scripts named by the Phase as inspectors are programs. Preserve files also declared as tests. */
-export function pythonInspectorPaths(gate?: DeliveryGate, declaredTests: readonly string[] = []): Set<string> {
-  const inspectors = new Set<string>();
-  const tests = new Set(declaredTests.map(normalizePath));
+export type TestAssetKind = 'case' | 'setup' | 'helper' | 'data' | 'config' | 'scenario';
+
+export interface TestAssetContext {
+  readonly cases: ReadonlySet<string>;
+  readonly scenarios: ReadonlySet<string>;
+}
+
+const PATH_WILDCARD = /[*?]/u;
+
+/** Explicit test selectors and direct scenario invocations describe independent uses of a file. */
+export function testAssetContext(gate?: DeliveryGate, declaredTests: readonly string[] = []): TestAssetContext {
+  const scenarios = new Set<string>();
+  const cases = new Set(declaredTests.map(normalizePath));
   for (const scenario of gate?.scenarios ?? []) {
-    for (const command of scenario.inspect ?? []) {
-      const file = inspectorSourcePath(command);
-      if (file?.startsWith('tests/') && file.endsWith('.py') && !/(?:\/test_[^/]*|[^/]*_test)\.py$/u.test(file)) {
-        inspectors.add(file);
+    const commands = [...(scenario.inspect ?? []), ...(scenario.execution ? [scenario.execution] : [])];
+    for (const command of commands) {
+      const args = testRunnerArgs(command);
+      if (args) {
+        for (const arg of testSelectors(args)) {
+          const path = normalizePath(arg.split('::')[0]!);
+          if (path.startsWith('tests/')) cases.add(path);
+        }
+      } else {
+        const file = inspectorSourcePath(command);
+        if (file?.startsWith('tests/')) scenarios.add(file);
       }
     }
-    const commands = [...(scenario.inspect ?? []), ...(scenario.execution ? [scenario.execution] : [])];
-    for (const { command, args } of commands) {
-      if (command !== 'pytest' && !(['python', 'python3'].includes(command) && args[0] === '-m' && args[1] === 'pytest')) continue;
-      for (const arg of args) tests.add(normalizePath(arg.split('::')[0]!));
-    }
   }
-  for (const test of tests) inspectors.delete(test);
-  return inspectors;
+  return { cases, scenarios };
 }
 
-export function planInspectorPaths(plan: Pick<Plan, 'implementationPhases' | 'phaseId' | 'architectureModules'>): Set<string> {
+export function planTestAssetContext(plan: Pick<Plan, 'implementationPhases' | 'phaseId' | 'architectureModules'>): TestAssetContext {
   const phase = plan.implementationPhases?.find(item => item.id === plan.phaseId);
-  return pythonInspectorPaths(phase?.deliveryGate, plan.architectureModules?.flatMap(module => module.testPaths));
+  return testAssetContext(phase?.deliveryGate, plan.architectureModules?.flatMap(module => module.testPaths));
 }
 
-export function isExecutableTestPath(path: string, language: Language, inspectors?: ReadonlySet<string>): boolean {
-  const normalized = normalizePath(path);
-  const profile = getLanguageContract(language);
-  return (
-    normalized.startsWith('tests/') &&
-    !inspectors?.has(normalized) &&
-    !normalized.endsWith('/') &&
-    profile.codeExtensions.some((extension) => normalized.endsWith(extension))
-  );
+function testRunnerArgs({ command, args }: { command: string; args: readonly string[] }): readonly string[] | undefined {
+  if (command === 'pytest' || command === 'vitest') return args;
+  if (['python', 'python3'].includes(command) && args[0] === '-m' && args[1] === 'pytest') return args.slice(2);
+  if (command === 'npx' && args[0] === 'vitest') return args.slice(1);
+  if (command === 'npm' && (args[0] === 'test' || args[0] === 'run' && args[1] === 'test')) {
+    const runnerArgs = args.slice(args[0] === 'test' ? 1 : 2);
+    return runnerArgs[0] === '--' ? runnerArgs.slice(1) : runnerArgs;
+  }
+  return undefined;
+}
+
+export const TEST_OPTIONS_WITHOUT_VALUE: ReadonlySet<string> = new Set([
+  '-v', '-vv', '-vvv', '-q', '-qq', '-s', '-l', '--verbose', '--quiet', '--no-header', '--no-summary', '--disable-warnings',
+  '--showlocals', '--strict-markers', '--strict-config', '--runxfail', '--cache-clear', '--setup-show', '--ff',
+  '--failed-first', '--nf', '--new-first', '--silent', '--coverage', '--cov', '--cov-branch', '--no-cov',
+]);
+
+/** Positional runner arguments, before resolving selectors against the workspace. */
+export function testSelectors(args: readonly string[]): string[] {
+  const selectors: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === '--') {
+      selectors.push(...args.slice(index + 1));
+      break;
+    }
+    if (!arg.startsWith('-')) {
+      selectors.push(arg);
+      continue;
+    }
+    const next = args[index + 1];
+    if (!arg.includes('=') && !TEST_OPTIONS_WITHOUT_VALUE.has(arg) && next !== undefined && !next.startsWith('-')) index += 1;
+  }
+  return selectors;
+}
+
+export function classifyTestAsset(path: string, language: Language, context?: TestAssetContext): TestAssetKind | undefined {
+  const file = normalizePath(path);
+  if (PATH_WILDCARD.test(file) || file.split('/').some(part => part === '.' || part === '..' || part === '')) return undefined;
+  const name = file.split('/').at(-1)!;
+  const inTests = file.startsWith('tests/');
+  const testConfig = language === 'python'
+    ? name === 'pytest.ini' || name === '.pytest.ini'
+    : /^vitest\.(?:config|workspace)\.[cm]?[jt]s$/u.test(name);
+  if (testConfig && (inTests || name === file)) return 'config';
+  if (!inTests) return undefined;
+  const code = getLanguageContract(language).codeExtensions.some(extension => file.endsWith(extension));
+  if (language === 'python' && name === 'conftest.py') return 'setup';
+  if (/^tests\/(?:fixtures|data)\//u.test(file)) return context?.scenarios.has(file) ? 'scenario' : 'data';
+  if (code && file.startsWith('tests/setup/')) return 'setup';
+  const namedCase = language === 'python'
+    ? /^(?:test_.*|.*_test)\.py$/u.test(name)
+    : /\.(?:test|spec)\.tsx?$/u.test(name);
+  if (code && (namedCase || context?.cases.has(file))) return 'case';
+  if (context?.scenarios.has(file)) return 'scenario';
+  return code ? 'helper' : 'data';
+}
+
+export function isExecutableTestPath(path: string, language: Language, context?: TestAssetContext): boolean {
+  return classifyTestAsset(path, language, context) === 'case';
+}
+
+/** An owned test code file has write/provenance scope independent of its execution role. */
+export function isTestCodeAssetPath(path: string, language: Language, context?: TestAssetContext): boolean {
+  const file = normalizePath(path);
+  if (!file.startsWith('tests/')) return false;
+  // Write patterns may describe test code ownership. A runner selector identifies a concrete file.
+  if (PATH_WILDCARD.test(file)) return getLanguageContract(language).codeExtensions.some(extension => file.endsWith(extension));
+  const kind = classifyTestAsset(file, language, context);
+  return kind === 'case' || kind === 'setup' || kind === 'helper' || kind === 'config' ||
+    kind === 'data' && getLanguageContract(language).codeExtensions.some(extension => file.endsWith(extension));
 }
 
 /**
@@ -82,13 +154,25 @@ export function pairedSourceSteps(steps: Step[], testStep: Step): Step[] {
 export function developmentBaselineTestAssetPaths(
   sourceStep: { readonly outputs: readonly string[] },
   language: Language,
-  inspectors?: ReadonlySet<string>,
+  context?: TestAssetContext,
 ): string[] {
   return [...new Set(
     sourceStep.outputs
       .map(normalizePath)
-      .filter((path) => isExecutableTestPath(path, language, inspectors)),
+      .filter((path) => isExecutableTestPath(path, language, context)),
   )];
+}
+
+/** Declared support may affect the baseline even though it never becomes a runner selector. */
+export function developmentTestSupportPaths(
+  sourceStep: { readonly outputs: readonly string[] },
+  language: Language,
+  context?: TestAssetContext,
+): string[] {
+  return [...new Set(sourceStep.outputs.map(normalizePath).filter((file) => {
+    const kind = classifyTestAsset(file, language, context);
+    return kind === 'setup' || kind === 'helper' || kind === 'data' || kind === 'config';
+  }))];
 }
 
 /**
@@ -101,7 +185,7 @@ export function pairedTestAssetPaths(
   steps: Step[],
   testStep: Step,
   language: Language,
-  inspectors?: ReadonlySet<string>,
+  context?: TestAssetContext,
 ): string[] {
   const paths = [
     ...pairedSourceSteps(steps, testStep).flatMap((step) => step.outputs),
@@ -110,7 +194,7 @@ export function pairedTestAssetPaths(
   return [...new Set(
     paths
       .map(normalizePath)
-      .filter((path) => isExecutableTestPath(path, language, inspectors)),
+      .filter((path) => isExecutableTestPath(path, language, context)),
   )];
 }
 
@@ -148,7 +232,7 @@ export interface TestAssetOwnerStep {
   readonly iteration: string;
   readonly phase: Phase;
   readonly outputs: readonly string[];
-  readonly inspectors?: ReadonlySet<string>;
+  readonly testAssets?: TestAssetContext;
 }
 
 /**
@@ -157,8 +241,8 @@ export interface TestAssetOwnerStep {
  * Each Phase's tests stay in the suite as regression, so a later Phase that deliberately changes a
  * contract leaves earlier assertions stale. They used to belong to nobody in the later Phase: every
  * Step of a live P2 declined the change as not its file, and the run stopped on the same failure.
- * A development Step inherits the executable baselines its earlier counterparts authored; a
- * verification Step inherits its level's earlier supplement roots.
+ * A development Step inherits its earlier counterparts' baseline and support code for ownership
+ * checks. A verification Step inherits its level's earlier supplement roots.
  */
 export function inheritedTestAssets(
   phase: Phase,
@@ -166,8 +250,19 @@ export function inheritedTestAssets(
   language: Language,
 ): string[] {
   if ((V_MODEL_TEST_PHASES as readonly string[]).includes(phase)) return inheritedSupplementRoots(phase, earlier);
+  const { codeExtensions } = getLanguageContract(language);
   return [...new Set(earlier.filter((step) => step.phase === phase)
-    .flatMap((step) => developmentBaselineTestAssetPaths(step, language, step.inspectors)))];
+    .flatMap((step) => step.outputs.map(normalizePath).filter((file) =>
+      codeExtensions.some(extension => file.endsWith(extension)) && isTestCodeAssetPath(file, language, step.testAssets))))];
+}
+
+export function inheritedBaselineTestAssets(
+  phase: Phase,
+  earlier: readonly TestAssetOwnerStep[],
+  language: Language,
+): string[] {
+  return [...new Set(earlier.filter((step) => step.phase === phase)
+    .flatMap((step) => developmentBaselineTestAssetPaths(step, language, step.testAssets)))];
 }
 
 const CONTRACT_LEVELS = ['REQUIREMENT_ANALYSIS', 'HIGH_LEVEL_DESIGN', 'DETAILED_DESIGN'] as const satisfies readonly Phase[];

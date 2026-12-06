@@ -101,9 +101,28 @@ export class TicketWorkflow {
       evidenceRefs: [original.id, ...governanceObjects.map((object) => object.id)],
     });
     const linked = linkDuplicateBugs(original, prepared.ticket as BugTicket);
-    await this.repository.commit([
+    const tickets = await this.list();
+    const edits: PersistedDomainObject[] = [];
+    let updatedOriginal = linked.original;
+    for (const waiter of tickets.filter(ticket => ticket.blockedByTicketIds.includes(incoming.id))) {
+      const waitsForRepair = waiter.type === 'change-request' && waiter.id === incoming.parentTicketId &&
+        !requiresCorrectiveHop(original, waiter.id, tickets);
+      const changes = await this.blockers.prepareReleaseFrom(waiter, incoming.id,
+        { replacementId: waitsForRepair ? original.id : undefined });
+      for (const change of changes) {
+        // Reporter replay can have parked the original itself on the incoming Bug.
+        // Apply both edits to its single revision; it must never wait on itself.
+        if (change.objectType === 'ticket' && change.type === 'bug' && change.id === original.id) {
+          updatedOriginal = { ...change, duplicateTicketIds: linked.original.duplicateTicketIds };
+        } else {
+          edits.push(change);
+        }
+      }
+    }
+    await this.repository.commit(await mergeActorCapacityEdits(this.repository, [
       ...governanceObjects,
-      linked.original,
+      updatedOriginal,
+      ...edits,
       ...replaceTicket(prepared.objects, linked.duplicate),
       createDomainEvent({
         projectId: incoming.projectId,
@@ -117,8 +136,7 @@ export class TicketWorkflow {
         causationId: original.id,
         objectRevision: linked.duplicate.revision,
       }),
-    ]);
-    await this.blockers.release(linked.duplicate);
+    ]));
     return linked.duplicate;
   }
 
@@ -686,6 +704,8 @@ export class TicketWorkflow {
     }
     const sameHop = open.find((ticket) =>
       ticket.changeKind === changeKind && ticket.state !== 'deliver' && ticket.state !== 'rejected' &&
+      // Folding a source into a hop that waits on that source would park both sides.
+      !correctiveSources.some(source => ticket.blockedByTicketIds.includes(source.id)) &&
       ticket.creatorActorId === input.creatorActorId &&
       changeRequestHopKey({
         sourceStepId: ticket.sourceStepId,
@@ -1401,6 +1421,7 @@ export class TicketWorkflow {
       await this.reconcileClosedRequestSources(ticket);
     }
     await this.blockers.release(ticket);
+    await this.reconcileTerminalBugDuplicates(ticket);
     return ticket;
   }
 
@@ -1829,14 +1850,14 @@ export class TicketWorkflow {
       await this.closeVerified(ticket.id);
     }
     for (const original of tickets) {
-      if (
-        original.projectId !== projectId ||
-        (original.state !== 'closed' && original.state !== 'cancelled') ||
-        original.duplicateTicketIds.length === 0
-      ) continue;
-      for (const duplicateId of original.duplicateTicketIds) {
-        await this.cancelDuplicate(duplicateId, original.id);
-      }
+      if (original.projectId === projectId) await this.reconcileTerminalBugDuplicates(original);
+    }
+  }
+
+  async reconcileTerminalBugDuplicates(original: Ticket): Promise<void> {
+    if (original.type !== 'bug' || (original.state !== 'closed' && original.state !== 'cancelled')) return;
+    for (const duplicateId of original.duplicateTicketIds) {
+      await this.cancelDuplicate(duplicateId, original.id);
     }
   }
 
@@ -1920,6 +1941,7 @@ export class TicketWorkflow {
     }
     ticket = await this.saveTransition(ticket, 'cancelled');
     await this.blockers.release(ticket);
+    await this.reconcileTerminalBugDuplicates(ticket);
     return ticket;
   }
 
@@ -2096,6 +2118,37 @@ async function mergeActorCapacityEdits(
     actors.set(object.id, { ...other, activeAssignmentIds: [...new Set([...retained, ...added])] });
   }
   return [...changes, ...actors.values()];
+}
+
+/** An original Bug must remain able to run every outstanding prerequisite and propagation hop. */
+function requiresCorrectiveHop(original: BugTicket, hopId: ObjectId, tickets: readonly Ticket[]): boolean {
+  const phaseTickets = tickets.filter(ticket => ticket.projectId === original.projectId && ticket.phaseId === original.phaseId &&
+    ticket.state !== 'cancelled' && !isDiagnosisWithdrawn(ticket));
+  const byId = new Map(phaseTickets.map(ticket => [ticket.id, ticket]));
+  const hops = new Map<ObjectId, ObjectId[]>();
+  for (const ticket of phaseTickets) {
+    if (ticket.type !== 'change-request') continue;
+    for (const source of [...ticket.sourceTicketIds, ...(ticket.parentChangeRequestId ? [ticket.parentChangeRequestId] : [])]) {
+      const children = hops.get(source) ?? [];
+      children.push(ticket.id);
+      hops.set(source, children);
+    }
+  }
+  const pending = [original.id];
+  const visited = new Set<ObjectId>();
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (id === hopId) return true;
+    const ticket = byId.get(id);
+    if (!ticket || visited.has(id)) continue;
+    visited.add(id);
+    // A closed hop may already have handed its work to an open downstream CR.
+    pending.push(...(hops.get(id) ?? []));
+    if (ticket.state === 'closed') continue;
+    pending.push(...ticket.blockedByTicketIds, ...ticket.dependencyTicketIds);
+    if (ticket.type === 'bug' || ticket.type === 'enhancement') pending.push(...ticket.changeRequestTicketIds);
+  }
+  return false;
 }
 
 function severityPriority(severity: BugTicket['severity']): number {

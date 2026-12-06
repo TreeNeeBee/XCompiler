@@ -286,6 +286,7 @@ export class AttemptResultProcessor {
       ...(result.gateFindings ?? []),
       ...(result.assessment?.findings ?? []),
     ]);
+    const diagnosedGate = diagnosedTestGate(result, work.step.type);
     const diagnosis = result.changeRequestDisposition;
     if (work.ticket.type === 'change-request' && diagnosis?.outcome === 'not-applicable' &&
       diagnosis.reasonCategory === 'diagnosis-contradicted') {
@@ -326,11 +327,7 @@ export class AttemptResultProcessor {
           await this.routeGateFindings(phase, work, steps, result, [finding]);
           continue;
         }
-        const request = await this.options.controller.routeWorkCorrection({
-          requestingTicketId: work.ticket.id, reportingStepId: work.step.id, targetStepId: target.id,
-          creatorActorId: await this.options.tickets.ownerActorId(work.ticket.id), finding,
-        });
-        requests.push(request.id);
+        requests.push(await this.routeOwnedCorrection(work, target, finding));
       }
       if (requests.length > 0) await this.options.tickets.registerGateBatch(requests);
       await this.options.audit.event('note', `${work.step.name} development failure retained on current Ticket`, {
@@ -340,6 +337,18 @@ export class AttemptResultProcessor {
         failure: result.failure, findings: gateFindings,
       });
       return { action: 'continue' };
+    }
+    // A Bug already assigned to this verifier can reproduce a fault in upstream-owned files.
+    // Hand off the correction and keep the original Bug waiting for its own gate.
+    if (mode === 'debug' && diagnosedGate) {
+      const requests: ObjectId[] = [];
+      for (const finding of gateFindings) {
+        if (finding.category !== 'product-defect' && finding.category !== 'test-defect') continue;
+        const target = resolveFindingTarget(steps, work.step, finding);
+        if (STEP_TYPE_ORDER[target.type] >= STEP_TYPE_ORDER[work.step.type]) continue;
+        requests.push(await this.routeOwnedCorrection(work, target, finding));
+      }
+      if (requests.length > 0) await this.options.tickets.registerGateBatch(requests);
     }
     // A corrective role can discover that an accepted artifact owned by another Step is deficient.
     // That is independent work, not another attempt at the current Bug. Route only cross-Step
@@ -351,12 +360,15 @@ export class AttemptResultProcessor {
       if (mode === 'change-request') return !isQualityGapFinding(finding) || targetsAnotherStep;
       return isQualityGapFinding(finding) && targetsAnotherStep;
     });
+    // A report or coverage shortfall alone does not account for an observed failing test case.
+    const needsTestFailureTicket = diagnosedGate !== undefined && gateFindings.every(isQualityGapFinding);
     if (routableGateFindings.length > 0) {
       await this.routeGateFindings(phase, work, steps, result, routableGateFindings);
-      return { action: 'continue' };
+      if (!needsTestFailureTicket) return { action: 'continue' };
     }
     if (
       mode !== 'normal' &&
+      !needsTestFailureTicket &&
       gateFindings.length > 0 &&
       gateFindings.every((finding) =>
         isQualityGapFinding(finding) &&
@@ -575,6 +587,14 @@ export class AttemptResultProcessor {
     return { action: 'continue', integrate: false };
   }
 
+  private async routeOwnedCorrection(work: ScheduledWork, target: Step, finding: DeliveryGateFinding): Promise<ObjectId> {
+    const request = await this.options.controller.routeWorkCorrection({
+      requestingTicketId: work.ticket.id, reportingStepId: work.step.id, targetStepId: target.id,
+      creatorActorId: await this.options.tickets.ownerActorId(work.ticket.id), finding,
+    });
+    return request.id;
+  }
+
   private async routeGateFindings(
     phase: Phase,
     work: ScheduledWork,
@@ -584,6 +604,7 @@ export class AttemptResultProcessor {
   ): Promise<void> {
     const mode = workModeFor(work.ticket);
     const creatorActorId = await this.options.tickets.ownerActorId(work.ticket.id);
+    const diagnosedGate = diagnosedTestGate(result, work.step.type);
     const queued: Array<{ id: ObjectId; order: number }> = [];
     for (const finding of findings) {
       const target = resolveFindingTarget(steps, work.step, finding);
@@ -633,14 +654,18 @@ export class AttemptResultProcessor {
             message: findingMessage,
             retryable: true,
             switchProvider: false,
-            details: { findingCategory: finding.category, findingTarget: finding.target },
+            details: { findingCategory: finding.category, findingTarget: finding.target,
+              ...(diagnosedGate ? { diagnosedTestCallId: diagnosedGate.callId } : {}) },
           },
           correlationId: work.ticket.source.correlationId,
           causationId: work.ticket.id,
           parentChangeRequestId: mode === 'change-request' ? work.ticket.id : undefined,
           workspaceBinding: result.workspaceBinding,
           bugKind: 'quality-gate',
-          testOutcomes: result.testOutcomes,
+          testOutcomes: diagnosedGate
+            ? [{ ...diagnosedGate, failedTests: diagnosedGate.failedCaseSelectors?.length
+              ? diagnosedGate.failedCaseSelectors : diagnosedGate.failedTests }]
+            : result.testOutcomes,
           affectedArtifacts: finding.affectedArtifacts ?? result.changedFiles,
         });
         queued.push({ id: routed.id, order: STEP_TYPE_ORDER[target.type] });
@@ -798,6 +823,15 @@ function resolveFindingTarget(
   const target = steps.find((step) => step.type === type);
   if (!target) throw new Error(`Gate finding target ${type} is not materialized in this Phase`);
   return target;
+}
+
+function diagnosedTestGate(result: AttemptResult, stepType: Step['type']) {
+  const callId = result.failure?.details?.diagnosedTestCallId;
+  if (result.failure?.category !== 'test' || result.failure.code !== 'test_command_failed' || typeof callId !== 'string') {
+    return undefined;
+  }
+  return result.testOutcomes.find(outcome => outcome.callId === callId && outcome.stepType === stepType &&
+    outcome.tool === 'run_tests' && outcome.status === 'failed' && outcome.exitCode === 1);
 }
 
 function isQualityGapFinding(finding: DeliveryGateFinding): boolean {

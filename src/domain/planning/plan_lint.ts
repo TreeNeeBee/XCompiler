@@ -11,7 +11,7 @@ import { DOC_NAMES, deliveryDocsForIteration, phaseDocForIteration, testPlanDocF
 import { getLanguageContract } from './language_contract.js';
 import { analyzeArchitectureDemand, pathCoveredByOutputs, validateArchitectureContract } from './architecture_policy.js';
 import { stepTransitivelyDependsOn } from '../workflow/step_dependency.js';
-import { isExecutableTestPath, planInspectorPaths } from '../quality/test_assets.js';
+import { isExecutableTestPath, isTestCodeAssetPath, planTestAssetContext } from '../quality/test_assets.js';
 
 export interface LintIssue {
   level: 'error' | 'warn';
@@ -31,7 +31,7 @@ export class PlanLintError extends Error {
 
 export function lintPlan(plan: Plan): LintIssue[] {
   const issues: LintIssue[] = [];
-  const inspectors = planInspectorPaths(plan);
+  const testAssets = planTestAssetContext(plan);
   const ids = new Set<string>();
   const profile = getLanguageContract(plan.language);
 
@@ -57,7 +57,8 @@ export function lintPlan(plan: Plan): LintIssue[] {
   const stepIterationId = (step: Step): string => step.iterationId ?? 'P1';
   const stepIterationOrder = (step: Step): number => iterationOrder.get(stepIterationId(step)) ?? 0;
 
-  for (const inspector of inspectors) {
+  for (const inspector of testAssets.scenarios) {
+    if (isExecutableTestPath(inspector, plan.language, testAssets)) continue;
     const owners = plan.steps.filter(step => pathCoveredByOutputs(inspector, step.outputs));
     if (owners.length > 1 || (owners.length === 0 && plan.intent === 'greenfield' && plan.phaseId === 'P1')) {
       issues.push({ level: 'error', message: `Declare exactly one Step output owner for Phase inspector ${inspector}.` });
@@ -287,7 +288,7 @@ export function lintPlan(plan: Plan): LintIssue[] {
   for (const s of plan.steps) {
     for (const out of s.outputs) {
       const isImplementationPath = out.startsWith('src/') && (profile.codeExtensions.some((e) => out.endsWith(e)) || out.endsWith('/'));
-      const isTestAsset = isExecutableTestPath(out, plan.language, inspectors);
+      const isTestAsset = isTestCodeAssetPath(out, plan.language, testAssets);
       if (
         (DESIGN_PHASES.has(s.phase) && isImplementationPath) ||
         (TEST_PHASES.has(s.phase) && (isImplementationPath || isTestAsset))
@@ -367,10 +368,10 @@ export function lintPlan(plan: Plan): LintIssue[] {
       }
       const sourceTestAssets = dedup(
         sourceSteps.flatMap((step) =>
-          step.outputs.filter((output) => isExecutableTestPath(output, plan.language, inspectors)),
+          step.outputs.filter((output) => isTestCodeAssetPath(output, plan.language, testAssets)),
         ),
       );
-      if (sourceTestAssets.length === 0) {
+      if (!sourceTestAssets.some((path) => isExecutableTestPath(path, plan.language, testAssets))) {
         issues.push({
           level: 'error',
           stepId: sourceSteps[0]!.id,
@@ -395,7 +396,7 @@ export function lintPlan(plan: Plan): LintIssue[] {
         }
         for (const testStep of pairedTestSteps) {
           const ownedTestOutputs = testStep.outputs.filter((output) =>
-            isExecutableTestPath(output, plan.language, inspectors),
+            isTestCodeAssetPath(output, plan.language, testAssets),
           );
           if (ownedTestOutputs.length > 0) {
             issues.push({

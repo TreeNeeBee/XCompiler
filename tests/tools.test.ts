@@ -858,6 +858,43 @@ describe('runTestsTool / runPythonTool summary', () => {
     expect(seenArgs).toEqual(['tests/unit/test_cli_p2.py', 'tests/unit/test_cli.py']);
   });
 
+  it.each([
+    ['python', 'conftest.py', 'test_risk.py'],
+    ['typescript', 'setup.ts', 'risk.spec.tsx'],
+  ] as const)('limits %s supplemental selection to cases and refuses an empty fixed scope', async (
+    language, supportName, caseName,
+  ) => {
+    const root = 'tests/verification/p1/unit-test/s005/';
+    const support = `${root}${supportName}`;
+    const executable = `${root}nested/${caseName}`;
+    const outside = `tests/unit/${caseName}`;
+    await ws.writeFile(support, '# test support\n');
+    await ws.writeFile(outside, '# outside test\n');
+    const calls: string[][] = [];
+    const fakeCtx: ToolContext = {
+      ws, allowedWrites: [], stepId: 'S005', language, supplementalTestRoot: root,
+      sandbox: {
+        async runTests(args = []) {
+          calls.push(args);
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 };
+        },
+      } as never,
+    };
+    await expect(runTestsTool.run({}, fakeCtx)).resolves.toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
+    await expect(runTestsTool.run({ args: [outside] }, fakeCtx)).resolves.toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
+    await expect(runTestsTool.run({}, {
+      ...fakeCtx, supplementalTestRoot: undefined, testGateArgs: [language === 'python' ? '--cov=src' : '--coverage'],
+    })).resolves.toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
+    await expect(runTestsTool.run({ args: [outside] }, {
+      ...fakeCtx, supplementalTestRoot: undefined, testGateArgs: [],
+    })).resolves.toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
+    expect(calls).toEqual([]);
+
+    await ws.writeFile(executable, '# selected test\n');
+    await expect(runTestsTool.run({}, fakeCtx)).resolves.toMatchObject({ ok: true, data: { selectors: [executable] } });
+    expect(calls).toEqual([[executable]]);
+  });
+
   it('does not let explicit TypeScript selectors replace the Runtime-owned gate', async () => {
     const { runTestsTool } = await import('../src/tools/sandbox.js');
     let seenArgs: string[] = [];

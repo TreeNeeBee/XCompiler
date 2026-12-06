@@ -48,6 +48,8 @@ export const PhaseSchema = ObjectEnvelopeSchema.extend({
   verificationGate: z.array(z.string().min(1)).min(1),
   /** Phase-level integrated delivery and live-scenario acceptance contract. */
   deliveryGate: DeliveryGateSchema.optional(),
+  /** Materialized module case paths, distinct from the support files an S7 Step reads. */
+  moduleTestPaths: z.array(z.string().min(1)).optional(),
   /** Immutable approvals linking previous gate input and failure evidence to its correction. */
   deliveryGateCorrections: z.array(PhaseGateCorrectionSchema).optional(),
   /**

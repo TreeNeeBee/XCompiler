@@ -1,7 +1,6 @@
 # Feature backlog
 
-Updated 2026-09-05 against master `77ff6e2`. These documents describe future work, not shipped
-behavior. Neither the 0.4.0 Rule refactor nor the 0.5.0 V+V model has been implemented.
+This index tracks release scope, iteration plans, and design decisions.
 
 ## Release scope
 
@@ -12,6 +11,9 @@ behavior. Neither the 0.4.0 Rule refactor nor the 0.5.0 V+V model has been imple
   and user-provided fixtures. Their detailed contracts remain under review.
 - **0.6.0:** Sandbox. The iteration theme is confirmed; detailed scope is not yet approved.
 - **0.7.0:** LLM-switch. The iteration theme is confirmed; detailed scope is not yet approved.
+- **0.8.0:** Provide a basic graphical interface for the existing XCompiler workflow.
+- **0.9.0:** Complete self-hosting so XCompiler can produce and validate a candidate build of itself.
+- **1.0.0:** Ship XCompiler 1.0.0 from the output of its own self-hosting workflow.
 - Earlier branch redesign and ChangeSet/MergeRequest consolidation discussions are not 0.4
   prerequisites or automatically approved 0.5 work. Their release assignment remains open.
 
@@ -21,10 +23,12 @@ behavior. Neither the 0.4.0 Rule refactor nor the 0.5.0 V+V model has been imple
 2. [0.5 functional Stories and V+V](0.5.0/README.md): initial iteration plan.
 3. [0.6 Sandbox](0.6.0/README.md): confirmed theme and questions for later planning.
 4. [0.7 LLM-switch](0.7.0/README.md): confirmed theme and questions for later planning.
+5. [0.8 Basic GUI](0.8.0/README.md): a graphical entry point to the existing workflow.
+6. [0.9 Self-hosting](0.9.0/README.md): complete and validate the self-hosting workflow.
+7. [1.0 Self-hosted release](1.0.0/README.md): release the output of that workflow.
 
-The current [project constraints](../XCompiler_project_constraints.md) remain the implementation
-contract until an approved 0.4.0 change explicitly replaces them. A feature document marked
-"direction agreed" does not resolve the open choices in its detailed design.
+The current [project constraints](../XCompiler_project_constraints.md) govern implementation.
+Detailed design choices are recorded in the corresponding version plan.
 
 ## Backlog
 
@@ -38,6 +42,9 @@ contract until an approved 0.4.0 change explicitly replaces them. A feature docu
 | [0.5.0 functional Stories and V+V](0.5.0/0.5.0-functional-stories-and-v-plus-v.md) | Initial direction confirmed; implementation not approved | Define nested flows, decomposition, assignment, and delivery |
 | [0.6.0 Sandbox](0.6.0/README.md) | Iteration theme confirmed | Define sandbox and capability contract |
 | [0.7.0 LLM-switch](0.7.0/README.md) | Iteration theme confirmed | Define switching, scoring, context, and recovery contract |
+| [0.8.0 Basic GUI](0.8.0/README.md) | Iteration goal confirmed | Define the initial interface and supported workflows |
+| [0.9.0 Self-hosting](0.9.0/README.md) | Iteration goal confirmed | Define how a self-hosted candidate is produced and verified |
+| [1.0.0 Self-hosted release](1.0.0/README.md) | Release goal confirmed | Complete the 0.9.0 self-hosting capability |
 | Earlier 0.4.0 branching model | Deferred; filename retained for existing references | Reconcile with 0.5 Story semantics; no implementation release assigned |
 | [0.5.0 user-provided fixtures](0.5.0/user_fixture.md) | Assigned to 0.5.0; not implemented | Confirm import/lifecycle contracts and integration with functional Stories/V+V |
 
@@ -47,8 +54,8 @@ The deferred Story/branch proposals must not block independent 0.4 work or be im
 ## Directory policy
 
 - `docs/features/` holds repository-facing proposals, decisions, and acceptance contracts.
-- Versioned plans live under `0.4.0/`, `0.5.0/`, `0.6.0/`, and `0.7.0/`. Unassigned features remain
-  in the shared backlog. A deferred proposal stored with its original version is not release scope.
+- Versioned plans live under their version directories. Unassigned features remain in the shared
+  backlog. A deferred proposal stored with its original version is not release scope.
 - Open choices must be labelled as recommendations, never presented as implemented or approved.
 - Shipped or explicitly abandoned designs may move to `docs/archive/`; age alone is not completion.
 - Issue observations and their historical records are local-only. Public documents must be

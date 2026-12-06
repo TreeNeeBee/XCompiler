@@ -48,6 +48,13 @@ def test_skipped():
       expect(result).toMatchObject({ ok: true, data: { exitCode: 0, testScope: { selectors: [selector] } } });
       expect(result.data?.testScope?.executedSelectors).toBeUndefined();
     }
+
+    const declaredFile = 'tests/evidence_contract.py';
+    await ws.writeFile(declaredFile, 'def test_explicit_scope():\n    assert True\n');
+    const explicit = `${declaredFile}::test_explicit_scope`;
+    await expect(runProgramTool.run({ args: ['-m', 'pytest', explicit] }, {
+      ...ctx, testAssetContext: { cases: new Set([declaredFile]), scenarios: new Set() },
+    })).resolves.toMatchObject({ ok: true, data: { testScope: { executedSelectors: [explicit] } } });
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -96,7 +103,7 @@ def test_passed_body_only(broken_teardown):
   }
 });
 
-it.skipIf(!pytestPython)('runs a delivered Bug’s recorded scope alongside the regular reporter gate', async () => {
+it.skipIf(!pytestPython)('replays a delivered Bug alongside the reporter gate with supplemental fixtures', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-pytest-original-bug-'));
   try {
     const ws = new Workspace(path.join(root, 'project'));
@@ -106,21 +113,27 @@ it.skipIf(!pytestPython)('runs a delivered Bug’s recorded scope alongside the 
     await fs.symlink(pytestPython!, sandbox.pythonInVenv);
     const baseline = 'tests/test_acceptance.py';
     const original = 'tests/tools/report_reader.py';
+    const supplementRoot = 'tests/verification/p2/functional-test/s008/';
+    const supplement = `${supplementRoot}test_risk.py`;
     await ws.writeFile(baseline, 'def test_baseline():\n    assert True\n');
     await ws.writeFile(original, 'def test_original():\n    assert True\n');
+    await ws.writeFile(`${supplementRoot}conftest.py`, 'import pytest\n\n@pytest.fixture\ndef report_value():\n    return 2\n');
+    await ws.writeFile(supplement, 'def test_report_value(report_value):\n    assert report_value == 2\n');
     await ws.writeFile('tests/test_outside.py', 'def test_outside():\n    assert False\n');
     const step = { id: 'S008', type: 'FUNCTIONAL_TEST' } as Step;
     const bug = { verificationContract: { kind: 'test-gate', verificationStepId: step.id,
       verificationStepType: step.type, testSelectors: ['pytest', original] } } as BugTicket;
     const context = { ws, sandbox, language: 'python' as const, allowedWrites: [], stepId: step.id,
-      testGateArgs: [baseline], originalBugTestSelectors: [original], captureBugVerificationCases: true };
+      testGateArgs: [baseline], originalBugTestSelectors: [original], captureBugVerificationCases: true,
+      supplementalTestRoot: supplementRoot };
     const run = async () => {
       const result = await runTestsTool.run({}, context);
+      expect(result.data?.effectiveArgs).toEqual([baseline, supplement, original]);
       return collectTestOutcomes([{ tool: 'run_tests', ...result }], step.type);
     };
     const outcomes = await run();
     expect(outcomes[0]).toMatchObject({ status: 'passed', caseEvidenceRequested: true,
-      passedCaseSelectors: [`${baseline}::test_baseline`, `${original}::test_original`] });
+      passedCaseSelectors: [`${baseline}::test_baseline`, `${original}::test_original`, `${supplement}::test_report_value`] });
     expect(bugVerificationSatisfied(bug, step, outcomes)).toBe(true);
 
     await ws.writeFile(original, 'import pytest\n\n@pytest.mark.skip\ndef test_original():\n    assert True\n');

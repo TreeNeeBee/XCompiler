@@ -83,6 +83,12 @@ When PM finds a duplicate:
    duplicate-resolution reason and releases its blockers. A cancelled duplicate is terminal for
    Step and Phase delivery gates.
 
+Parking a duplicate and updating its blockers form one commit. A reporting CR that still needs
+the repair waits on the original Bug. Any CR required to repair or verify the original remains
+eligible under its existing dependencies. A propagation hop cannot absorb a source it is already
+waiting on. When the original becomes terminal, released reporting CRs return to the scheduler
+for capacity checks. Repeated registration preserves the routing decision.
+
 The earlier archived wording that allowed PM to reject a duplicate back to its creator is superseded
 by this linked-and-parked policy. PM decides that assignment must not proceed; the Domain remains the
 only authority that changes Ticket state.
@@ -116,6 +122,13 @@ only authority that changes Ticket state.
   closes the CR once the assessment, application, changelist, candidate, and reporter agree.
   The Runtime records a stage-verification trace with those immutable references. A failing gate
   remains ordinary work for its owner to correct.
+- A verifier's final structured findings can accompany an unsuccessful executable gate. The
+  assessment must follow the failed gate on the same candidate. PM routes independent findings
+  under the current Ticket's ownership rules and retains local report feedback. The failed
+  receipt remains authoritative for the verdict, including when only a quality shortfall was
+  diagnosed. Bug reporter replay continues to use the original verification scope.
+  If a verifier repairing an existing Bug confirms a defect in an upstream owner's artifacts,
+  the upstream owner receives a work-correction CR and the Bug waits to rerun its gate.
 - PM tracks downstream propagation separately from CR closure. It retains a propagation request
   tied to the same stage delivery and uses the original proposer to decide the next hop. PM
   persists any child CR before completing the propagation request. An associated Bug stays in PM
@@ -168,7 +181,8 @@ only authority that changes Ticket state.
   assessment. PM replays the original scenario before adjudication. Withdrawal also checks the
   source Bug, prior CR hops and the submitting attempt for retained changes. When a chain produced
   no changes, PM releases the Step holds on previously accepted Stories with passing assessments
-  in the same commit as the withdrawal. Outstanding Story work follows its ordinary gates.
+  and the holds transferred to independent CRs during duplicate parking in the same commit as the
+  withdrawal. The scheduler resumes the released work through its ordinary gates.
 - An operator can authorize one supplemental round through `run --recheck-cr-diagnosis`. A failed
   Phase inspection can be corrected through `run --phase-gate-correction` on the active Phase.
   This requires the recorded failed assessment, expected Phase revision and gate digest, a matching
@@ -221,10 +235,23 @@ only authority that changes Ticket state.
   or reusing that ticket records the wait and releases the reporter's execution capacity. Restart
   restores a missing wait for an unstarted repair from its recorded reporting Story and preserves
   its attempt history.
-- A Python program invoked directly by a Phase scenario inspector stays in the scenario gate.
-  Standard pytest modules and files explicitly selected as tests retain their baseline checks.
-  New Phase inspection programs have a declared output owner. Structured subtask outputs cannot
-  claim a file already owned by a different Step in the same Phase.
+- Test assets retain their declared Step ownership. Their execution role follows the test asset
+  classification.
+  - Executable cases use pytest's `test_*.py` or `*_test.py` conventions or Vitest's
+    `*.test.ts(x)` or `*.spec.ts(x)` conventions. Explicit module case paths and literal case
+    selections in Phase test commands also identify cases. S1–S4 author the paired baselines.
+    S5–S8 run those baselines and author supplemental cases inside their own verification roots.
+  - Pytest `conftest.py` and code under `tests/setup/` are setup. Other source files under
+    `tests/` are helpers. Test data includes `tests/fixtures/`, `tests/data/` and other non-code test assets.
+    Pytest and Vitest configuration belong to their configuration owner. The test runner loads
+    setup, helpers, data and configuration through the cases they support.
+  - Programs invoked directly by a Phase scenario belong to that scenario and retain their
+    declared output owners. A standard or explicitly selected test used by a scenario also
+    participates in the paired baseline.
+  - The runner receives only case selectors. Required setup, helpers, configuration and data remain
+    deliverables and their changes require rerunning the affected cases. Runtime protection for
+    Python bootstrap and the existing fixture, write and contract-basis rules govern modifications.
+    Structured subtask outputs cannot claim a file already owned by a different Step.
 - Each Phase's tests remain in the suite as regression. A Step inherits, and may update, the
   executable test assets its same-level Steps of earlier Phases left: a development Step the baselines
   its earlier counterparts authored, a verification Step its level's earlier supplement roots. Its

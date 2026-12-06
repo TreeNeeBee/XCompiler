@@ -23,6 +23,8 @@ import { architectureImplementationPaths, pathCoveredByOutputs } from '../domain
 import { getLanguageProfile } from '../application/execution/language_support.js';
 import {
   isExecutableTestPath,
+  isTestCodeAssetPath,
+  type TestAssetContext,
   isRuntimeOwnedVerificationTestPath,
   verificationSupplementRoot,
 } from '../domain/quality/test_assets.js';
@@ -537,7 +539,7 @@ export function calibrateLanguageStepOwnership(
     language: Language;
     intent?: string;
     architectureModules?: ArchitectureModule[];
-    inspectors?: ReadonlySet<string>;
+    testAssets?: TestAssetContext;
   },
 ): Step[] {
   const profile = getLanguageProfile(args.language);
@@ -563,27 +565,17 @@ export function calibrateLanguageStepOwnership(
     }
   }
 
-  const movedTests: Array<{ from: Step; output: string; sourcePhase: Step['phase'] }> = [];
   for (const step of out) {
     const sourcePhase =
       V_MODEL_TEST_TO_SOURCE_PHASE[step.phase as keyof typeof V_MODEL_TEST_TO_SOURCE_PHASE];
     if (!sourcePhase) continue;
-    const kept: string[] = [];
-    for (const output of step.outputs) {
-      if (isExecutableTestPath(output, args.language, args.inspectors)) {
-        movedTests.push({ from: step, output, sourcePhase });
-      } else {
-        kept.push(output);
-      }
-    }
-    step.outputs = dedup(kept);
-  }
-
-  for (const item of movedTests) {
-    const target = findIterationStep(out, item.from.iterationId ?? 'P1', item.sourcePhase);
+    const target = findIterationStep(out, step.iterationId ?? 'P1', sourcePhase);
     if (!target) continue;
-    target.outputs = dedup([...target.outputs, item.output]);
-    item.from.inputs = dedup([...item.from.inputs, item.output]);
+    const moved = step.outputs.filter((output) => isTestCodeAssetPath(output, args.language, args.testAssets));
+    if (moved.length === 0) continue;
+    step.outputs = step.outputs.filter((output) => !moved.includes(output));
+    target.outputs = dedup([...target.outputs, ...moved]);
+    step.inputs = dedup([...step.inputs, ...moved]);
   }
 
   return out;
@@ -1148,9 +1140,9 @@ function flattenSubTaskTexts(tasks: StepSubtask[]): string[] {
  * 则补充一个遵循相同门禁的验证 Step；基线测试文件仍由 CODE 阶段拥有。
  */
 export function calibratePlanCoverage(
-  steps: Step[], language: Language = 'python', locale: Locale = 'en', inspectors?: ReadonlySet<string>,
+  steps: Step[], language: Language = 'python', locale: Locale = 'en', testAssets?: TestAssetContext,
 ): Step[] {
-  const withPairedTestAssets = ensurePairedTestAssets(steps, language, locale, inspectors);
+  const withPairedTestAssets = ensurePairedTestAssets(steps, language, locale, testAssets);
   const stepById = new Map(withPairedTestAssets.map((s) => [s.id, s] as const));
   const codeExtensions = getLanguageProfile(language).codeExtensions;
   const isInitOnly = (s: Step): boolean => {
@@ -1217,7 +1209,7 @@ export function calibratePlanCoverage(
       phase: 'UNIT_TEST',
     });
     const testOutputs = uncovered.map((codeStep) => {
-      const existing = codeStep.outputs.find((output) => isExecutableTestPath(output, language, inspectors));
+      const existing = codeStep.outputs.find((output) => isExecutableTestPath(output, language, testAssets));
       if (existing) return existing;
       const testOutput = uniqueRunnableTestPath(codeStep, 'UNIT_TEST', language, usedPaths);
       usedPaths.add(testOutput);
@@ -1260,10 +1252,10 @@ export function calibratePlanCoverage(
     };
   });
 
-  return ensurePairedTestAssets([...rewired, ...syntheticSteps], language, locale, inspectors);
+  return ensurePairedTestAssets([...rewired, ...syntheticSteps], language, locale, testAssets);
 }
 
-function ensurePairedTestAssets(steps: Step[], language: Language, locale: Locale, inspectors?: ReadonlySet<string>): Step[] {
+function ensurePairedTestAssets(steps: Step[], language: Language, locale: Locale, testAssets?: TestAssetContext): Step[] {
   const out = steps.map((step) => ({
     ...step,
     inputs: dedup(step.inputs.filter((path) => !isRuntimeOwnedVerificationTestPath(path))),
@@ -1290,31 +1282,25 @@ function ensurePairedTestAssets(steps: Step[], language: Language, locale: Local
       );
       if (sourceSteps.length === 0) continue;
 
-      const movedFromTests = testSteps.flatMap((step) =>
-        step.outputs.filter((output) => isExecutableTestPath(output, language, inspectors)),
-      );
+      const isTestCode = (path: string) => isTestCodeAssetPath(path, language, testAssets);
+      const isTestCase = (path: string) => isExecutableTestPath(path, language, testAssets);
+      const movedFromTests = testSteps.flatMap((step) => step.outputs.filter(isTestCode));
       for (const testStep of testSteps) {
-        testStep.outputs = testStep.outputs.filter(
-          (output) => !isExecutableTestPath(output, language, inspectors),
-        );
+        testStep.outputs = testStep.outputs.filter((output) => !isTestCode(output));
       }
 
-      const sourceAssets = sourceSteps.flatMap((step) =>
-        step.outputs.filter((output) => isExecutableTestPath(output, language, inspectors)),
-      );
-      const declaredInputs = testSteps.flatMap((step) =>
-        step.inputs.filter((input) => isExecutableTestPath(input, language, inspectors)),
-      );
-      let testAssets = dedup([...sourceAssets, ...movedFromTests, ...declaredInputs]);
+      const sourceAssets = sourceSteps.flatMap((step) => step.outputs.filter(isTestCode));
+      const declaredCases = testSteps.flatMap((step) => step.inputs.filter(isTestCase));
+      const requiredAssets = dedup([...sourceAssets, ...movedFromTests, ...declaredCases]);
+      const testCases = requiredAssets.filter(isTestCase);
       const owner = sourceSteps[0]!;
-      let assetsToAssign = dedup([...movedFromTests, ...declaredInputs])
-        .filter((asset) => !sourceAssets.includes(asset));
-      if (testAssets.length === 0) {
+      if (testCases.length === 0) {
         const generated = uniqueRunnableTestPath(owner, testPhase, language, usedPaths);
         usedPaths.add(generated);
-        testAssets = [generated];
-        assetsToAssign = [generated];
+        testCases.push(generated);
+        requiredAssets.push(generated);
       }
+      const assetsToAssign = requiredAssets.filter((asset) => !sourceAssets.includes(asset));
       owner.outputs = dedup([...owner.outputs, ...assetsToAssign]);
 
       const testCommand = language === 'typescript' ? 'npm test / Vitest' : 'pytest';
@@ -1324,7 +1310,7 @@ function ensurePairedTestAssets(steps: Step[], language: Language, locale: Local
           // The marker stays English in every language: it is how a re-calibration finds its own block.
           const contract = calibrationText(locale).pairedAuthoring;
           sourceStep.systemPrompt += `\n\n${sourceMarker}${contract.prompt({ sourcePhase, testPhase,
-            testAssets: testAssets.join(', '), integration: sourcePhase === 'DETAILED_DESIGN' })}`;
+            testAssets: testCases.join(', '), integration: sourcePhase === 'DETAILED_DESIGN' })}`;
           sourceStep.acceptance += contract.acceptance(testPhase);
         }
         sourceStep.tools = ensureEssentialToolRefs(sourceStep);
@@ -1332,12 +1318,12 @@ function ensurePairedTestAssets(steps: Step[], language: Language, locale: Local
 
       const validationMarker = 'V-model independent acceptance contract';
       for (const testStep of testSteps) {
-        testStep.inputs = dedup([...testStep.inputs, ...testAssets]);
+        testStep.inputs = dedup([...testStep.inputs, ...requiredAssets]);
         const supplementalRoot = verificationSupplementRoot(testStep);
         if (!testStep.systemPrompt.includes(validationMarker)) {
           const contract = calibrationText(locale).independentAcceptance;
           testStep.systemPrompt += `\n\n${validationMarker}${contract.prompt({ testPhase,
-            testAssets: testAssets.join(', '), supplementalRoot, testCommand })}`;
+            testAssets: testCases.join(', '), supplementalRoot, testCommand })}`;
           testStep.acceptance += contract.acceptance(testCommand);
         }
         testStep.tools = ensureEssentialToolRefs(testStep);

@@ -1,5 +1,6 @@
 import type { ArchitectureModule, Language, PlanIntent, Step } from './execution_plan.js';
 import { getLanguageContract } from './language_contract.js';
+import { isExecutableTestPath, testAssetContext } from '../quality/test_assets.js';
 
 export interface ArchitectureDemandInput {
   requirementDigest: string;
@@ -280,6 +281,7 @@ export function validateArchitectureContract(
 ): ArchitectureContractIssue[] {
   const issues: ArchitectureContractIssue[] = [];
   const profile = getLanguageContract(language);
+  const testAssets = testAssetContext(undefined, modules.flatMap((module) => module.testPaths));
   const designSteps = steps.filter((step) => step.phase === 'HIGH_LEVEL_DESIGN');
   const codeSteps = steps.filter((step) => step.phase === 'CODE');
   const testSteps = steps.filter((step) => step.phase === 'MODULE_TEST');
@@ -317,8 +319,8 @@ export function validateArchitectureContract(
       allAssetPaths.add(assetPath);
     }
     for (const testPath of module.testPaths) {
-      if (!isTestPath(testPath, profile.codeExtensions)) {
-        issues.push({ message: `${module.id} testPath must be a target-language file under tests/: ${testPath}` });
+      if (!isExecutableTestPath(testPath, language, testAssets)) {
+        issues.push({ message: `${module.id} testPath must be an executable target-language case under tests/: ${testPath}` });
       }
       allTestPaths.add(testPath);
     }
@@ -474,10 +476,6 @@ function isRuntimeAssetPath(path: string, extensions: readonly string[]): boolea
     !path.endsWith('/') &&
     !extensions.some((extension) => path.endsWith(extension))
   );
-}
-
-function isTestPath(path: string, extensions: readonly string[]): boolean {
-  return path.startsWith('tests/') && extensions.some((extension) => path.endsWith(extension));
 }
 
 function normalizePath(path: string): string {

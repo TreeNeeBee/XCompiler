@@ -3,8 +3,8 @@ import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.j
 import { STEP_TYPE_ORDER, VERIFICATION_STEP_TYPES, type Step } from '../../domain/steps/step.js';
 import { isActiveTicket, isCorrectiveTicket, type BugTicket, type ChangeRequestTicket } from '../../domain/tickets/ticket.js';
 import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
-import { developmentBaselineTestAssetPaths } from '../../domain/quality/test_assets.js';
-import { materializedInspectorPaths } from '../execution/earlier_phase_test_owners.js';
+import { developmentBaselineTestAssetPaths, testAssetContext } from '../../domain/quality/test_assets.js';
+import { changedTestSupportPaths } from '../execution/execution_context.js';
 import type { TicketDelivery } from '../../domain/tickets/ticket_review.js';
 import type { ProblemReview } from '../../domain/tickets/ticket_review.js';
 import type { TicketReviewPort, TicketReviewPayload } from '../execution/ticket_review_request.js';
@@ -100,7 +100,7 @@ export class TicketAcceptanceService {
       .sort((a, b) => STEP_TYPE_ORDER[a.type] - STEP_TYPE_ORDER[b.type]);
     const target = await state.requireStep(ticket.targetStepId);
     const downstream = steps.filter(step => STEP_TYPE_ORDER[step.type] > STEP_TYPE_ORDER[target.type]);
-    await this.restoreSkippedLegacyVerification(ticket, target, steps, registration, state, workflow);
+    await this.restoreSkippedLegacyVerification(ticket, target, registration, state, workflow);
     const previous = ticket.acceptanceRecords.find(record =>
       record.requestId === delivery.requestId && record.verdict.decision === 'accept');
     let proposed = previous?.verdict.propagation ?? null;
@@ -266,7 +266,6 @@ export class TicketAcceptanceService {
   private async restoreSkippedLegacyVerification(
     ticket: ChangeRequestTicket,
     target: Step,
-    phaseSteps: readonly Step[],
     registration: TicketRegistrationService,
     state: ProjectStateService,
     workflow: TicketWorkflow,
@@ -289,12 +288,19 @@ export class TicketAcceptanceService {
     if (project.objectType !== 'project' || change.objectType !== 'changelist' ||
         change.ticketId !== parent.id || change.commit !== parentDelivery.candidateRevision) return;
     const phase = await state.requirePhase(previous.phaseId);
-    const baseline = developmentBaselineTestAssetPaths(previous, project.language, materializedInspectorPaths(phase, phaseSteps));
-    const affected = baseline.filter(path => change.entries.some(entry => entry.path === path));
+    const testAssets = testAssetContext(phase.deliveryGate, phase.moduleTestPaths);
+    const baseline = developmentBaselineTestAssetPaths(previous, project.language, testAssets);
+    const changed = change.entries.map(entry => entry.path);
+    const changedCases = baseline.filter(path => changed.includes(path));
+    const changedSupport = changedTestSupportPaths(previous, changed, project.language, testAssets);
+    const affected = [...new Set([...changedCases, ...changedSupport])];
     if (affected.length === 0) return;
+    const cases = changedSupport.length > 0 ? baseline : changedCases;
     const prior = paired.qualityAssessmentId ? await this.repository.read(paired.qualityAssessmentId) : undefined;
-    if (prior?.objectType === 'quality-assessment' && prior.passed && prior.createdAt >= change.createdAt &&
-        affected.every(path => prior.verificationRuns?.some(run => run.selectors.includes(path)))) return;
+    if (prior?.objectType === 'quality-assessment' && prior.passed && prior.createdAt >= change.createdAt && cases.length > 0 &&
+        cases.every(path => prior.verificationRuns?.some(run => changedSupport.length > 0
+          ? prior.scope === 'full-step' && run.cwd === '.' && run.executedSelectors?.includes(path)
+          : run.selectors.includes(path)))) return;
 
     const existing = (await workflow.list()).find(candidate => candidate.type === 'change-request' &&
       candidate.parentChangeRequestId === parent.id && candidate.targetStepId === paired.id && candidate.state !== 'cancelled');
@@ -308,7 +314,9 @@ export class TicketAcceptanceService {
         before: parent.contractDelta.before, after: parent.contractDelta.after, affectedArtifacts: affected,
       },
       implementationPlan: ['Run this Step’s declared tests on the updated candidate and record the result.'],
-      verificationGate: [`Pass the ${paired.name} gate on the updated baseline: ${affected.join(', ')}.`],
+      verificationGate: [cases.length > 0
+        ? `Pass the ${paired.name} gate on the updated baseline: ${cases.join(', ')}.`
+        : `Pass the ${paired.name} gate on the updated baseline.`],
     });
     await registration.register(correction.id);
     if (correction.state !== 'closed' && (paired.state === 'closed' || paired.state === 'delivered')) {

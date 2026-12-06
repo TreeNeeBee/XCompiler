@@ -167,6 +167,7 @@ REQUIREMENT_ANALYSIS -> HIGH_LEVEL_DESIGN -> DETAILED_DESIGN -> CODE -> UNIT_TES
 - Step 的 inputs/outputs 是可审计产物图，必须逐项填写精确文件路径；禁止使用 src/**/*.ts、tests/** 等 glob 或目录选择器。tsconfig 内容可以使用 glob，但 Planner JSON 不可以。
 - 当前阶段要新增或更新的 Phase 场景检查脚本，须在负责的 Step 中声明精确输出路径，并把冻结的检查命令和参数交给该 Step。子任务创建或修改文件时，在结构化 outputs 中列出路径，并在拥有该文件的 Step 下安排工作。
 - REQUIREMENT_ANALYSIS 拥有功能基线测试；HIGH_LEVEL_DESIGN 拥有模块基线测试和 architectureModules.testPaths；DETAILED_DESIGN 拥有集成基线测试；CODE 拥有单元基线测试及产品源码/运行时资产。
+- tests/ 下可执行用例的文件名采用 ${profile.id === 'typescript' ? '*.test.ts、*.spec.ts 或相应的 .tsx 形式' : 'test_*.py 或 *_test.py'}。测试初始化、辅助代码、夹具和运行器配置由所属 Step 声明产出，验证阶段将所需辅助文件声明为输入。运行器用例清单只登记可执行用例。
 - greenfield 项目由某个 CODE Step 产出项目类型所需的入口：application/mixed 需要可直接运行、复用 CODE 模块并对 \`--help\` 输出用法说明的 ${profile.id === 'typescript' ? '`src/main.ts`' : '`src/main.py` 或包 `__main__.py`'}；library/mixed 需要${profile.id === 'typescript' ? ' `src/index.ts` 或等价的公共 API 模块' : '稳定的公共 API 模块'}，并写入 API 指南。增量开发保留已有入口。
 - UNIT_TEST / INTEGRATION_TEST / MODULE_TEST / FUNCTIONAL_TEST 把配对基线作为 inputs，${profile.id === 'python' ? '并负责验证报告和交付文档。FUNCTIONAL_TEST 也可以负责 Phase 场景检查脚本。' : '并只拥有验证报告/交付文档。'}风险补充测试的精确 root 由 Runtime 在执行时分配，Planner JSON 的任何 Step inputs/outputs 都不得预先声明 supplement、supplemental 或 tests/verification 路径。
 
@@ -175,7 +176,7 @@ REQUIREMENT_ANALYSIS -> HIGH_LEVEL_DESIGN -> DETAILED_DESIGN -> CODE -> UNIT_TES
 architectureModules 只能描述当前 phase 的产品/业务源码模块：
 - sourcePaths 必须是 src/ 下的目标语言源码文件，不能是目录，不能是 tests/、docs/、README、fixtures、utils 或报告文件。
 - assetPaths 可选，只能包含 src/ 下随产品交付并在运行时使用的非代码文件（例如模板、schema、静态资源）；不得放测试 fixture、样例输入、临时输出或文档。
-- testPaths 必须是 tests/ 下的目标语言测试文件，不能是目录。
+- testPaths 必须填写 tests/ 下可执行的目标语言模块契约用例路径。
 - 配对基线使用的 fixtures、辅助工具、样例输入和临时输出应归配对左侧 Step 的 outputs 或 subTasks 管理。这些路径不得登记为 architectureModules。
 
 只返回严格 JSON：
@@ -705,6 +706,7 @@ const messages: Messages = {
         '只传递输出类参数，例如 -v、-q、--tb 和 -p no:cacheprovider。',
       scopeNotAllowed: (requested, gate) => `未执行任何测试：${requested} 不属于 Runtime 固定的本步门禁（${gate}）。` +
         '请使用声明的门禁或省略选择器；其他范围的复测须交对应验证方处理。门禁通过不代表本次请求的测试通过。',
+      emptyGate: '本步门禁没有可执行用例，未运行测试。',
       pytestWithoutVerdict: {
         3: 'pytest 在任何测试得出结论之前因内部错误停止。没有测试失败；' +
           '请阅读上面的错误（通常是 conftest.py 或插件的问题），修好后再运行。',
@@ -1084,7 +1086,7 @@ ${opts.phasePlan}
   requirementDigest、globalPrompt、dependencies、architectureModules 或 steps。
 - 如果 ${opts.phaseId} 横跨多个关注点（领域逻辑、CLI/API、文件 I/O、外部集成、流程编排、测试），必须在 architectureModules 中体现当前 phase 的模块边界，并在 HIGH_LEVEL_DESIGN/CODE/MODULE_TEST 的 subTasks 下分解模块级工作。
 - architectureModules.sourcePaths 只能是 src/ 下的产品源码文件；随产品交付的运行时非代码资产写入 assetPaths。不要把 tests/fixtures、tests/utils、样例输入、临时输出、目录或文档登记为架构模块。
-- architectureModules.testPaths 只能填写由 HIGH_LEVEL_DESIGN 创建、MODULE_TEST 读取执行的模块契约测试（通常为 tests/modules/*）；CODE 必须另行输出单元测试，禁止与这些 testPaths 重复。
+- architectureModules.testPaths 只能填写由 HIGH_LEVEL_DESIGN 创建、MODULE_TEST 执行的模块契约用例（通常位于 tests/modules/）。测试初始化、辅助代码、夹具、运行器配置和仅供 Phase 场景直接运行的脚本由其所属 Step 单独声明。CODE 必须另行输出单元测试，禁止与这些 testPaths 重复。
 - dependencies 只写当前 phase 需要的包名；Python 必须包含 pytest；不要输出 requirements.txt。只使用真实发布的包名，不要按所需功能臆造包名。
 - 当前 phase 必须包含标准 V 模型 8 个宏 Step，并满足同步测试设计规则。
 
@@ -1238,11 +1240,11 @@ ${opts.phasePlan}
       blockedByNotGaps: '不要把无法获得的配对测试指标当作测得值报告。下游前置条件写入 blockedBy，具体缺陷用结构化 findings 记录，gaps 只记录本步骤负责的工作缺口。',
     },
     invalidSupplementRepair: (root, files, language) => [
-      `本 Step 补充测试目录（${root}）下的以下文件不是可执行测试：`,
+      `本 Step 补充测试目录（${root}）下的以下文件缺少可执行用例：`,
       ...files.map((detail) => `- ${detail}`),
-      '那里的每个文件都会作为本 Step 测试套件的一部分运行，并计为它的补充测试之一。请把每个文件的内容替换为针对本 Step 验证范围的可执行测试用例（' +
+      'Runtime 已将这些文件选入本 Step 的固定测试套件。请为每个文件补上本 Step 验证范围内的可执行用例（' +
         (language === 'typescript' ? 'it() 或 test() 调用' : 'test_* 函数') + '）。',
-      '探针、测量脚本和辅助代码不应放在那里；覆盖率由 Runtime 自行测量。只要还有这样的文件，本 Step 就无法交付。',
+      '选中的测试用例会加载所需的初始化和辅助文件，覆盖率由 Runtime 采集。交付本 Step 前请修复上述文件。',
     ].join('\n'),
     executorFeedbackVerifyOk: 'outputs 校验通过。如已完成，请把 done 设为 true 且 actions=[]。',
     executorFeedbackVerifyMissing: (paths: string) => `outputs 仍缺失：${paths}。请继续。`,

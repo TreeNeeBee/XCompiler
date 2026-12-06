@@ -172,6 +172,7 @@ Strict output ownership:
 - Step inputs/outputs form an auditable artifact graph and must list exact file paths. Do not use globs or directory selectors such as src/**/*.ts or tests/**. Globs may appear inside tsconfig content, never in Planner JSON.
 - For a Phase scenario inspection program that this phase creates or updates, declare its exact path in the producing Step's outputs. Give the owning Step the inspection command and its arguments. List an artifact a subtask creates or modifies in its structured outputs, and put work on a Step-owned file under that Step.
 - REQUIREMENT_ANALYSIS owns functional baseline tests; HIGH_LEVEL_DESIGN owns module baseline tests and architectureModules.testPaths; DETAILED_DESIGN owns integration baseline tests; CODE owns unit baseline tests plus product source/runtime assets.
+- Name runnable cases under tests/ using ${profile.id === 'typescript' ? '*.test.ts, *.spec.ts or their .tsx equivalents' : 'test_*.py or *_test.py'}. Declare setup, helpers, fixtures and test-runner configuration with their owning Step, and list required support as verification inputs. Keep these paths and scenario-only programs out of runner case lists.
 - For greenfield projects, a CODE Step outputs the entry the project type needs: application/mixed needs ${profile.id === 'typescript' ? '`src/main.ts`' : '`src/main.py` or a package `__main__.py`'} that runs directly, reuses the CODE modules and answers \`--help\` with usage text; library/mixed needs ${profile.id === 'typescript' ? '`src/index.ts` or an equivalent public API module' : 'a stable public API module'}, documented in the API guide. Incremental work keeps the existing entries.
 - UNIT_TEST / INTEGRATION_TEST / MODULE_TEST / FUNCTIONAL_TEST consume paired baselines and own ${profile.id === 'python' ? 'validation reports/delivery docs. FUNCTIONAL_TEST may also own a Phase scenario inspection script.' : 'only validation reports/delivery docs.'} Runtime assigns the exact risk-supplement root when the Step executes; no Step inputs/outputs in Planner JSON may predeclare supplement, supplemental, or tests/verification paths.
 
@@ -180,7 +181,7 @@ Return only the current phase's dependencies, architectureModules, and steps. Co
 architectureModules may describe only product/business source modules for the current phase:
 - sourcePaths must be target-language source files under src/. They must not be directories, tests/, docs/, README, fixtures, utils, or report files.
 - assetPaths is optional and may contain only non-code files under src/ that ship with and are used by the product at runtime (for example templates, schemas, or static assets). Do not put test fixtures, sample inputs, temporary outputs, or documentation there.
-- testPaths must be target-language test files under tests/. They must not be directories.
+- testPaths must name executable target-language module contract cases under tests/.
 - Paired baseline fixtures, helpers, sample inputs, and temporary outputs belong to the corresponding left-side Step's outputs or subTasks. Keep these paths out of architectureModules.
 
 Return strict JSON only:
@@ -713,6 +714,7 @@ const messages: Messages = {
       scopeNotAllowed: (requested, gate) => `No tests executed: ${requested} is outside this Runtime-owned gate (${gate}). ` +
         'Use the declared gate or omit selectors. Verification of another scope must be routed to its owning verifier; ' +
         'a passing gate is not evidence that the requested tests passed.',
+      emptyGate: 'No tests executed because this Runtime-owned gate has no executable test cases.',
       pytestWithoutVerdict: {
         3: 'pytest stopped on an internal error before any test reached a verdict. No test failed; ' +
           'read the error above (often a conftest.py or plugin problem) and fix that before running again.',
@@ -1104,7 +1106,7 @@ Return a full V-model StepPlan only for ${opts.phaseId}:
   architectureModules, or steps.
 - If ${opts.phaseId} spans multiple concerns (domain logic, CLI/API, file I/O, external integration, orchestration, tests), declare architectureModules for this phase and map module-level work under HIGH_LEVEL_DESIGN/CODE/MODULE_TEST subTasks.
 - architectureModules.sourcePaths may only contain product source files under src/. Put product runtime non-code files in assetPaths. Do not register tests/fixtures, tests/utils, sample inputs, temporary outputs, directories, or docs as architecture modules.
-- architectureModules.testPaths must be module-contract tests authored by HIGH_LEVEL_DESIGN and executed by MODULE_TEST (normally tests/modules/*). CODE must author separate unit tests and must not repeat these testPaths.
+- architectureModules.testPaths must name executable module-contract cases authored by HIGH_LEVEL_DESIGN and executed by MODULE_TEST (normally under tests/modules/). Keep setup files, helpers, fixtures, test-runner configuration and scenario-only programs out of testPaths. CODE must author separate unit tests and must not repeat these testPaths.
 - dependencies contains only packages required by this phase; Python must include pytest; never output requirements.txt. Use only real, published package names; never invent one from the capability it should provide.
 - This phase must contain the canonical eight V-model macro Steps and synchronous paired test-design outputs.
 
@@ -1277,13 +1279,13 @@ Return strict JSON StepPlan for the current phase only.`,
       blockedByNotGaps: 'Do not report unavailable paired-test metrics as measured values. Record downstream preconditions in blockedBy, and include concrete defects as typed findings. The gaps list is for shortfalls in work this Step owns.',
     },
     invalidSupplementRepair: (root, files, language) => [
-      `These files under this Step's verification supplement root (${root}) are not executable tests:`,
+      `These supplemental test files under ${root} need executable cases:`,
       ...files.map((detail) => `- ${detail}`),
-      'Every file there runs as part of this Step\'s suite and counts as one of its supplements. Replace each ' +
+      'Runtime selected these files for this Step\'s frozen suite. Replace each ' +
         'file\'s content with an executable test case for this Step\'s verification scope (' +
         (language === 'typescript' ? 'an it() or test() call' : 'a test_* function') + ').',
-      'Probes, measurement scripts and helper code do not belong there; Runtime measures coverage itself. ' +
-        'This Step cannot deliver while any of these remain.',
+      'Setup and helper files are loaded by the selected cases. Runtime measures coverage itself. ' +
+        'Fix the listed files before delivering this Step.',
     ].join('\n'),
     executorFeedbackVerifyOk:
       'outputs verified. If you are done, set done=true and actions=[].',

@@ -114,6 +114,25 @@ describe('calibratePlanCoverage', () => {
     expect(out[3]!.inputs).toContain('tests/test_integration_s000.py');
   });
 
+  it('synthesizes a runnable case for a support-only baseline while preserving the setup, helper and fixture', () => {
+    const setup = 'tests/conftest.py';
+    const helper = 'tests/helpers/format.py';
+    const fixture = 'tests/fixtures/input.json';
+    const out = calibratePlanCoverage([
+      mkStep({ id: 'S001', phase: 'CODE', outputs: ['src/main.py', setup, fixture] }),
+      mkStep({ id: 'S002', phase: 'UNIT_TEST', inputs: [fixture],
+        outputs: ['docs/05-unit-test.md', helper], dependsOn: ['S001'] }),
+    ]);
+
+    const generated = 'tests/test_unit_s001.py';
+    expect(out[0]!.outputs).toEqual(expect.arrayContaining([setup, helper, fixture, generated]));
+    expect(out[1]!.outputs).toEqual(['docs/05-unit-test.md']);
+    expect(out[1]!.inputs).toEqual(expect.arrayContaining([setup, helper, fixture, generated]));
+    expect(out[1]!.systemPrompt).toContain(generated);
+    for (const support of [setup, helper, fixture]) expect(out[1]!.systemPrompt).not.toContain(support);
+    expect(calibratePlanCoverage(out)).toEqual(out);
+  });
+
   it('drops planner-declared supplement paths instead of promoting them to baseline ownership', () => {
     const steps: Step[] = [
       mkStep({

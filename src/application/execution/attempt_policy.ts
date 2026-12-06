@@ -15,7 +15,7 @@ import { defaultQualityGateForPhase } from '../../domain/quality/stage_quality.j
 import {
   developmentBaselineTestAssetPaths,
   pairedTestAssetPaths,
-  planInspectorPaths,
+  planTestAssetContext,
 } from '../../domain/quality/test_assets.js';
 import type { DomainLog } from '../../domain/observability/records.js';
 import { failureMissingOutputs, type AttemptFailure } from './failure_classification.js';
@@ -461,10 +461,10 @@ export function resolveAttemptVerificationScope(
   executionStep: Step,
   ticket: Ticket,
 ): AttemptVerificationScope {
-  const inspectors = planInspectorPaths(plan);
+  const testAssets = planTestAssetContext(plan);
   const currentTestArgs = isVerificationPhase(executionStep.phase)
-    ? pairedTestAssetPaths(plan.steps, executionStep, plan.language, inspectors)
-    : developmentBaselineTestAssetPaths(executionStep, plan.language, inspectors);
+    ? pairedTestAssetPaths(plan.steps, executionStep, plan.language, testAssets)
+    : developmentBaselineTestAssetPaths(executionStep, plan.language, testAssets);
   const verificationStepId = ticket.type === 'bug'
     ? ticket.failure.verificationStepId
     : ticket.type === 'enhancement'
@@ -507,7 +507,7 @@ export function resolveAttemptVerificationScope(
   const verificationStep = plan.steps.find((step) => step.id === verificationStepId);
   if (!verificationStep) return { testArgs: currentTestArgs, inheritedFromTicket: false };
   return {
-    testArgs: pairedTestAssetPaths(plan.steps, verificationStep, plan.language, inspectors),
+    testArgs: pairedTestAssetPaths(plan.steps, verificationStep, plan.language, testAssets),
     inheritedFromTicket: true,
     verificationStepId: verificationStep.id,
     verificationPhase: verificationStep.phase,

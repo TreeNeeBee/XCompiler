@@ -415,6 +415,7 @@ export interface Messages {
       coverageReportOutside: (report: string) => string;
       refusedOptions: (options: string) => string;
       scopeNotAllowed: (requested: string, gate: string) => string;
+      emptyGate: string;
       /** Why a pytest exit reached no verdict, by exit code. */
       pytestWithoutVerdict: Readonly<Record<3 | 4 | 5, string>>;
       importDepth: (specifier: string, testPath: string, directory: string, prefix: string) => string;
@@ -667,7 +668,7 @@ export interface Messages {
       onlyExecutionDeferred: string;
       blockedByNotGaps: string;
     };
-    /** Files under a verification supplement root that are not executable tests. */
+    /** Supplemental case files that do not declare executable cases. */
     invalidSupplementRepair: (root: string, files: readonly string[], language: 'python' | 'typescript') => string;
     executorFeedbackVerifyOk: string;
     executorFeedbackVerifyMissing: (paths: string) => string;

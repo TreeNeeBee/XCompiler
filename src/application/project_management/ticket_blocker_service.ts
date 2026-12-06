@@ -3,7 +3,7 @@ import type { PersistedDomainObject } from '../../domain/objects/persisted.js';
 import { reviseObjectEnvelope } from '../../domain/objects/object_envelope.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import type { ActorRegistration } from '../../domain/project_management/actor.js';
-import { TicketSchema, type Ticket, type WorkTicket } from '../../domain/tickets/ticket.js';
+import { isActiveTicket, TicketSchema, type BugTicket, type Ticket, type WorkTicket } from '../../domain/tickets/ticket.js';
 import { createDomainEvent } from '../observability/domain_event_factory.js';
 import { TicketCatalog } from './ticket_catalog.js';
 import { TicketLifecycleService, releaseCapacityFor } from './ticket_lifecycle_service.js';
@@ -99,9 +99,15 @@ export class TicketBlockerService {
   }
 
   async release(blocker: Ticket): Promise<void> {
-    const blocked = (await this.catalog.list()).filter((ticket) =>
-      ticket.blockedByTicketIds.includes(blocker.id));
-    for (const ticket of blocked) await this.releaseFrom(ticket, blocker.id);
+    const tickets = await this.catalog.list();
+    const blocked = tickets.filter(ticket => ticket.blockedByTicketIds.includes(blocker.id));
+    const duplicateWaiters = blocker.type === 'bug' ? await this.duplicateReportingWaiters(blocker, tickets) : undefined;
+    const sharedBugRelease = blocker.type === 'bug' && blocker.duplicateTicketIds.length > 0 &&
+      blocked.filter(ticket => ticket.state === 'pending' && ticket.blockedByTicketIds.length === 1).length > 1;
+    for (const ticket of blocked) {
+      // A Story, its recheck, and duplicate-reporting CRs can all use the same actor.
+      await this.releaseFrom(ticket, blocker.id, { resume: !sharedBugRelease && !duplicateWaiters?.has(ticket.id) });
+    }
   }
 
   /** Drops one blocker from one Ticket, for a blocker that is still open but must not hold it. */
@@ -117,10 +123,13 @@ export class TicketBlockerService {
   async prepareReleaseFrom(
     blocked: Ticket,
     blockerId: ObjectId,
-    options: { resume?: boolean } = {},
+    options: { resume?: boolean; replacementId?: ObjectId } = {},
   ): Promise<PersistedDomainObject[]> {
     if (!blocked.blockedByTicketIds.includes(blockerId)) return [];
     const blockers = blocked.blockedByTicketIds.filter((id) => id !== blockerId);
+    const replacementId = options.replacementId;
+    const addedReplacement = replacementId !== undefined && !blockers.includes(replacementId);
+    if (addedReplacement) blockers.push(replacementId);
     if (options.resume !== false && blockers.length === 0 && blocked.state === 'pending') {
       const prepared = await this.lifecycle.prepareTransition(blocked, 'in_progress', {
         reasonCode: 'ticket.blocker_cleared',
@@ -138,8 +147,16 @@ export class TicketBlockerService {
     return [updated, createDomainEvent({
       projectId: blocked.projectId,
       aggregate: { id: blocked.id, objectType: 'ticket' },
-      eventType: 'ticket.blocker_removed',
-      payload: { blockerId, remainingBlockers: blockers.length },
+      eventType: replacementId ? 'ticket.blocker_replaced' : 'ticket.blocker_removed',
+      payload: {
+        blockerId,
+        remainingBlockers: blockers.length,
+        ...(replacementId ? {
+          replacementId,
+          addedReplacement,
+          traceEventCount: blocked.traceEventCount,
+        } : {}),
+      },
       phaseId: blocked.phaseId,
       stepId: blocked.stepId,
       ticketId: blocked.id,
@@ -147,6 +164,38 @@ export class TicketBlockerService {
       causationId: blockerId,
       objectRevision: updated.revision,
     })];
+  }
+
+  /** A CR reporting a duplicate has no share of the disproved diagnosis's repair chain. */
+  async duplicateReportingWaiters(bug: BugTicket, tickets: readonly Ticket[]): Promise<Set<ObjectId>> {
+    const duplicateParents = new Map(tickets.flatMap(ticket =>
+      ticket.type === 'bug' && ticket.duplicateOfTicketId === bug.id && ticket.parentTicketId &&
+      ticket.state === 'pending' && ticket.pendingReason === 'duplicate' && bug.duplicateTicketIds.includes(ticket.id)
+        ? [[ticket.id, ticket.parentTicketId] as const] : []));
+    const waiters = new Set<ObjectId>();
+    if (duplicateParents.size === 0) return waiters;
+
+    const replacementTraceCounts = new Map<ObjectId, number>();
+    for (const event of await this.repository.list({ objectType: 'domain-event', projectId: bug.projectId })) {
+      if (event.objectType !== 'domain-event' || event.phaseId !== bug.phaseId || event.eventType !== 'ticket.blocker_replaced' ||
+        event.payload.replacementId !== bug.id || event.payload.addedReplacement !== true ||
+        typeof event.payload.traceEventCount !== 'number' || !event.causationId || !event.ticketId ||
+        duplicateParents.get(event.causationId) !== event.ticketId) continue;
+      replacementTraceCounts.set(event.ticketId, Math.max(
+        replacementTraceCounts.get(event.ticketId) ?? -1, event.payload.traceEventCount,
+      ));
+    }
+    for (const ticket of tickets) {
+      if (ticket.type !== 'change-request' || !isActiveTicket(ticket) || !ticket.blockedByTicketIds.includes(bug.id) ||
+        ticket.sourceTicketIds.includes(bug.id) || ticket.dependencyTicketIds.includes(bug.id) ||
+        bug.changeRequestTicketIds.includes(ticket.id)) continue;
+      const latestReplacement = replacementTraceCounts.get(ticket.id);
+      if (latestReplacement === undefined) continue;
+      const addedAgain = (await this.traces.list(ticket.id)).some(event => event.sequence > latestReplacement &&
+        event.eventType === 'escalated' && event.causationId === bug.id);
+      if (!addedAgain) waiters.add(ticket.id);
+    }
+    return waiters;
   }
 
   private async processingActor(ticket: Ticket): Promise<ActorRegistration> {

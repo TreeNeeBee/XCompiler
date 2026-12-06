@@ -68,7 +68,7 @@ import {
   calibrateArchitectureModulePaths,
   calibrateProducedInputGlobs,
 } from './calibration.js';
-import { planInspectorPaths } from '../domain/quality/test_assets.js';
+import { planTestAssetContext } from '../domain/quality/test_assets.js';
 import {
   hasExternalApiOrUrlRequirement,
   validateClarificationTurn,
@@ -561,7 +561,7 @@ export function buildPlan(
   const architectureModules = architectureDependencyCalibration.architectureModules;
   const draftDependencies = architectureDependencyCalibration.dependencies;
   const iterated = normalizeStepIterations(draft.steps, implementationPhases);
-  const inspectors = planInspectorPaths({ phaseId, implementationPhases, architectureModules });
+  const testAssets = planTestAssetContext({ phaseId, implementationPhases, architectureModules });
   const shaped = calibrateLanguageStepOwnership(
     calibrateProducedInputGlobs(calibrateVModelDependencies(
       calibrateDocPaths(calibrateStepShape(calibrateStepIds(iterated), locale), projectType),
@@ -569,13 +569,13 @@ export function buildPlan(
     {
       language,
       intent: opts.intent ?? 'greenfield',
-      architectureModules, inspectors,
+      architectureModules, testAssets,
     },
   );
   const mapped = calibrateArchitectureStepMappings(shaped, architectureModules);
   const contracted = injectArchitectureContractPrompts(mapped, architectureModules, locale);
   // 兜底：若 LLM 漏写了 UNIT_TEST 阶段或部分 CODE 没人覆盖，由 calibrationPlanCoverage 自动追加。
-  const steps = calibratePlanCoverage(contracted, language, locale, inspectors).map(withDefaultQualityGate);
+  const steps = calibratePlanCoverage(contracted, language, locale, testAssets).map(withDefaultQualityGate);
   // Python 依赖需要校准（剥离版本锁 / 重写幻觉 PyPI 包名）；其他语言仅做去重清洗。
   const dependencies =
     language === 'python'
@@ -1009,7 +1009,7 @@ export function parseDraftPlanJson(text: string, context?: DraftParseContext): D
       );
     }
     if (architectureModules.length > 0) {
-      const inspectors = planInspectorPaths({ phaseId: implementationPhases.find(phase => phase.status === 'current')?.id ?? 'P1',
+      const testAssets = planTestAssetContext({ phaseId: implementationPhases.find(phase => phase.status === 'current')?.id ?? 'P1',
         implementationPhases, architectureModules });
       const ownedSteps = calibrateLanguageStepOwnership(
         calibrateVModelDependencies(
@@ -1018,12 +1018,12 @@ export function parseDraftPlanJson(text: string, context?: DraftParseContext): D
         {
           language: context.language,
           intent: context.intent,
-          architectureModules, inspectors,
+          architectureModules, testAssets,
         },
       );
       const normalizedSteps = calibratePlanCoverage(
         calibrateArchitectureStepMappings(ownedSteps, architectureModules),
-        context.language, undefined, inspectors,
+        context.language, undefined, testAssets,
       ).map(withDefaultQualityGate);
       const contractIssues = validateArchitectureContract(
         architectureModules,

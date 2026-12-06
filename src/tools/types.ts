@@ -2,6 +2,7 @@ import type { Workspace } from '../workspace/workspace.js';
 import type { Sandbox } from '../sandbox/types.js';
 import type { AuditLogger } from '../audit/audit.js';
 import type { Language } from '../domain/planning/execution_plan.js';
+import type { TestAssetContext } from '../domain/quality/test_assets.js';
 import type { StepType } from '../domain/steps/step.js';
 import type { RecordReplayController } from '../application/record_replay/controller.js';
 import type { FileTreeSink } from './workspace_write.js';
@@ -126,6 +127,8 @@ export interface ToolContext {
   readChunkBytes?: number;
   /** Runtime-owned executable gate. Model-provided selectors cannot replace or widen this scope. */
   testGateArgs?: string[];
+  /** Declared file-level test selectors and Phase scenario programs for this plan. */
+  testAssetContext?: TestAssetContext;
   /** Original file-qualified test scopes bound to the delivered Bug under reporter verification. */
   originalBugTestSelectors?: readonly string[];
   /** Retain verified execution evidence for independent review of a Change Request. */

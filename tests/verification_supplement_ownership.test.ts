@@ -14,10 +14,8 @@ import { withFixtureExecutionRequests } from './support/execution_request_fixtur
 /**
  * A verification Step's own supplements are its own work.
  *
- * A live UNIT_TEST Step, with no coverage tool in its environment, wrote two probe scripts into its
- * supplement root. The next run's entry inspection rejected them before the Step ran — a defect
- * only that Step could repair, handed on as if its paired source owned it — and three attempts
- * failed in a second without a model call until the recurrence guard stopped the Ticket.
+ * Entry inspection cannot route an invalid supplemental test to its paired source. Setup and
+ * helper files in the same root are dependencies of the selected cases.
  */
 const PROBE = 'import json\n\nprint(json.dumps({"lines": 0}))\n';
 const TEST = 'from src.app import double\n\n\ndef test_double():\n    assert double(2) == 4\n';
@@ -37,18 +35,47 @@ beforeEach(async () => {
   // The validator and the attempt read only the language and the Steps of the plan here.
   plan = { language: 'python', intent: 'greenfield', projectType: 'application', requirementDigest: 'Parse input.', phaseId: 'P1',
     implementationPhases: [{ id: 'P1', title: 'Parser', objective: 'Parse input.', status: 'current', scope: ['parser'], deliverables: [], dependsOn: [] }], steps: [code, unit] } as unknown as Plan;
-  probe = `${verificationSupplementRoot(unit)}coverage_probe.py`;
+  probe = `${verificationSupplementRoot(unit)}test_coverage_probe.py`;
   await workspace.writeFile(probe, PROBE);
 });
 
 describe('the entry inspection', () => {
   it('does not fail a verification Step on its own supplements, but names them', async () => {
+    const root = verificationSupplementRoot(unit);
+    await workspace.writeFile(`${root}conftest.py`, 'import pytest\n');
+    await workspace.writeFile(`${root}support.py`, 'def prepare():\n    return {}\n');
     const validator = new TestPhaseValidator(workspace);
     const inspection = await validator.inspect(plan, unit);
     expect(inspection.ok).toBe(true);
     expect(inspection.invalid).toEqual([]);
+    expect(inspection.supplementalTestArgs).toEqual([probe]);
     expect(inspection.invalidSupplements).toEqual([`${probe}: no executable supplemental test case declaration found`]);
     expect(await validator.invalidSupplements(plan, unit)).toEqual(inspection.invalidSupplements);
+  });
+
+  it('keeps a paired source fixture out of the executable gate and enforces its ownership', async () => {
+    const fixture = 'tests/unit/conftest.py';
+    await workspace.writeFile(fixture, 'import pytest\n\n@pytest.fixture\ndef value():\n    return 2\n');
+    plan.steps[0]!.outputs.push(fixture);
+    unit.inputs.push(fixture);
+    const validator = new TestPhaseValidator(workspace);
+    const inspection = await validator.inspect(plan, unit);
+    expect(inspection.ok).toBe(true);
+    expect(inspection.testArgs).toEqual(['tests/unit/test_app.py']);
+    expect(inspection.invalid).toEqual([]);
+
+    unit.outputs.push(fixture);
+    expect((await validator.inspect(plan, unit)).invalid).toEqual([
+      expect.stringContaining(`may own supplements only under ${verificationSupplementRoot(unit)}: ${fixture}`),
+    ]);
+  });
+
+  it('rejects verification-owned test code outside the supplement root even outside tests/', async () => {
+    unit.outputs.push('test/test_private.py');
+    const inspection = await new TestPhaseValidator(workspace).inspect(plan, unit);
+    expect(inspection.invalid).toEqual([
+      expect.stringContaining(`may own supplements only under ${verificationSupplementRoot(unit)}: test/test_private.py`),
+    ]);
   });
 });
 

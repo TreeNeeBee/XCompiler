@@ -1,4 +1,5 @@
 import { TEST_FIXTURE_DIR } from '../../domain/quality/external_dependency.js';
+import { classifyTestAsset, developmentTestSupportPaths, type TestAssetContext } from '../../domain/quality/test_assets.js';
 import { isAllowedWrite } from '../../tools/types.js';
 import { isTestFilePath, normalizeGitPath } from './v_model_policy.js';
 import type { LanguageProfile } from './language_support.js';
@@ -130,6 +131,22 @@ export function computeStepAllowedWrites(step: Step, inherited: readonly string[
   // No plan declares the fixture directory and the instructions name it, so withholding it tells a
   // Step to write a fixture and then refuses the one path it was told to use.
   return withTestFixtureAccess([...step.outputs, ...inherited]);
+}
+
+/** Fixture-only changes need the owning tests to run even though the fixture is never a selector. */
+export function changedTestSupportPaths(
+  step: { readonly outputs: readonly string[] },
+  changedFiles: readonly string[],
+  language: Plan['language'],
+  testAssets?: TestAssetContext,
+): string[] {
+  const declared = new Set(developmentTestSupportPaths(step, language, testAssets));
+  return changedFiles.filter(file => {
+    if (declared.has(file)) return true;
+    if (!file.startsWith(`${TEST_FIXTURE_DIR}/`)) return false;
+    const role = classifyTestAsset(file, language, testAssets);
+    return role !== 'case' && role !== 'scenario';
+  });
 }
 
 export function stepContextChars(plan: Plan, step: Step): number {

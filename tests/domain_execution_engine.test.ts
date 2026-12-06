@@ -26,6 +26,8 @@ import { classifyFailure } from '../src/application/execution/failure_classifica
 import { reviseObjectEnvelope } from '../src/domain/objects/object_envelope.js';
 import { setLocale } from '../src/i18n/index.js';
 import { TicketWorkflow } from '../src/application/project_management/ticket_workflow.js';
+import { TicketBlockerService } from '../src/application/project_management/ticket_blocker_service.js';
+import { TicketRegistrationService } from '../src/application/project_management/ticket_registration_service.js';
 import { ProjectStateService } from '../src/application/project_management/project_state_service.js';
 import { DomainAuditTrail } from '../src/application/observability/domain_audit_trail.js';
 import { stepContextFingerprint, xcompilerBuildId } from '../src/application/identity/build_identity.js';
@@ -1445,6 +1447,69 @@ describe('ProjectOrchestrator', () => {
     });
     const events = objectsOf(await repository.list({ objectType: 'domain-event' }), 'domain-event');
     expect(events.some(event => event.eventType === 'ticket.model_feedback' && event.ticketId === cr.id)).toBe(false);
+  });
+
+  it.each(['duplicate-only', 'direct', 'direct-readded'] as const)('applies withdrawal rules with a %s blocker on the reporting CR', async blocker => {
+    const { workspace, repository, graph, plan, verifier, runner, disputedTicket } =
+      await diagnosisReviewFixture('UNIT_TEST', { emptySourceChange: true, emptyHopChanges: true });
+    const defaults = options(workspace, repository, runner);
+    const workflow = new TicketWorkflow(repository);
+    const registration = new TicketRegistrationService(repository);
+    let waitingId: ObjectId | undefined;
+    let duplicateId: ObjectId | undefined;
+    const engine = new ProjectOrchestrator({ ...defaults,
+      replayRejection: async () => ({ status: 'observed', evidence: [{ ref: 'original-test', content: 'Frozen replay.' }] }),
+      reviewTicket: async request => {
+        if (request.payload.confirmationMode !== 'rejected-diagnosis-review') return defaults.reviewTicket!(request);
+        const original = asTicket(await repository.read(disputedTicket().sourceTicketIds[0]!), 'bug');
+        const upstream = graph.steps.find(step => step.type === 'REQUIREMENT_ANALYSIS')!;
+        const module = graph.steps.find(step => step.type === 'MODULE_TEST')!;
+        const waiter = await workflow.openChangeRequest({ changeKind: 'work-correction', creatorActorId: original.creatorActorId,
+          sourceTicketIds: [(await workflow.storyForStep(upstream.id)).id], sourceStepId: upstream.id, triggerStepId: verifier.id,
+          targetStepId: module.id, propagationStepIds: [module.id],
+          contractDelta: { summary: 'Refresh the module report', before: [], after: ['Record the new scope'], affectedArtifacts: module.outputs },
+          implementationPlan: ['Refresh the report'], verificationGate: ['Report and tests agree'],
+        });
+        waitingId = waiter.id;
+        const blockers = new TicketBlockerService(repository);
+        if (blocker === 'direct') await repository.commit(await blockers.prepare(waiter, original.id, 'defect'));
+        const target = graph.steps.find(step => step.id === original.failure.targetStepId)!;
+        const duplicate = await workflow.openBug({ creatorActorId: original.creatorActorId, failedStep: verifier, targetStep: target,
+          verificationStep: verifier, kind: original.bugKind, severity: original.severity, summary: 'Another report of the same failure',
+          message: original.failure.message, category: original.failure.category, code: original.failure.code,
+          retryable: original.failure.retryable, switchProvider: original.failure.switchProvider,
+          correlationId: waiter.source.correlationId, parentChangeRequestId: waiter.id,
+          identity: original.failure.identity, verificationContract: original.verificationContract,
+        });
+        duplicateId = duplicate.id;
+        expect(await registration.register(duplicate.id)).toMatchObject({ state: 'pending', duplicateOfTicketId: original.id });
+        if (blocker === 'direct-readded') {
+          const current = asTicket(await repository.read(waitingId), 'change-request');
+          await blockers.releaseFrom(current, original.id, { resume: false });
+          await repository.commit(await blockers.prepare(asTicket(await repository.read(waitingId), 'change-request'), original.id, 'defect'));
+        }
+        expect(await repository.read(waitingId)).toMatchObject({ blockedByTicketIds: [original.id] });
+        return { kind: 'problem-confirmation', decision: 'confirmed', reason: 'The original verification counted the wrong quantity.',
+          evidenceRefs: ['replay:original-test'], targetStepId: verifier.id, ticketType: 'bug' };
+      },
+    }, plan);
+    const outcome = await engine.run(graph.phases[0]!.id);
+    const source = asTicket(await repository.read(disputedTicket().id), 'change-request');
+    const original = asTicket(await repository.read(source.sourceTicketIds[0]!), 'bug');
+    const waiter = asTicket(await repository.read(waitingId!), 'change-request');
+    const duplicate = asTicket(await repository.read(duplicateId!), 'bug');
+    if (blocker !== 'duplicate-only') {
+      expect(outcome.stop?.code).toBe('cr_diagnosis_review_unresolved');
+      expect(source.state).toBe('rejected');
+      expect(duplicate.state).toBe('pending');
+      expect(waiter.blockedByTicketIds).toEqual([original.id]);
+    } else {
+      expect(source, outcome.failureReason).toMatchObject({ state: 'cancelled', rejection: { status: 'withdrawn' } });
+      expect(outcome.projectDelivered, outcome.failureReason).toBe(true);
+      expect(original.state).toBe('cancelled');
+      expect(duplicate).toMatchObject({ state: 'cancelled', duplicateOfTicketId: original.id });
+      expect(waiter).toMatchObject({ state: 'closed', blockedByTicketIds: [] });
+    }
   });
 
   it('keeps an earlier accepted hop with changed artifacts under PM review', async () => {

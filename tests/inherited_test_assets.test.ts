@@ -39,7 +39,7 @@ import { ProjectManagerIntakeService } from '../src/application/project_manageme
 import { CorrectiveWorkflowService } from '../src/application/project_management/corrective_workflow_service.js';
 import { createObjectId } from '../src/domain/identity/object_id.js';
 import { PlanSchema, type Phase, type Plan, type Step } from '../src/domain/planning/execution_plan.js';
-import { inheritedTestAssets, testAssetOwnerPhase, type TestAssetOwnerStep } from '../src/domain/quality/test_assets.js';
+import { inheritedBaselineTestAssets, inheritedTestAssets, testAssetOwnerPhase, type TestAssetOwnerStep } from '../src/domain/quality/test_assets.js';
 import type { Ticket } from '../src/domain/tickets/ticket.js';
 import { DomainObjectRepository } from '../src/infrastructure/repository/domain_object_repository.js';
 import { Workspace } from '../src/workspace/workspace.js';
@@ -98,22 +98,27 @@ describe('the Steps of earlier Phases, read from the repository', () => {
     const draft = twoPhasePlan();
     const inspector = 'tests/tools/read_columns.py';
     const moduleTest = 'tests/tools/reader_contract.py';
+    const support = 'tests/tools/reader_support.py';
     const gate = phaseDeliveryGate('P1');
     gate.scenarios = [{ name: 'Read columns', operation: 'read', description: 'Read the generated report',
       expected: 'Column headings match', environment: 'controlled', inspect: [
         { command: 'python', args: [inspector] }, { command: 'python', args: [moduleTest] },
       ] }];
     draft.implementationPhases[0]!.deliveryGate = gate;
+    draft.architectureModules = [{ id: 'M001', name: 'Reader', responsibility: 'Read generated columns.',
+      testPaths: [moduleTest], sourcePaths: ['src/main.py'], dependencies: [] }];
     draft.steps.find(step => step.phase === 'REQUIREMENT_ANALYSIS')!.outputs.push(inspector);
-    draft.steps.find(step => step.phase === 'HIGH_LEVEL_DESIGN')!.outputs.push(moduleTest);
-    draft.steps.find(step => step.phase === 'MODULE_TEST')!.inputs.push(moduleTest);
+    draft.steps.find(step => step.phase === 'HIGH_LEVEL_DESIGN')!.outputs.push(moduleTest, support);
+    draft.steps.find(step => step.phase === 'MODULE_TEST')!.inputs.push(moduleTest, support);
     const repository = new DomainObjectRepository(new Workspace(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-inherited-inspector-'))));
     await repository.load();
     const graph = materializeProjectGraph({ draft, topic: 'Export signals.', projectName: 'signals' });
     await new ProjectGraphPersistenceService(repository).persistGraph(graph);
     const earlier = await earlierPhaseTestOwners(repository, graph.phases[1]!.id);
     expect(inheritedTestAssets('REQUIREMENT_ANALYSIS', earlier, 'python')).toEqual(['tests/test_functional_acceptance.py']);
-    expect(inheritedTestAssets('HIGH_LEVEL_DESIGN', earlier, 'python')).toContain(moduleTest);
+    expect(inheritedTestAssets('HIGH_LEVEL_DESIGN', earlier, 'python')).toEqual(expect.arrayContaining([moduleTest, support]));
+    expect(inheritedBaselineTestAssets('HIGH_LEVEL_DESIGN', earlier, 'python')).toContain(moduleTest);
+    expect(inheritedBaselineTestAssets('HIGH_LEVEL_DESIGN', earlier, 'python')).not.toContain(support);
   });
 
   it('returns every Step before the Phase, and none for the first', async () => {
@@ -199,6 +204,30 @@ describe('the inherited tests an attempt\'s gate runs', () => {
     expect(await ctx!.inheritedGateTests!()).toEqual(['tests/unit/test_cli.py']);
   });
 
+  it.each(['tests/unit/conftest.py', 'tests/fixtures/input.dbc'])('reruns inherited cases when support changes at %s', async support => {
+    const inheritedFixtureCode = 'tests/fixtures/sample_builder.py';
+    const nonCodeConfig = 'tests/pytest.ini';
+    const setup = await secondPhaseAttempt({ priorUnitOutputs: ['tests/unit/conftest.py', inheritedFixtureCode, nonCodeConfig] });
+    let ctx: ToolContext | undefined;
+    vi.spyOn(StepExecutor.prototype, 'run').mockImplementation(async (input) => {
+      ctx = input.ctx;
+      throw new Error('Stop once the executor has its context.');
+    });
+    await setup.workspace.writeFile('tests/unit/test_cli.py', 'def test_header():\n    assert True\n');
+    await setup.workspace.writeFile(support, '# Updated shared fixture\n');
+    await setup.runner.initialize();
+    await setup.runner.run(setup.input);
+
+    expect(ctx?.allowedWrites).toEqual(expect.arrayContaining(['tests/unit/conftest.py', 'tests/fixtures/']));
+    expect(ctx?.allowedWrites).not.toContain(nonCodeConfig);
+    expect(ctx?.inheritedTestAssets).toEqual(expect.arrayContaining(['tests/unit/conftest.py', inheritedFixtureCode]));
+    expect(await checkOne(ctx!.contractBasisGate!, [inheritedFixtureCode], undefined, { tool: 'append_file', args: {} }))
+      .toEqual({ error: expect.any(String) });
+    expect(await ctx!.inheritedGateTests!()).toEqual([]);
+    setup.changed.push(support);
+    expect(await ctx!.inheritedGateTests!()).toEqual(['tests/unit/test_cli.py']);
+  });
+
   // A live design Step diagnosed three stale inherited tests, ran a gate that left them out, saw it
   // pass, and closed the Bug unchanged. The failure came straight back from the verification Step.
   it('runs the inherited tests the Bug it repairs names, before it has touched them, and no others', async () => {
@@ -242,11 +271,12 @@ describe('the inherited tests an attempt\'s gate runs', () => {
     const unit = setup.steps.find((step) => step.type === 'UNIT_TEST')!;
     await setup.workspace.writeFile('tests/unit/test_cli.py', 'def test_header():\n    assert True\n');
     await setup.workspace.writeFile('tests/verification/p1/unit-test/s005/test_risk.py', 'def test_risk():\n    assert True\n');
+    await setup.workspace.writeFile('tests/verification/p1/unit-test/s005/conftest.py', 'import pytest\n');
     const resolve = (setup.runner as unknown as { inheritedGateTests: (...args: unknown[]) => () => Promise<string[]> }).inheritedGateTests(
       { workspace: setup.workspace, git: { raw: () => ({ status: async () => ({ files: [] }) }) } },
       { ...setup.input, domainStep: unit, executionStep: setup.projection.byDomainStepId.get(unit.id)! },
       await earlierPhaseTestOwners(setup.repository, setup.phaseId));
-    expect(await resolve()).toEqual(['tests/unit/test_cli.py', 'tests/verification/p1/unit-test/']);
+    expect(await resolve()).toEqual(['tests/unit/test_cli.py', 'tests/verification/p1/unit-test/s005/test_risk.py']);
   });
 });
 
@@ -694,14 +724,21 @@ describe('a verification failure confined to inherited supplements', () => {
 });
 
 /** A P1 Phase closed and extended by P2, as an incremental build leaves it, with a Bug at P2 CODE. */
-async function secondPhaseAttempt(options: { realGit?: boolean; judgeContractBasis?: ContractBasisJudge; bugSelectors?: string[] } = {}) {
+async function secondPhaseAttempt(options: {
+  realGit?: boolean;
+  judgeContractBasis?: ContractBasisJudge;
+  bugSelectors?: string[];
+  priorUnitOutputs?: string[];
+} = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-inherited-gate-'));
   const container = new ProjectContainer(path.join(root, 'project'));
   const workspace = container.canonical().workspace;
   await fs.mkdir(workspace.root, { recursive: true });
   const repository = new DomainObjectRepository(container.state);
   await repository.load();
-  const graph = materializeProjectGraph({ draft: iterationPlan('P1'), topic: 'Export signals.', projectName: 'signals' });
+  const prior = iterationPlan('P1');
+  prior.steps.find(step => step.phase === 'CODE')!.outputs.push(...(options.priorUnitOutputs ?? []));
+  const graph = materializeProjectGraph({ draft: prior, topic: 'Export signals.', projectName: 'signals' });
   await new ProjectGraphPersistenceService(repository).persistGraph(graph);
   const close = <T extends { state: string }>(object: T) => ({ ...object, ...reviseObjectEnvelope(object as never), state: 'closed' });
   const predecessorPhase = PhaseSchema.parse(close(graph.phases[0]!));

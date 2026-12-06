@@ -92,6 +92,7 @@ export interface PlanDraft {
   projectType: string;
   requirementDigest: string;
   complexityAssessment: PlanDraftComplexityAssessment;
+  architectureModules?: readonly { readonly testPaths: readonly string[] }[];
   implementationPhases: readonly PlanDraftPhase[];
   steps: readonly PlanDraftStep[];
 }
