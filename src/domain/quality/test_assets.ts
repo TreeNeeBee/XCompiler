@@ -58,11 +58,18 @@ function testRunnerArgs({ command, args }: { command: string; args: readonly str
   return undefined;
 }
 
-export const TEST_OPTIONS_WITHOUT_VALUE: ReadonlySet<string> = new Set([
-  '-v', '-vv', '-vvv', '-q', '-qq', '-s', '-l', '--verbose', '--quiet', '--no-header', '--no-summary', '--disable-warnings',
+const TEST_OPTIONS_WITHOUT_VALUE: ReadonlySet<string> = new Set([
+  '-v', '-q', '-s', '-l', '-x', '--exitfirst', '--run', '--verbose', '--quiet', '--no-header', '--no-summary', '--disable-warnings',
   '--showlocals', '--strict-markers', '--strict-config', '--runxfail', '--cache-clear', '--setup-show', '--ff',
   '--failed-first', '--nf', '--new-first', '--silent', '--coverage', '--cov', '--cov-branch', '--no-cov',
 ]);
+
+/** Distinguish boolean flags and short flag groups from options with a separate argument. */
+export function testOptionMayTakeSeparateValue(option: string): boolean {
+  if (option.includes('=') || TEST_OPTIONS_WITHOUT_VALUE.has(option)) return false;
+  return !/^-[A-Za-z]+$/u.test(option) ||
+    !Array.from(option.slice(1)).every(flag => TEST_OPTIONS_WITHOUT_VALUE.has(`-${flag}`));
+}
 
 /** Positional runner arguments, before resolving selectors against the workspace. */
 export function testSelectors(args: readonly string[]): string[] {
@@ -78,7 +85,7 @@ export function testSelectors(args: readonly string[]): string[] {
       continue;
     }
     const next = args[index + 1];
-    if (!arg.includes('=') && !TEST_OPTIONS_WITHOUT_VALUE.has(arg) && next !== undefined && !next.startsWith('-')) index += 1;
+    if (testOptionMayTakeSeparateValue(arg) && next !== undefined && !next.startsWith('-')) index += 1;
   }
   return selectors;
 }

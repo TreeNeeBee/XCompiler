@@ -105,6 +105,41 @@ describe('Runtime Ticket review', () => {
     expect(current.calls).toHaveLength(1);
   });
 
+  it('retries a rejected propagation response only with explicit CR authorization and recovers it once', async () => {
+    const current = await fixture();
+    const failedRequestId = current.input.logicalRequestId;
+    const records = current.container.state.abs('llm', 'business-inputs');
+    const originalResponse = path.join(records, 'responses', `${failedRequestId}.json`);
+    const originalResult = path.join(records, 'protocol-results', `${failedRequestId}.json`);
+    current.verdict.evidenceRefs = ['another-delivery'];
+    await expect(judgeRuntimeTicketReview(current.input)).rejects.toThrow('evidence references do not match');
+    const response = await fs.readFile(originalResponse);
+    const result = await fs.readFile(originalResult);
+    current.verdict.evidenceRefs = [current.input.payload.subjectId];
+    await expect(judgeRuntimeTicketReview({ ...current.input, retryFailedRequestId: failedRequestId }))
+      .rejects.toThrow('evidence references do not match');
+    expect(current.calls).toHaveLength(1);
+
+    const retry = { ...current.input, retryFailedRequestId: failedRequestId, retryRejectedReferences: true };
+    await expect(judgeRuntimeTicketReview({ ...retry, payload: { ...retry.payload, candidateIdentity: 'b'.repeat(40) } }))
+      .rejects.toMatchObject({ details: { field: 'ticket_review_delivery' } });
+    expect(current.calls).toHaveLength(1);
+    await expect(judgeRuntimeTicketReview(retry)).resolves.toEqual(current.verdict);
+    expect(current.calls).toHaveLength(2);
+    expect(current.calls[1]!.messages.at(-1)).toEqual(current.calls[0]!.messages.at(-1));
+    expect(await fs.readFile(originalResponse)).toEqual(response);
+    expect(await fs.readFile(originalResult)).toEqual(result);
+    const receipt = JSON.parse(await fs.readFile(path.join(records, 'ticket-review-retries', `${failedRequestId}.json`), 'utf8'));
+    expect(receipt).toMatchObject({ failedRequestId, rejectedResponse: {
+      responseDigest: JSON.parse(response.toString()).digest,
+      protocolResultDigest: JSON.parse(result.toString()).digest,
+    } });
+    expect(receipt.retryRequestId).not.toBe(failedRequestId);
+    await expect(judgeRuntimeTicketReview(current.input)).resolves.toEqual(current.verdict);
+    await expect(judgeRuntimeTicketReview(retry)).resolves.toEqual(current.verdict);
+    expect(current.calls).toHaveLength(2);
+  });
+
   it('retries a proved provider failure only for the exact retained delivery and restores the adopted retry', async () => {
     const current = await fixture(2);
     const failedRequestId = current.input.logicalRequestId;

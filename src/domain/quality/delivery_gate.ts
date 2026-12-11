@@ -260,6 +260,8 @@ export const DeliveryGateFindingSchema = z.object({
   summary: z.string().min(1),
   evidence: z.array(z.string().min(1)).min(1),
   target: z.enum(DELIVERY_GATE_FINDING_TARGETS),
+  /** Case selectors cited by this finding from the current test gate. Runtime verifies them against its receipt. */
+  testSelectors: z.array(z.string().trim().min(1)).optional(),
   /** Workspace artifacts the correction is allowed to modify. */
   affectedArtifacts: z.array(z.string().min(1)).default([]),
   dependencyPackages: z.array(z.string().min(1)).default([]),

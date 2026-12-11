@@ -9,7 +9,7 @@ import {
   type BugVerificationContract,
   type FailureIdentity,
 } from '../../domain/tickets/ticket.js';
-import { testSelectorPath } from '../../domain/tickets/failure_identity.js';
+import { normalizeTestSelector, testSelectorPath } from '../../domain/tickets/failure_identity.js';
 
 export function buildBugFailureContracts(input: {
   failedStep: Step;
@@ -37,7 +37,7 @@ export function buildBugFailureContracts(input: {
     input.verificationSelectors ?? (replayableFailedTests.length > 0
       ? replayableFailedTests
       : failedOutcomes.flatMap((outcome) => outcome.args.filter((arg) => !arg.startsWith('-')))),
-    normalizeSelector,
+    normalizeTestSelector,
   );
   const artifactTargets = canonicalStrings(input.artifactTargets ?? [], normalizePath);
   const operation = input.tool ?? (failedOutcomes.length > 0 ? 'run_tests' : undefined);
@@ -69,6 +69,16 @@ export function isPhaseDeliveryGateBug(bug: BugTicket): boolean {
   return bug.source.kind === 'pm-intake' && bug.failure.details?.reportOrigin === 'phase-delivery-gate';
 }
 
+/** Binds a diagnosis to exact cases observed failing in its own executable receipt. */
+export function diagnosedFailureSelectors(outcome: TestOutcome, cited?: readonly string[]): string[] {
+  const observed = canonicalStrings(outcome.failedCaseSelectors ?? outcome.failedTests, normalizeTestSelector)
+    .filter(hasExecutableTestPath);
+  const cases = observed.filter(selector => testSelectorPath(selector) !== selector);
+  if (!cited?.length) return observed.length === 1 ? cases : [];
+  const requested = canonicalStrings(cited, normalizeTestSelector);
+  return requested.every(selector => cases.includes(selector)) ? requested : [];
+}
+
 /** Verifies the original failed scope, not merely that some later CR gate happened to pass. */
 export function bugVerificationSatisfied(
   bug: BugTicket,
@@ -89,12 +99,12 @@ export function bugVerificationSatisfied(
   return requiredSelectors.every(selector => {
     let proven = false;
     for (const outcome of relevant) {
-      const executed = outcome.args.filter(arg => !arg.startsWith('-')).map(normalizeSelector);
+      const executed = outcome.args.filter(arg => !arg.startsWith('-')).map(normalizeTestSelector);
       if (outcome.status === 'passed') {
         const coversScope = executed.some(candidate => selectorCoveredBy(candidate, selector));
         const observed = outcome.caseEvidenceRequested || outcome.passedCaseSelectors !== undefined
           ? coversScope && (outcome.passedCaseSelectors ?? [])
-            .some(candidate => selectorCoveredBy(selector, normalizeSelector(candidate)))
+            .some(candidate => selectorCoveredBy(selector, normalizeTestSelector(candidate)))
           : coversScope;
         if (observed) proven = true;
       } else if (executed.some(candidate => selectorCoveredBy(candidate, selector) || selectorCoveredBy(selector, candidate))) {
@@ -112,14 +122,14 @@ export function partitionBugReplayFailure(
   failure: Pick<AttemptFailure, 'code' | 'category'>,
   outcomes: readonly TestOutcome[],
 ): { repeated: string[]; independent: string[]; passedOriginal: string[] } | undefined {
-  const required = replayableTestSelectors(bug.verificationContract.testSelectors).map(normalizeSelector);
+  const required = replayableTestSelectors(bug.verificationContract.testSelectors).map(normalizeTestSelector);
   if (bug.verificationContract.verificationStepId !== step.id || required.length === 0 ||
     !required.every(hasExecutableTestPath)) return undefined;
   const verdicts = new Map<string, 'passed' | 'failed'>();
   for (const outcome of outcomes) {
     if (outcome.stepType !== step.type || !['passed', 'failed'].includes(outcome.status)) continue;
-    for (const selector of outcome.passedCaseSelectors ?? []) verdicts.set(normalizeSelector(selector), 'passed');
-    for (const selector of outcome.failedCaseSelectors ?? []) verdicts.set(normalizeSelector(selector), 'failed');
+    for (const selector of outcome.passedCaseSelectors ?? []) verdicts.set(normalizeTestSelector(selector), 'passed');
+    for (const selector of outcome.failedCaseSelectors ?? []) verdicts.set(normalizeTestSelector(selector), 'failed');
   }
   const coversOriginal = (selector: string) => required.some(original => selectorCoveredBy(original, selector));
   const repeated: string[] = [];
@@ -130,6 +140,9 @@ export function partitionBugReplayFailure(
   const matchesRecordedFailure = bug.failure.category === failure.category && bug.failure.code === failure.code;
   const replaysDiagnosedGate = bug.bugKind === 'quality-gate' && typeof bug.failure.details?.diagnosedTestCallId === 'string' &&
     failure.category === 'test' && failure.code === 'test_command_failed';
+  const bound = bug.failure.details?.diagnosedTestSelectors;
+  // Earlier tickets recorded just the call ID. Only an unambiguous single case can use that proof.
+  const diagnosedCases = Array.isArray(bound) ? bound : required.length === 1 ? required : [];
   for (const [selector, verdict] of verdicts) {
     if (!hasExecutableTestPath(selector)) continue;
     if (verdict === 'passed') {
@@ -137,8 +150,10 @@ export function partitionBugReplayFailure(
     } else if (!coversOriginal(selector)) {
       independent.push(selector);
     } else {
-      if (!matchesRecordedFailure && !(replaysDiagnosedGate && required.includes(selector) &&
-        testSelectorPath(selector) !== selector)) return undefined;
+      const sameFailure = replaysDiagnosedGate
+        ? diagnosedCases.includes(selector) && required.includes(selector) && testSelectorPath(selector) !== selector
+        : matchesRecordedFailure;
+      if (!sameFailure) return undefined;
       repeated.push(selector);
     }
   }
@@ -164,7 +179,7 @@ export function passedTestSelectors(step: Step, outcomes: readonly TestOutcome[]
       .flatMap(outcome => outcome.caseEvidenceRequested || outcome.passedCaseSelectors !== undefined
         ? outcome.passedCaseSelectors ?? []
         : outcome.args.filter(arg => !arg.startsWith('-'))),
-    normalizeSelector,
+    normalizeTestSelector,
   );
 }
 
@@ -202,10 +217,6 @@ function canonicalStrings(
   normalize: (value: string) => string,
 ): string[] {
   return [...new Set(values.map(normalize).filter(Boolean))].sort();
-}
-
-function normalizeSelector(value: string): string {
-  return normalizePath(value).replace(/\bpytest-\d+\b/gu, 'pytest-<run>');
 }
 
 function normalizePath(value: string): string {

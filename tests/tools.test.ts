@@ -1,5 +1,5 @@
 import { getPromptLocale, setLocale, setPromptTranslation, tFor } from '../src/i18n/index.js';
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -895,7 +895,7 @@ describe('runTestsTool / runPythonTool summary', () => {
     expect(calls).toEqual([[executable]]);
   });
 
-  it('does not let explicit TypeScript selectors replace the Runtime-owned gate', async () => {
+  it.each(['run', '--run'])('does not let explicit TypeScript selectors after %s replace the Runtime-owned gate', async (run) => {
     const { runTestsTool } = await import('../src/tools/sandbox.js');
     let seenArgs: string[] = [];
     const fakeCtx: ToolContext = {
@@ -913,10 +913,28 @@ describe('runTestsTool / runPythonTool summary', () => {
       language: 'typescript',
       testGateArgs: ['tests/module/parser.test.ts', '--coverage'],
     };
-    const r = await runTestsTool.run({ args: ['run', 'tests/unit'] }, fakeCtx);
+    const r = await runTestsTool.run({ args: [run, 'tests/unit'] }, fakeCtx);
     expect(r).toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
     expect(seenArgs).toEqual([]);
     expect(r.error).toContain('tests/unit');
+  });
+
+  it.each(['-x', '--exitfirst', '-qx'])('refuses pytest fail-fast %s separately from the requested selector', async flag => {
+    const baseline = 'tests/unit/test_report.py';
+    const other = 'tests/unit/test_other.py';
+    await ws.writeFile(baseline, 'def test_baseline():\n    pass\n');
+    const runTests = vi.fn(async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 }));
+    const ctx: ToolContext = {
+      ws, allowedWrites: [], stepId: 'S005', language: 'python', testGateArgs: [baseline],
+      sandbox: { runTests } as never,
+    };
+
+    const outside = await runTestsTool.run({ args: [flag, other] }, ctx);
+    expect(outside).toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
+    expect(runTests).not.toHaveBeenCalled();
+    const own = await runTestsTool.run({ args: [flag, baseline] }, ctx);
+    expect(own).toMatchObject({ ok: true, data: { effectiveArgs: [baseline], selectors: [baseline] } });
+    expect(own.summary).toContain(tFor(getPromptLocale()).tools.runTests.refusedOptions(flag));
   });
 
   it('combines TypeScript runner flags with scoped default test args', async () => {

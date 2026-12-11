@@ -127,6 +127,10 @@ only authority that changes Ticket state.
   under the current Ticket's ownership rules and retains local report feedback. The failed
   receipt remains authoritative for the verdict, including when only a quality shortfall was
   diagnosed. Bug reporter replay continues to use the original verification scope.
+  A finding may name case selectors in `testSelectors`. Runtime binds its replay contract only to
+  exact selectors attested as failing in that finding's gate receipt. A single observed case can
+  establish the scope without a citation. When attribution is ambiguous, the full gate remains
+  required and a generic failed run cannot prove recurrence for the finding.
   If a verifier repairing an existing Bug confirms a defect in an upstream owner's artifacts,
   the upstream owner receives a work-correction CR and the Bug waits to rerun its gate.
 - PM tracks downstream propagation separately from CR closure. It retains a propagation request
@@ -135,9 +139,10 @@ only authority that changes Ticket state.
   custody while propagation is outstanding and proceeds to its original reporter after the chain
   has closed. The next hop's own gate belongs to its target Step.
 - Restart resumes an interrupted stage submission or propagation by its persisted identity.
-  `run --retry-cr-review` explicitly retries a known terminal failure of the current propagation
-  request. The successor keeps the candidate, decision actor, and original review identity. It
-  requires terminal provider evidence without a response candidate.
+  `run --retry-cr <ticket>` authorizes a successor for the current Phase's pending propagation
+  after a proven terminal provider failure or a retained response with invalid evidence references.
+  The successor keeps the candidate, decision actor, evidence and original review identity.
+  `run --retry-cr-review <request-id>` requires terminal provider evidence without a response candidate.
 - Active legacy Tickets receive an explicit, audited reporter migration. An old development-created
   Bug retains its ID, creator, evidence and budget; its reporter becomes the original designated
   verifier. An unfinished legacy CR preserves old deliveries and verdicts. The target Step may

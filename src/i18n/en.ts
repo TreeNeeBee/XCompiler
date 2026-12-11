@@ -440,6 +440,7 @@ const messages: Messages = {
     optBaselinePlan: 'existing baseline phasePlan.json path (default <workspace>/phasePlan.json)',
     optProjectFile: 'XXX.xc project file path (default <workspace>/<name>.xc)',
     optChangeRequest: 'YAML file with a contract change for the Phase in progress; it is opened before work resumes',
+    optRetryCr: 'Retry a closed change request’s failed propagation review by ticket name or ID in the active Phase',
     optRetryCrReview: 'Explicitly retry a proved model failure while deciding downstream propagation of a closed change request',
     optPhaseGateCorrection: 'Correct an active Phase inspection option with frozen-candidate evidence',
     optRecheckCrDiagnosis: 'Collect candidate evidence and recheck a dismissed CR diagnosis once with its original verifier',

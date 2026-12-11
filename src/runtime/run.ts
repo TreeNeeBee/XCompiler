@@ -55,7 +55,7 @@ import { parseUserChangeRequest, UserChangeRequestError } from '../application/p
 import { judgeRuntimeContractBasis } from './contract_basis_judgement.js';
 import {
   isRuntimeRetainedCrCandidateCurrent, judgeRuntimeTicketReview, readTicketReviewArtifacts,
-  resolveRuntimeCrReviewRetry, resolveRuntimeCrDiagnosisRetry,
+  resolveRuntimeCrReviewRetry, resolveRuntimeCrDiagnosisRetry, resolveRuntimeCrTicketRetry,
 } from './ticket_review.js';
 import {
   frozenRequirementsFor, isScenarioOutcomeJudgementError, scenarioArtifactText,
@@ -142,6 +142,8 @@ export interface ExecuteOptions {
   phaseGateCorrectionPath?: string;
   /** Explicitly retry a proven failed model request for the current immutable CR delivery. */
   retryCrReviewRequestId?: string;
+  /** Explicitly retry the active Phase CR's current failed propagation review. */
+  retryCrTicket?: string;
   /** Explicitly retry a proven terminal model failure of the current CR diagnosis round. */
   retryCrDiagnosisRequestId?: string;
   /** Explicitly collect current evidence and recheck a dismissed CR diagnosis once. */
@@ -226,7 +228,7 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
   let phaseGateCorrection: PhaseGateCorrectionRequest | undefined;
   if (opts.phaseGateCorrectionPath !== undefined) {
     try {
-      if (opts.changeRequestPath || opts.retryCrReviewRequestId ||
+      if (opts.changeRequestPath || opts.retryCrReviewRequestId || opts.retryCrTicket !== undefined ||
         opts.retryCrDiagnosisRequestId || opts.recheckCrDiagnosisId) {
         throw new Error('A Phase gate correction requires its own execution invocation');
       }
@@ -243,6 +245,8 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
     }
   }
   let retryCrReviewTicketId: ObjectId | undefined;
+  let retryCrReviewRequestId = opts.retryCrReviewRequestId;
+  let retryRejectedReferences = false;
   let retryCrDiagnosisReviewId: ObjectId | undefined;
   if (opts.retryCrDiagnosisRequestId !== undefined) {
     try {
@@ -269,13 +273,22 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
       return { status: 'error', message, exitCode: 7 };
     }
   }
-  if (opts.retryCrReviewRequestId !== undefined) {
+  if (opts.retryCrTicket !== undefined || opts.retryCrReviewRequestId !== undefined) {
     try {
       if (domainProject.currentPhaseId !== domainPhase.id) throw new Error('CR propagation retry requires the active Phase');
-      retryCrReviewTicketId = await resolveRuntimeCrReviewRetry({
-        requestId: opts.retryCrReviewRequestId, container, repository: domainRepository,
-        projectId: domainProject.id, phaseId: domainPhase.id,
-      });
+      const scope = { container, repository: domainRepository, projectId: domainProject.id, phaseId: domainPhase.id };
+      if (opts.retryCrTicket !== undefined) {
+        if (opts.retryCrReviewRequestId !== undefined || opts.retryCrDiagnosisRequestId !== undefined ||
+          opts.recheckCrDiagnosisId !== undefined || opts.changeRequestPath !== undefined) {
+          throw new Error('A CR retry by ticket requires its own execution invocation');
+        }
+        const selected = await resolveRuntimeCrTicketRetry({ ...scope, ticketRef: opts.retryCrTicket });
+        retryCrReviewTicketId = selected.ticketId;
+        retryCrReviewRequestId = selected.requestId;
+        retryRejectedReferences = true;
+      } else {
+        retryCrReviewTicketId = await resolveRuntimeCrReviewRetry({ ...scope, requestId: opts.retryCrReviewRequestId! });
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       await runtimeLog(io, 'error', message);
@@ -710,13 +723,16 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
   const engine = new ProjectOrchestrator({
     eventPublisher: { publish: event => publishTicketModelFeedback(router, event) },
     recheckCrDiagnosisId: opts.recheckCrDiagnosisId,
-    reviewTicket: (request) => judgeRuntimeTicketReview({
-      ...request, config: cfg.rules, container, recordReplay, router, audit, signal: opts.abortSignal,
-      retryFailedRequestId: request.payload.kind === 'problem-confirmation' && request.payload.subjectId === retryCrDiagnosisReviewId
-        ? opts.retryCrDiagnosisRequestId
-        : request.payload.kind === 'ticket-propagation' && request.payload.subjectId === retryCrReviewTicketId
-          ? opts.retryCrReviewRequestId : undefined,
-    }),
+    reviewTicket: (request) => {
+      const retriesPropagation = request.payload.kind === 'ticket-propagation' && request.payload.subjectId === retryCrReviewTicketId;
+      return judgeRuntimeTicketReview({
+        ...request, config: cfg.rules, container, recordReplay, router, audit, signal: opts.abortSignal,
+        retryFailedRequestId: request.payload.kind === 'problem-confirmation' && request.payload.subjectId === retryCrDiagnosisReviewId
+          ? opts.retryCrDiagnosisRequestId
+          : retriesPropagation ? retryCrReviewRequestId : undefined,
+        retryRejectedReferences: retriesPropagation && retryRejectedReferences,
+      });
+    },
     isRetainedCrCandidateCurrent: (ticket, delivery) =>
       isRuntimeRetainedCrCandidateCurrent(container, repositoryGit, ticket, delivery),
     readProblemArtifacts: async (review, source, steps) => {

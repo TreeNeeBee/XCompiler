@@ -12,7 +12,7 @@ import { detectNetworkApiFailureInExec } from '../application/execution/network_
 import { isCoverageArgument, normalizeTypeScriptTestArgs } from '../sandbox/test_args.js';
 import { resolveTypeScriptProgramCommand, stripPythonInterpreterPrefix } from '../sandbox/program_args.js';
 import { resolveWorkspacePath } from './path_guard.js';
-import { isExecutableTestPath, testSelectors, TEST_OPTIONS_WITHOUT_VALUE } from '../domain/quality/test_assets.js';
+import { isExecutableTestPath, testOptionMayTakeSeparateValue, testSelectors } from '../domain/quality/test_assets.js';
 import { failingTestsIn } from '../application/execution/debug_brief.js';
 import { pytestExecutionReceipt } from './pytest_execution_receipt.js';
 import { vitestCaseReportArgs, vitestCaseResults, vitestPassedExactFile, vitestVerificationArgs } from './vitest_verification.js';
@@ -697,7 +697,7 @@ const OUTPUT_SHORT_OPTIONS: ReadonlyMap<string, (value: string) => boolean> = ne
 function readCallerOption(args: readonly string[], index: number): { tokens: string[]; output: boolean } {
   const arg = args[index]!;
   const next = args[index + 1];
-  const nextIsValue = next !== undefined && !next.startsWith('-');
+  const nextIsValue = testOptionMayTakeSeparateValue(arg) && next !== undefined && !next.startsWith('-');
   if (arg.startsWith('--')) {
     if (arg.includes('=')) return { tokens: [arg], output: OUTPUT_OPTIONS_WITH_VALUE.has(arg.slice(0, arg.indexOf('='))) };
     if (OUTPUT_FLAGS.has(arg)) return { tokens: [arg], output: true };
@@ -739,7 +739,7 @@ function mergeTestGateArgs(
     if (!arg.startsWith('-')) continue;
     if (isCoverageArgument(arg)) {
       const next = requestedArgs[index + 1];
-      const option = !arg.includes('=') && !TEST_OPTIONS_WITHOUT_VALUE.has(arg) && next !== undefined && !next.startsWith('-')
+      const option = testOptionMayTakeSeparateValue(arg) && next !== undefined && !next.startsWith('-')
         ? [arg, next]
         : [arg];
       index += option.length - 1;

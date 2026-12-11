@@ -18,6 +18,7 @@ import { TicketRegistrationService } from '../src/application/project_management
 import { TicketWorkflow } from '../src/application/project_management/ticket_workflow.js';
 import { PLAN_VERSION, type Plan } from '../src/domain/planning/execution_plan.js';
 import type { Step } from '../src/domain/steps/step.js';
+import { sameFailureIdentity } from '../src/domain/tickets/failure_identity.js';
 import { DomainObjectRepository } from '../src/infrastructure/repository/domain_object_repository.js';
 import { Workspace } from '../src/workspace/workspace.js';
 import { failedTestOutcome } from './helpers/ticket_fixtures.js';
@@ -246,8 +247,10 @@ describe('renderFindingMessage', () => {
 
 describe('corrective routing evidence', () => {
   it.each([
-    ['product-defect', true], ['test-defect', true], ['product-defect', false],
-  ] as const)('uses the receipt-backed %s case verdict for recurrence (original case known: %s)', async (category, originalCaseKnown) => {
+    ['product-defect', 'single'], ['test-defect', 'single'], ['product-defect', 'file'],
+    ['product-defect', 'bound'], ['product-defect', 'unknown'], ['product-defect', 'unobserved'],
+    ['product-defect', 'parameter-id'], ['product-defect', 'partial-group'],
+  ] as const)('uses receipt-backed %s case verdicts for %s attribution', async (category, attribution) => {
     const root = await mkdtemp(path.join(tmpdir(), 'xcompiler-finding-replay-'));
     try {
       const repository = new DomainObjectRepository(new Workspace(root));
@@ -264,11 +267,16 @@ describe('corrective routing evidence', () => {
       const phase = graph.phases[0]!;
       const source = graph.steps.find(step => step.type === 'CODE')!;
       const verifier = graph.steps.find(step => step.type === 'UNIT_TEST')!;
-      const selector = 'tests/unit/value.test.ts > returns the specified value';
+      const parametrized = attribution === 'parameter-id';
+      const testFile = parametrized ? 'tests/unit/test_paths.py' : 'tests/unit/value.test.ts';
+      const selector = parametrized ? `${testFile}::test_path[pytest-1]` : `${testFile} > returns the specified value`;
+      const other = parametrized ? `${testFile}::test_path[pytest-2]` : `${testFile} > returns the current time`;
       const discoveryCall = 'original-test-receipt';
-      const originalScope = originalCaseKnown ? selector : 'tests/unit/value.test.ts';
-      const receipt = { ...failedTestOutcome(verifier, [originalScope]), args: ['tests/unit/value.test.ts'],
-        caseEvidenceRequested: true, failedCaseSelectors: originalCaseKnown ? [selector] : undefined, callId: discoveryCall };
+      const bound = attribution === 'bound' || parametrized;
+      const multiple = bound || attribution === 'unknown' || attribution === 'unobserved' || attribution === 'partial-group';
+      const originalScope = multiple ? [selector, other] : [attribution === 'file' ? testFile : selector];
+      const receipt = { ...failedTestOutcome(verifier, originalScope), args: [testFile],
+        caseEvidenceRequested: true, failedCaseSelectors: attribution === 'file' ? undefined : originalScope, callId: discoveryCall };
       const oldReceipt = failedTestOutcome(verifier, ['tests/unit/other.test.ts > earlier failure']);
       const failed: AttemptResult = { ok: false, changedFiles: [], wikiEntryIds: [], testOutcomes: [oldReceipt, receipt],
         failure: { kind: 'execution', category: 'test', code: 'test_command_failed', message: 'Expected a different value.',
@@ -278,12 +286,31 @@ describe('corrective routing evidence', () => {
       const discovering = await lifecycle.transition(assignedStory.ticket, 'in_progress');
       const readBugs = async () => objectsOf(await repository.list({ objectType: 'ticket' }), 'ticket')
         .filter(ticket => ticket.type === 'bug');
+      const finding = { category, code: 'incorrect_value', summary: 'The assertion failed.', evidence: [selector],
+        target: 'paired-source' as const, affectedArtifacts: source.outputs, dependencyPackages: [],
+        ...(bound || attribution === 'partial-group' ? { testSelectors: [selector] } : attribution === 'unobserved'
+          ? { testSelectors: [selector, 'tests/unit/other.test.ts > earlier failure'] } : {}),
+      };
+      const gateFindings = [finding];
+      if (attribution === 'partial-group') {
+        gateFindings.push({ ...finding, evidence: ['Additional related assertion'], testSelectors: undefined });
+      }
+      if (multiple) {
+        gateFindings.push({ ...finding, code: 'incorrect_timestamp', evidence: [other], testSelectors: [other] });
+      }
       await processor.process({ phase, work: { phase, step: verifier, ticket: discovering }, steps: graph.steps,
-        result: { ...failed, gateFindings: [{ category, code: 'incorrect_value', summary: 'The assertion failed.',
-          evidence: [selector], target: 'paired-source', affectedArtifacts: source.outputs, dependencyPackages: [] }] } });
-      const [bug] = await readBugs();
+        result: { ...failed, gateFindings } });
+      const found = await readBugs();
+      const bug = found.find(ticket => ticket.failure.code.endsWith('incorrect_value'));
       expect(bug?.failure.code).toContain('incorrect_value');
-      expect(bug?.verificationContract.testSelectors).toEqual([originalScope]);
+      expect(bug?.verificationContract.testSelectors).toEqual(bound ? [selector] : [...originalScope].sort());
+      if (parametrized) {
+        const identity = bug!.failure.identity;
+        expect(sameFailureIdentity(identity, { ...identity, testSelectors: [other] })).toBe(false);
+      }
+      if (multiple) {
+        expect(found.find(ticket => ticket.failure.code === 'incorrect_timestamp')?.verificationContract.testSelectors).toEqual([other]);
+      }
       const repair = await tickets.routeAndAssign(bug!.id);
       await lifecycle.transition(repair.ticket, 'in_progress');
       await workflow.setSolution(bug!.id, { status: 'proposed', approach: 'Correct the returned value.',
@@ -296,16 +323,22 @@ describe('corrective routing evidence', () => {
       const reporter = await tickets.routeAndAssign(bug!.id);
       expect(reporter.assignment.assigneeActorId).toBe(bug!.reporterActorId);
       const replay = { ...failed, failure: { ...failed.failure!, details: undefined },
-        testOutcomes: [{ ...receipt, callId: 'replay-test-receipt', failedCaseSelectors: [selector] }] };
+        testOutcomes: [{ ...receipt, callId: 'replay-test-receipt',
+          failedCaseSelectors: multiple ? [other] : [selector], ...(multiple ? { passedCaseSelectors: [selector] } : {}) }] };
       const replayWork = { phase, work: { phase, step: verifier, ticket: reporter.ticket }, steps: graph.steps };
       expect(await processor.process({ ...replayWork, result: {
         ...replay, testOutcomes: [{ ...replay.testOutcomes[0]!, failedCaseSelectors: undefined }],
       } })).toMatchObject({ action: 'stop', stop: { code: 'gate_unjudged' } });
-      if (!originalCaseKnown) {
+      if (attribution === 'file' || attribution === 'unknown' || attribution === 'unobserved' || attribution === 'partial-group') {
         expect(await processor.process({ ...replayWork, result: replay })).toMatchObject({ action: 'stop', stop: { code: 'gate_unjudged' } });
         return;
       }
       expect(await processor.process({ ...replayWork, result: replay })).toEqual({ action: 'continue', integrate: false });
+      if (bound) {
+        expect(asTicket(await repository.read(bug!.id), 'bug')).toMatchObject({ state: 'deliver',
+          blockedByTicketIds: [expect.any(String)], verificationContract: { testSelectors: [selector] } });
+        return;
+      }
       expect(await readBugs()).toHaveLength(1);
       expect(asTicket(await repository.read(bug!.id), 'bug')).toMatchObject({
         state: 'reopened', failure: bug!.failure, verificationContract: bug!.verificationContract,

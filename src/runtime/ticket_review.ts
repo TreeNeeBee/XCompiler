@@ -7,7 +7,7 @@ import { BusinessRequestInputError, TicketReviewOwnerSchema, validateBusinessReq
 import { OperationActorBindingSchema } from '../application/execution/execution_turn_request.js';
 import {
   buildTicketReviewMessages, consumeTicketReview, ticketReviewProtocol, TICKET_PROPAGATION_TEMPLATE_VERSION,
-  TICKET_REVIEW_RULE_ID, type TicketReviewInput,
+  TICKET_REVIEW_RULE_ID, TicketReviewEvidenceReferenceError, type TicketReviewInput,
 } from '../application/execution/ticket_review_request.js';
 import { canonicalRuleJson } from '../application/rules/rule_evidence_encoding.js';
 import type { RecordReplayController } from '../application/record_replay/controller.js';
@@ -21,7 +21,7 @@ import type { GitRepositoryService } from '../infrastructure/git/git_repository_
 import { FileBusinessRequestAttemptStore } from '../infrastructure/llm/file_business_request_attempt_store.js';
 import { FileBusinessRequestInputStore } from '../infrastructure/llm/file_business_request_input_store.js';
 import { readFailedTicketReviewAttempt } from '../infrastructure/llm/file_ticket_review_failure.js';
-import { FileTicketReviewRetryStore } from '../infrastructure/llm/file_ticket_review_retry_store.js';
+import { assertTicketReviewRetryProof, FileTicketReviewRetryStore } from '../infrastructure/llm/file_ticket_review_retry_store.js';
 import { assertArtifactRoot } from '../infrastructure/persistence/immutable_json_artifact.js';
 import type { ChatMessage } from '../llm/types.js';
 import type { LLMRouter } from '../llm/router.js';
@@ -130,6 +130,43 @@ export async function resolveRuntimeCrReviewRetry(input: {
   throw unfinishedReview(requestId, 'ticket_review_retry_scope');
 }
 
+/** Authorize the current failed attempt of this CR's still-pending propagation. */
+export async function resolveRuntimeCrTicketRetry(input: {
+  ticketRef: string; container: ProjectContainer; repository: Pick<DomainObjectRepositoryPort, 'read' | 'list'>;
+  projectId: ObjectId; phaseId: ObjectId;
+}) {
+  const { ticketRef, container, repository, projectId, phaseId } = input;
+  const matches = (await repository.list({ objectType: 'ticket', projectId }))
+    .filter((ticket): ticket is ChangeRequestTicket => ticket.objectType === 'ticket' &&
+      ticket.type === 'change-request' && ticket.phaseId === phaseId &&
+      (ticket.name === ticketRef || ticket.id === ticketRef.toLowerCase()));
+  const [ticket] = matches;
+  if (matches.length !== 1 || !ticket?.propagationReview || ticket.propagationReview.completedAt) {
+    throw unfinishedReview(ticketRef, 'ticket_review_retry_scope');
+  }
+  const { requestId: propagationRequestId } = ticket.propagationReview;
+  const root = container.state.abs('llm', 'business-inputs');
+  const inputs = new FileBusinessRequestInputStore(root, container.root);
+  const retries = new FileTicketReviewRetryStore(root, container.root);
+  const visited = new Set<string>();
+  let current: string = propagationRequestId;
+  let requestId = current;
+  for (;;) {
+    if (visited.has(current)) throw unfinishedReview(current, 'ticket_review_retry_cycle');
+    visited.add(current);
+    const record = await inputs.read(current);
+    // A recorded authorization can be resumed before its successor's first send.
+    if (!record) break;
+    requestId = current;
+    const receipt = await retries.read(propagationRequestId, record);
+    if (!receipt) break;
+    current = receipt.retryRequestId;
+  }
+  const ticketId = await resolveRuntimeCrReviewRetry({ requestId, container, repository, projectId, phaseId });
+  if (ticketId !== ticket.id) throw unfinishedReview(ticketRef, 'ticket_review_retry_scope');
+  return { ticketId, requestId };
+}
+
 /** A transport retry keeps the existing diagnosis round; it never adds another evidence round. */
 export async function resolveRuntimeCrDiagnosisRetry(input: {
   requestId: string; container: ProjectContainer; repository: Pick<DomainObjectRepositoryPort, 'read'>;
@@ -175,6 +212,7 @@ export async function resolveRuntimeCrDiagnosisRetry(input: {
 export async function judgeRuntimeTicketReview(input: TicketReviewInput & {
   config: XCompilerRuleConfig; container: ProjectContainer; recordReplay: RecordReplayController;
   router: LLMRouter; audit: AuditLogger; signal?: AbortSignal; retryFailedRequestId?: string;
+  retryRejectedReferences?: boolean;
 }) {
   const { container, audit, router, signal, payload } = input;
   const deliveryRequestId = input.logicalRequestId.toLowerCase();
@@ -204,7 +242,29 @@ export async function judgeRuntimeTicketReview(input: TicketReviewInput & {
       if (restored.assessment.outcome === 'unresolved' && !correction) {
         correction = await correctRuntimeProtocolResponse({ container, audit, router, response: restored.source.response, protocol: outputProtocol, signal });
       }
-      return consumeTicketReview(restored.assessment, payload, correction?.text);
+      try {
+        return consumeTicketReview(restored.assessment, payload, correction?.text);
+      } catch (error) {
+        if (!(error instanceof TicketReviewEvidenceReferenceError) || payload.kind !== 'ticket-propagation' ||
+          !retries || restored.status !== 'processed' ||
+          (restored.assessment.outcome !== 'valid' && restored.assessment.outcome !== 'normalized')) throw error;
+        const record = restored.source.inputRecord;
+        const proof = {
+          providerAttemptId: restored.record.providerAttemptId,
+          attemptDigest: restored.source.attemptRecord.digest,
+          rejectedResponse: { responseDigest: restored.record.digest, protocolResultDigest: restored.result.digest },
+        };
+        let receipt = await retries.read(deliveryRequestId, record);
+        if (!receipt && input.retryRejectedReferences && requested === logicalRequestId) {
+          signal?.throwIfAborted();
+          receipt = await retries.create(deliveryRequestId, record, proof);
+        }
+        if (!receipt) throw error;
+        assertTicketReviewRetryProof(receipt, proof);
+        authorizedBy = logicalRequestId;
+        logicalRequestId = receipt.retryRequestId;
+        continue;
+      }
     }
 
     if (diagnosis && retries) {
@@ -219,9 +279,7 @@ export async function judgeRuntimeTicketReview(input: TicketReviewInput & {
         const proof = await readFailedTicketReviewAttempt({ root: container.state.abs('audit'), containerRoot: container.root,
           inputRecord: record, originalInput: original, attemptStore: new FileBusinessRequestAttemptStore(root, container.root) }, signal);
         if (!proof) throw unfinishedReview(logicalRequestId, 'ticket_review_failure_unproven');
-        if (receipt && (receipt.providerAttemptId !== proof.providerAttemptId || receipt.attemptDigest !== proof.attemptDigest)) {
-          throw unfinishedReview(logicalRequestId, 'ticket_review_retry_failure');
-        }
+        if (receipt) assertTicketReviewRetryProof(receipt, proof);
         if (!receipt) {
           if (proof.restoredFromRetainedInput) await audit.event('note', 'Verified failed diagnosis evidence against its retained original digests', {
             messageId: 'llm.diagnosis_retry_evidence_verified', logicalRequestId, inputDigest: record.inputDigest,
@@ -243,6 +301,7 @@ export async function judgeRuntimeTicketReview(input: TicketReviewInput & {
     }
     assertReviewInput(retained.input, actor, payload, messages);
     let receipt = await retries?.read(deliveryRequestId, retained.record);
+    if (receipt?.rejectedResponse) throw unfinishedReview(logicalRequestId, 'ticket_review_retry_failure');
     if (!receipt && retries && requested === logicalRequestId) {
       const proof = await readFailedTicketReviewAttempt({
         root: container.state.abs('audit'), containerRoot: container.root, inputRecord: retained.record,

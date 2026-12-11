@@ -453,11 +453,13 @@ xcompiler run --change-request change.yaml
 
 | 命令 | 使用条件 |
 | --- | --- |
+| `xcompiler run --retry-cr <ticket>` | 按票号或 ID 重试当前 Phase 尚未完成的 CR 传导评审。系统核验服务调用失败或原回复引用了不存在的证据 |
 | `xcompiler run --retry-cr-review <request-id>` | 已关闭 CR 的待处理传导判断有确证的终止性模型失败。使用审计里的逻辑请求 ID |
 | `xcompiler run --recheck-cr-diagnosis <review-id>` | 当前 Phase 有待补证据的首轮驳回诊断。使用 `problemReviews` 中的复核 ID，由原验证者在同一候选上复核一次 |
 | `xcompiler run --retry-cr-diagnosis <request-id>` | 当前诊断轮已记录终止性服务失败，且没有响应候选。使用审计里的逻辑请求 ID |
 
 普通 `run` 会恢复已保存的请求身份，适合继续中断的处理。显式重试只为经过确证的失败发起一次后续请求。
+按票重试保留原交付、评审身份、证据和失败记录，成功后由原流程创建并验证后续 CR。
 诊断复核保留原裁决，现有两轮限制仍适用。复核通过后，修复和关票按原验证流程进行。
 
 ### 修订 Phase 检查参数

@@ -221,12 +221,18 @@ describe('Runtime initializes the configured knowledge store', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
-  it.each(['after-application', 'before-delivery', 'after-delivery', 'before-propagation', 'after-failed-propagation'] as const)(
+  it.each([
+    'after-application', 'before-delivery', 'after-delivery', 'before-propagation',
+    'after-failed-propagation', 'after-failed-propagation-by-ticket', 'after-invalid-propagation',
+  ] as const)(
     'closes a CR at its target gate and recovers its separate propagation request at the Run boundary (%s)', async interruptionPoint => {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-runtime-review-')));
     const envKeys = ['XC_PATH', 'XCOMPILER_PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'] as const;
     const previous = envKeys.map(key => process.env[key]);
     const calls: Array<{ model: string; messages: Array<{ role: string; content: string }> }> = [];
+    const invalidReferences = interruptionPoint === 'after-invalid-propagation';
+    const retryByTicket = invalidReferences || interruptionPoint === 'after-failed-propagation-by-ticket';
+    const failedPropagation = interruptionPoint === 'after-failed-propagation' || retryByTicket;
     const server = createServer((request, response) => {
       let body = '';
       request.on('data', chunk => { body += String(chunk); });
@@ -236,14 +242,19 @@ describe('Runtime initializes the configured knowledge store', () => {
         calls.push(parsed);
         const payload = JSON.parse(parsed.messages.at(-1)!.content) as TicketReviewPayload;
         response.writeHead(200, { 'content-type': 'application/json' });
-        if (interruptionPoint === 'after-failed-propagation' && calls.length === 1) {
+        if (failedPropagation && !invalidReferences && calls.length === 1) {
           response.end(JSON.stringify({ model: parsed.model, choices: [{ index: 0,
             message: { content: null, reasoning: 'Unfinished reasoning' }, finish_reason: 'length' }] }));
           return;
         }
+        const nextStep = invalidReferences && calls.length > 1
+          ? (JSON.parse(payload.evidence.find(item => item.ref === 'eligible-downstream-steps')!.content) as
+            [{ id: string; outputs: string[] }])[0] : undefined;
         response.end(JSON.stringify({ model: parsed.model, choices: [{ index: 0, message: { content: JSON.stringify({
           kind: 'ticket-propagation', reason: 'The closed change has no further downstream impact',
-          evidenceRefs: [payload.subjectId], propagation: null,
+          evidenceRefs: invalidReferences && calls.length === 1 ? ['unknown-assessment-ref'] : [payload.subjectId],
+          propagation: nextStep ? { targetStepId: nextStep.id, summary: 'Verify the accepted candidate downstream',
+            affectedArtifacts: nextStep.outputs, implementationPlan: ['Run the frozen tests'], verificationGate: ['Tests pass'] } : null,
         }) }, finish_reason: 'stop' }] }));
       });
     });
@@ -316,7 +327,7 @@ describe('Runtime initializes the configured knowledge store', () => {
       const completion = controller.completeChangeRequestStep({ work, qualityAssessmentId: assessment.id,
         summary: 'Implemented output', entries: [{ path: 'src/main.py', operation: 'create' }], commit: revision,
       });
-      const locallyClosed = interruptionPoint === 'before-propagation' || interruptionPoint === 'after-failed-propagation';
+      const locallyClosed = interruptionPoint === 'before-propagation' || failedPropagation;
       if (locallyClosed) {
         await expect(completion).resolves.toMatchObject({ closed: true });
         await expect(controller.resumePropagation(ticket.id)).rejects.toBe(interruption);
@@ -354,11 +365,14 @@ describe('Runtime initializes the configured knowledge store', () => {
       vi.spyOn(DomainAttemptRunner.prototype, 'run').mockRejectedValue(stop);
       const command = { workspace: container.root, planArg: planPath, configPath,
         debugWikiPath: path.join(root, 'debug-wiki'), io: { ...silentRuntimeIO, permissionPolicy: 'auto' }, recordReplayMode: 'off' } as const;
-      const failedRequestId = interruptionPoint === 'after-failed-propagation' ? interrupted.propagationReview?.requestId : undefined;
-      if (interruptionPoint === 'after-failed-propagation') expect(failedRequestId).toBeDefined();
+      const failedRequestId = failedPropagation ? interrupted.propagationReview?.requestId : undefined;
+      if (failedPropagation) expect(failedRequestId).toBeDefined();
       if (failedRequestId) {
-        expect(await runRunCommand(command)).toMatchObject({ status: 'error', message: expect.stringContaining('only reasoning') });
-        expect(await runRunCommand(command)).toMatchObject({ status: 'error', message: expect.stringContaining(failedRequestId) });
+        const failure = invalidReferences ? 'evidence references do not match' : 'only reasoning';
+        expect(await runRunCommand(command)).toMatchObject({ status: 'error', message: expect.stringContaining(failure) });
+        expect(await runRunCommand(command)).toMatchObject({ status: 'error', message: expect.stringContaining(
+          invalidReferences ? failure : failedRequestId,
+        ) });
         const unrelated = randomUUID();
         expect(await runRunCommand({ ...command, retryCrReviewRequestId: unrelated })).toMatchObject({
           status: 'error', exitCode: 7, message: expect.stringContaining(unrelated),
@@ -368,7 +382,8 @@ describe('Runtime initializes the configured knowledge store', () => {
         expect(await repository.read(ticket.id)).toMatchObject({ state: 'closed', attempts: interrupted.attempts,
           deliveries: interrupted.deliveries, acceptanceRecords: [], propagationReview: interrupted.propagationReview });
       }
-      const result = await runRunCommand({ ...command, retryCrReviewRequestId: failedRequestId });
+      const retry = retryByTicket ? { retryCrTicket: ticket.name } : { retryCrReviewRequestId: failedRequestId };
+      const result = await runRunCommand({ ...command, ...retry });
       expect(result).toMatchObject({ status: 'error', message: stop.message });
       expect(calls).toHaveLength(failedRequestId ? 2 : 1);
       expect(calls.every(call => call.model === 'reporter-model')).toBe(true);
@@ -390,8 +405,8 @@ describe('Runtime initializes the configured knowledge store', () => {
         propagationReview: { actorId: creator.id, deliveryRequestId: delivery.requestId, completedAt: expect.any(String) },
       });
       if (failedRequestId) {
-        expect(await runRunCommand({ ...command, retryCrReviewRequestId: failedRequestId })).toMatchObject({
-          status: 'error', exitCode: 7, message: expect.stringContaining(failedRequestId),
+        expect(await runRunCommand({ ...command, ...retry })).toMatchObject({
+          status: 'error', exitCode: 7, message: expect.stringContaining(retryByTicket ? ticket.name : failedRequestId),
         });
         expect(calls).toHaveLength(2);
       }
@@ -410,6 +425,14 @@ describe('Runtime initializes the configured knowledge store', () => {
       expect(replayed).toEqual(scored);
       await repository.load();
       expect(await repository.read(feedbackEvent.id)).toMatchObject({ status: 'published' });
+      if (invalidReferences) {
+        const children = (await repository.list({ objectType: 'ticket', projectId: graph.project.id })).filter(
+          candidate => candidate.objectType === 'ticket' && candidate.type === 'change-request' &&
+            candidate.parentChangeRequestId === ticket.id,
+        );
+        expect(children).toHaveLength(1);
+        expect(calls).toHaveLength(2);
+      }
       expect(unexpectedExecution).not.toHaveBeenCalled();
     } finally {
       vi.restoreAllMocks();

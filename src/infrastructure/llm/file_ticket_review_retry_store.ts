@@ -7,12 +7,17 @@ import { RuleDigestSchema } from '../../domain/rules/vector_index.js';
 import { publishImmutableJson, readImmutableJson } from '../persistence/immutable_json_artifact.js';
 
 const RequestId = z.uuid().transform(id => id.toLowerCase());
+const RejectedResponse = z.object({
+  responseDigest: RuleDigestSchema, protocolResultDigest: RuleDigestSchema,
+}).strict();
 const Material = z.object({
   schemaVersion: z.literal(1), deliveryRequestId: RequestId, failedRequestId: RequestId, retryRequestId: RequestId,
   inputRecordDigest: RuleDigestSchema, providerAttemptId: RequestId, attemptDigest: RuleDigestSchema,
+  rejectedResponse: RejectedResponse.optional(),
   authorizedAt: z.iso.datetime(),
 }).strict();
 const Receipt = Material.extend({ digest: RuleDigestSchema });
+type RetryProof = Pick<z.infer<typeof Material>, 'providerAttemptId' | 'attemptDigest' | 'rejectedResponse'>;
 
 /** One successor per proved failure, anchored to the original delivery or diagnosis-round request. */
 export class FileTicketReviewRetryStore {
@@ -28,18 +33,25 @@ export class FileTicketReviewRetryStore {
     return raw === undefined ? undefined : validateReceipt(raw, deliveryRequestId, failed);
   }
 
-  async create(deliveryRequestId: string, failed: BusinessRequestInputRecord,
-    proof: { providerAttemptId: string; attemptDigest: string }) {
+  async create(deliveryRequestId: string, failed: BusinessRequestInputRecord, proof: RetryProof) {
     const body = Material.parse({ schemaVersion: 1, deliveryRequestId, failedRequestId: failed.logicalRequestId,
       retryRequestId: randomUUID(), inputRecordDigest: failed.digest, ...proof, authorizedAt: new Date().toISOString() });
     const raw = await publishImmutableJson(this.root, `${failed.logicalRequestId}.json`, {
       ...body, digest: ruleEvidenceDigest(body),
     }, this.containerRoot);
     const stored = validateReceipt(raw, deliveryRequestId, failed);
-    if (stored.attemptDigest !== proof.attemptDigest || stored.providerAttemptId !== proof.providerAttemptId) {
-      throw new BusinessRequestInputError('identity_conflict', { logicalRequestId: failed.logicalRequestId, field: 'ticket_review_retry_failure' });
-    }
+    assertTicketReviewRetryProof(stored, proof);
     return stored;
+  }
+}
+
+export function assertTicketReviewRetryProof(stored: z.infer<typeof Receipt>, proof: RetryProof): void {
+  if (stored.attemptDigest !== proof.attemptDigest || stored.providerAttemptId !== proof.providerAttemptId ||
+    stored.rejectedResponse?.responseDigest !== proof.rejectedResponse?.responseDigest ||
+    stored.rejectedResponse?.protocolResultDigest !== proof.rejectedResponse?.protocolResultDigest) {
+    throw new BusinessRequestInputError('identity_conflict', {
+      logicalRequestId: stored.failedRequestId, field: 'ticket_review_retry_failure',
+    });
   }
 }
 

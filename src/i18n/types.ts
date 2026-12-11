@@ -193,6 +193,7 @@ export interface Messages {
     optBaselinePlan: string;
     optProjectFile: string;
     optChangeRequest: string;
+    optRetryCr: string;
     optRetryCrReview: string;
     optPhaseGateCorrection: string;
     optRecheckCrDiagnosis: string;

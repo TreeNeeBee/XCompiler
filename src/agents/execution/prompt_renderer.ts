@@ -1,4 +1,4 @@
-import type { Step } from '../../domain/planning/execution_plan.js';
+import { V_MODEL_TEST_PHASES, type Step } from '../../domain/planning/execution_plan.js';
 import { resolveQualityGate } from '../../domain/quality/stage_quality.js';
 import { VALIDATION_CONTRACT_DEFECT_CODE } from '../../domain/tickets/ticket.js';
 import { getPromptLocale, tFor, type Locale } from '../../i18n/index.js';
@@ -264,6 +264,11 @@ export function renderExecutionUserPrompt(
         'blockedBy — never in gaps, which the gate reads as a shortfall in this Step\'s own work.'
       : 'This Step\'s gate requires no metrics. Do not measure or report any, and do not record a ' +
         'gap about metrics — gaps are shortfalls in the work this Step owes, and no metric is owed.',
+    ...((V_MODEL_TEST_PHASES as readonly string[]).includes(input.step.phase) ? [
+      locale === 'zh'
+        ? '针对本轮 run_tests 发现的缺陷，在每项 qualityAssessment.findings 的 testSelectors 中复制该缺陷对应的完整失败用例标识。无法核对归属时省略该字段。'
+        : 'For defects from this run_tests result, put the exact failed case selectors for each finding in qualityAssessment.findings[].testSelectors. Omit it when the result does not establish which cases belong to the defect.',
+    ] : []),
     '',
   ].join('\n');
 

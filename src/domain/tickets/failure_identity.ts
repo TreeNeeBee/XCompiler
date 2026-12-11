@@ -11,6 +11,7 @@ const FAILURE_CATEGORIES = [
   'contract',
   'internal',
 ] as const;
+const TEST_SELECTOR_SEPARATOR = /::|\s+>\s+/u;
 
 /** Stable, persisted identity used by every Bug deduplication and recurrence decision. */
 export const FailureIdentitySchema = z.object({
@@ -61,7 +62,7 @@ export function failureIdentityKey(value: FailureIdentity): string {
   return createHash('sha256').update(JSON.stringify({
     ...identity,
     operation: identity.operation?.trim().toLowerCase(),
-    testSelectors: canonicalStrings(identity.testSelectors, normalizeSelector),
+    testSelectors: canonicalStrings(identity.testSelectors, normalizeTestSelector),
     artifactTargets: canonicalStrings(identity.artifactTargets, normalizePath),
   })).digest('hex');
 }
@@ -77,14 +78,17 @@ function canonicalStrings(
   return [...new Set(values.map(normalize).filter(Boolean))].sort();
 }
 
-function normalizeSelector(value: string): string {
-  const normalized = normalizePath(value);
-  return normalized.replace(/\bpytest-\d+\b/gu, 'pytest-<run>');
+/** Canonicalize the file path while retaining runner-specific case names and parameter IDs. */
+export function normalizeTestSelector(value: string): string {
+  const selector = value.trim();
+  const separator = TEST_SELECTOR_SEPARATOR.exec(selector);
+  if (!separator) return normalizePath(selector);
+  return normalizePath(selector.slice(0, separator.index)) + selector.slice(separator.index);
 }
 
 /** The test file a selector names. Pytest renders `file::suite::case`; Vitest/Jest `file > suite > case`. */
 export function testSelectorPath(value: string): string {
-  return normalizePath(value).split('::', 1)[0]!.split(/\s+>\s+/u, 1)[0]!;
+  return normalizePath(value.split(TEST_SELECTOR_SEPARATOR, 1)[0]!);
 }
 
 function normalizePath(value: string): string {

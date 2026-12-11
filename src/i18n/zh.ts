@@ -434,6 +434,7 @@ const messages: Messages = {
     optBaselinePlan: '已有基线 phasePlan.json 路径（默认 <workspace>/phasePlan.json）',
     optProjectFile: 'XXX.xc 工程文件路径（默认 <workspace>/<name>.xc）',
     optChangeRequest: '描述契约变更的 YAML 文件，作用于进行中的 Phase，在恢复工作前开单',
+    optRetryCr: '按票号或 ID 重试当前阶段已关闭变更请求的失败传导评审',
     optRetryCrReview: '显式重试已关闭变更请求中有确证的下游传导模型调用失败',
     optPhaseGateCorrection: '用冻结候选的对照证据修订当前 Phase 的检查参数',
     optRecheckCrDiagnosis: '补充候选版本证据，由原验证方对已驳回的 CR 诊断进行一次复核',

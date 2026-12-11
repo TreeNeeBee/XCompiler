@@ -92,12 +92,14 @@ def test_passed_body_only(broken_teardown):
     await ws.writeFile('tests/other_test.py', 'def test_outside_frozen_gate():\n    assert False\n');
     const ctx = { ws, sandbox, language: 'python' as const, allowedWrites: [], stepId: 'S006',
       testGateArgs: [file], captureBugVerificationCases: true };
-    const result = await runTestsTool.run({}, ctx);
+    const result = await runTestsTool.run({ args: ['-x', file] }, ctx);
     expect(result).toMatchObject({ ok: false, data: { effectiveArgs: [file], exitCode: 1, caseEvidenceRequested: true } });
     const outcomes = collectTestOutcomes([{ tool: 'run_tests', ...result }], 'INTEGRATION_TEST');
     expect(outcomes[0]).toMatchObject({ status: 'failed', caseEvidenceRequested: true,
       passedCaseSelectors: [`${file}::test_old_failure_fixed`], failedCaseSelectors: [`${file}::test_independent_regression`],
     });
+    await expect(runTestsTool.run({ args: ['-x', 'tests/other_test.py'] }, ctx))
+      .resolves.toMatchObject({ ok: false, code: 'test_scope_not_allowed' });
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

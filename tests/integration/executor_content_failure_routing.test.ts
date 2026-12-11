@@ -656,17 +656,19 @@ describe('required outputs on a functional CR candidate', () => {
       try {
         const candidate = await setupFunctionalCandidate(root, [], existingContent);
         const supplement = verificationSupplementRoot({ id: candidate.targetStep.id, iterationId: 'P1', phase: 'FUNCTIONAL_TEST' }) + 'test_limits.py';
-        await candidate.workspace.writeFile(supplement, 'def test_limits():\n    assert False\n');
+        await candidate.workspace.writeFile(supplement, 'def test_limits():\n    assert False\n\ndef test_expectation():\n    assert False\n');
         await candidate.git.snapshot(candidate.targetStep.id, 0, 'Freeze the supplemental case');
         const failedCase = supplement + '::test_limits';
+        const expectationCase = scenario === 'mixed' ? supplement + '::test_expectation' : failedCase;
+        const failedCases = [...new Set([failedCase, expectationCase])];
         candidate.runTests.mockImplementation(async args => {
           expect(args).toContain(supplement);
-          return { exitCode: 1, stdout: `FAILED ${failedCase} - AssertionError\n1 failed\n`, stderr: '',
+          return { exitCode: 1, stdout: failedCases.map(selector => `FAILED ${selector} - AssertionError`).join('\n'), stderr: '',
             timedOut: scenario === 'timed-out', durationMs: 1 };
         });
         const findings = [
-          { category: 'product-defect', code: 'boundary_value', target: 'code', affectedArtifacts: ['src/main.py'] },
-          { category: 'test-defect', code: 'wrong_expectation', target: 'current-step', affectedArtifacts: [supplement] },
+          { category: 'product-defect', code: 'boundary_value', target: 'code', affectedArtifacts: ['src/main.py'], testSelectors: [failedCase] },
+          { category: 'test-defect', code: 'wrong_expectation', target: 'current-step', affectedArtifacts: [supplement], testSelectors: [expectationCase] },
           { category: 'quality-shortfall', code: 'report_outdated', target: 'current-step', affectedArtifacts: [candidate.report] },
         ].filter(finding => scenario !== 'report-only' || finding.category === 'quality-shortfall')
           .map(finding => ({ ...finding, summary: finding.code, evidence: [failedCase], dependencyPackages: [] }));
@@ -694,7 +696,7 @@ describe('required outputs on a functional CR candidate', () => {
           return;
         }
         expect(result, result.reason).toMatchObject({ ok: false, failure: { code: 'test_command_failed' },
-          gateFindings: findings, testOutcomes: [expect.objectContaining({ status: 'failed', failedTests: [failedCase] })] });
+          gateFindings: findings, testOutcomes: [expect.objectContaining({ status: 'failed', failedTests: failedCases })] });
         expect(result.failureLog).toContain('report_outdated');
         await candidate.process(work, result);
         const tickets = await candidate.repository.list({ objectType: 'ticket' });
@@ -705,8 +707,10 @@ describe('required outputs on a functional CR candidate', () => {
         }
         expect(children).toHaveLength(2);
         expect(children).toEqual(expect.arrayContaining([
-          expect.objectContaining({ type: 'bug', failure: expect.objectContaining({ targetStepType: 'CODE', code: 'boundary_value' }) }),
-          expect.objectContaining({ type: 'bug', failure: expect.objectContaining({ targetStepType: 'FUNCTIONAL_TEST' }) }),
+          expect.objectContaining({ type: 'bug', failure: expect.objectContaining({ targetStepType: 'CODE', code: 'boundary_value' }),
+            verificationContract: expect.objectContaining({ testSelectors: [failedCase] }) }),
+          expect.objectContaining({ type: 'bug', failure: expect.objectContaining({ targetStepType: 'FUNCTIONAL_TEST' }),
+            verificationContract: expect.objectContaining({ testSelectors: [expectationCase] }) }),
         ]));
         expect(await candidate.repository.read(work.ticket.id)).toMatchObject({ state: 'pending', deliveries: [] });
       } finally {

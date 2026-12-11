@@ -38,7 +38,7 @@ describe('test asset classification', () => {
       operation: 'report',
       environment: 'controlled',
       expected: 'Report is valid.',
-      execution: { command: 'npm', args: ['run', 'test', '--', '--config', 'tests/shared-config.ts', 'tests/selected.ts'] },
+      execution: { command: 'npm', args: ['run', 'test', '--', '--config', 'tests/shared-config.ts', '--run', 'tests/selected.ts'] },
       inspect: [{ command: 'node', args: ['tests/fixtures/inspect.ts'] }, { command: 'node', args: ['tests/dual.ts'] }],
     }];
     const context = testAssetContext(gate, ['tests/dual.ts']);
@@ -48,6 +48,22 @@ describe('test asset classification', () => {
     expect(classifyTestAsset('tests/fixtures/inspect.ts', 'typescript', context)).toBe('scenario');
     expect(classifyTestAsset('tests/dual.ts', 'typescript', context)).toBe('case');
     expect(context.scenarios).toContain('tests/dual.ts');
+  });
+
+  it.each(['-x', '--exitfirst', '-qx'])('keeps explicit pytest cases after %s', flag => {
+    const gate = phaseDeliveryGate('P2');
+    const config = 'tests/pytest.ini';
+    const file = 'tests/report_contract.py';
+    gate.scenarios = [{
+      name: 'report',
+      description: 'Check the report.',
+      operation: 'report',
+      environment: 'controlled',
+      expected: 'Report is valid.',
+      execution: { command: 'pytest', args: ['-c', config, flag, file] },
+    }];
+
+    expect(developmentBaselineTestAssetPaths({ outputs: [config, file] }, 'python', testAssetContext(gate))).toEqual([file]);
   });
 
   it('retains support in declared delivery and code ownership without selecting it for execution', () => {

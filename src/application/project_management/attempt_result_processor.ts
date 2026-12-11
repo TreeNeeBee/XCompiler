@@ -18,7 +18,7 @@ import { findingTargetForStepType, FINDING_TARGET_STEP_TYPE, type DeliveryGateFi
 import { recordedRunStop, type RunStop } from './run_stop.js';
 import { OriginalVerificationUnavailableError } from './corrective_workflow_service.js';
 import { TicketModelFeedbackService } from './ticket_model_feedback.js';
-import { partitionBugReplayFailure } from './bug_verification.js';
+import { diagnosedFailureSelectors, partitionBugReplayFailure } from './bug_verification.js';
 
 export interface AttemptResultProcessorOptions {
   repository: DomainObjectRepositoryPort;
@@ -638,6 +638,7 @@ export class AttemptResultProcessor {
       }
       if (finding.category === 'test-defect' || finding.category === 'product-defect') {
         const findingMessage = renderFindingMessage(finding.summary, finding.evidence);
+        const diagnosedCases = diagnosedGate && diagnosedFailureSelectors(diagnosedGate, finding.testSelectors);
         const routed = await this.options.controller.routeFailure({
           creatorActorId,
           failedStepId: work.step.id,
@@ -655,13 +656,14 @@ export class AttemptResultProcessor {
             retryable: true,
             switchProvider: false,
             details: { findingCategory: finding.category, findingTarget: finding.target,
-              ...(diagnosedGate ? { diagnosedTestCallId: diagnosedGate.callId } : {}) },
+              ...(diagnosedGate ? { diagnosedTestCallId: diagnosedGate.callId, diagnosedTestSelectors: diagnosedCases } : {}) },
           },
           correlationId: work.ticket.source.correlationId,
           causationId: work.ticket.id,
           parentChangeRequestId: mode === 'change-request' ? work.ticket.id : undefined,
           workspaceBinding: result.workspaceBinding,
           bugKind: 'quality-gate',
+          ...(diagnosedCases?.length ? { verificationSelectors: diagnosedCases } : {}),
           testOutcomes: diagnosedGate
             ? [{ ...diagnosedGate, failedTests: diagnosedGate.failedCaseSelectors?.length
               ? diagnosedGate.failedCaseSelectors : diagnosedGate.failedTests }]
@@ -856,6 +858,9 @@ function deduplicateGateFindings(findings: readonly DeliveryGateFinding[]): Deli
     grouped.set(key, {
       ...existing,
       evidence: [...new Set([...existing.evidence, ...finding.evidence])],
+      testSelectors: existing.testSelectors?.length && finding.testSelectors?.length
+        ? [...new Set([...existing.testSelectors, ...finding.testSelectors])]
+        : undefined,
       affectedArtifacts: [
         ...new Set([...(existing.affectedArtifacts ?? []), ...(finding.affectedArtifacts ?? [])]),
       ],
