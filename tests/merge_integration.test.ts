@@ -80,6 +80,7 @@ function harness(options: {
   const committed: unknown[][] = [];
   const gateRun = (status: MergeGateRun['status']) => ({
     id: createObjectId(), objectType: 'merge-gate-run', status,
+    sourceRevision: 'b'.repeat(40),
     targetRevision: 'd'.repeat(40), candidateRevision: 'e'.repeat(40),
     worktreePath: `worktrees/gates/${mergeRequestId}/candidate`,
   } as unknown as MergeGateRun);
@@ -165,6 +166,7 @@ function harness(options: {
     } as never,
     git: {
       squashMerge,
+      fileChanges: async () => [],
       readCommit: async () => ({
         revision: mergedHead ? 'c'.repeat(40) : 'd'.repeat(40),
         parents: mergedHead ? ['d'.repeat(40)] : ['a'.repeat(40)],

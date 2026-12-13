@@ -917,6 +917,7 @@ const messages: Messages = {
   },
   runStop: {
     gateWithoutRoutableFindings: () => 'Phase delivery gate failed without routable findings',
+    phaseWorkBlocked: waits => `Phase delivery is waiting for unfinished work: ${waits}`,
     gateFindingsLeftNoWork: (codes) => `Phase delivery gate failed and its findings left no work to schedule: ${codes}`,
     sandboxBuildFailed: (detail) => `sandbox build failed: ${detail}`,
     pendingMergeIntegration: (status) => `pending merge integration ${status}`,

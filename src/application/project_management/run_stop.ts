@@ -10,6 +10,7 @@ import type { Messages } from '../../i18n/types.js';
  * Nothing branches on either rendering.
  */
 export type RunStop =
+  | { code: 'phase_work_blocked'; waits: readonly string[] }
   | { code: 'gate_without_routable_findings' }
   | { code: 'gate_findings_left_no_work'; findingCodes: readonly string[] }
   | { code: 'sandbox_build_failed'; detail: string }
@@ -38,6 +39,7 @@ export type RunStop =
 
 export function renderRunStop(stop: RunStop, messages: Messages['runStop']): string {
   switch (stop.code) {
+    case 'phase_work_blocked': return messages.phaseWorkBlocked(stop.waits.join(' | '));
     case 'gate_without_routable_findings': return messages.gateWithoutRoutableFindings();
     case 'gate_findings_left_no_work': return messages.gateFindingsLeftNoWork(stop.findingCodes.join(', '));
     case 'sandbox_build_failed': return messages.sandboxBuildFailed(stop.detail);

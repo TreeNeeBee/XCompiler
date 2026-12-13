@@ -14,6 +14,10 @@ export function phaseGateDigest(gate: DeliveryGate): string {
 export const PhaseGateExecutionSchema = z.object({
   gateDigest: PhaseGateDigestSchema,
   candidateRevision: PhaseGateCandidateSchema,
+  originalCheck: z.object({
+    ticketId: ObjectIdSchema, failureIdentityKey: z.string().regex(/^[a-f0-9]{64}$/u),
+    name: z.string().min(1), status: z.enum(['passed', 'recurring', 'unverified']),
+  }).strict().optional(),
   scenes: z.array(DeliveryGateSceneSchema),
   scenarioFindings: z.array(z.object({ scenarioName: z.string().min(1), code: z.string().min(1) }).strict()),
 }).strict();

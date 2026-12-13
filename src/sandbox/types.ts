@@ -50,6 +50,7 @@ export interface ExecExtra {
 }
 
 export interface TestCaseResults {
+  collected?: string[];
   passed: string[];
   failed: string[];
 }

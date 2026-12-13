@@ -5,6 +5,7 @@ import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.j
 import {
   TicketSchema,
   isDiagnosisWithdrawn,
+  isActiveTicket,
   sameFailureIdentity,
   workStepId,
   type BugTicket,
@@ -22,6 +23,7 @@ import { TicketTraceService } from './ticket_trace_service.js';
 import { createDomainEvent } from '../observability/domain_event_factory.js';
 import type { PersistedDomainObject } from '../../domain/objects/persisted.js';
 import { GovernanceService } from './governance_service.js';
+import { isPhaseDeliveryGateBug } from './bug_verification.js';
 import { TicketWorkflow } from './ticket_workflow.js';
 import { TicketModelFeedbackService } from './ticket_model_feedback.js';
 
@@ -220,47 +222,56 @@ export class TicketRegistrationService {
     return count;
   }
 
-  /**
-   * Registers every finding from one gate while serializing overlapping corrective flows.
-   *
-   * The Tickets remain independent records. Their scheduling dependencies only prevent two repair
-   * chains from reaching and closing the same downstream Step concurrently.
-   */
+  /** Registration order is a dispatch preference. Only actual prerequisites block a Ticket. */
   async registerGateBatch(ticketIds: readonly ObjectId[]): Promise<Ticket[]> {
     const ids = [...new Set(ticketIds)];
-    const registered: Ticket[] = [];
-    let predecessor: Ticket | undefined;
-    for (const id of ids) {
-      let ticket = await this.register(id);
-      if (ticket.duplicateOfTicketId) {
-        registered.push(ticket);
-        continue;
-      }
-      if (predecessor && !ticket.dependencyTicketIds.includes(predecessor.id)) {
-        if (ticket.projectId !== predecessor.projectId) {
-          throw new Error('A delivery-gate Ticket batch cannot cross Project boundaries');
-        }
-        const pm = await this.projectManager(ticket.projectId);
-        const built = await this.traces.build(ticket, [{
-          eventType: 'queued',
-          initiatorActorId: pm.id,
-          initiatorRole: pm.roleId,
-          reasonCode: 'pm.delivery_gate_batch_order',
-          reason: `${ticket.name} waits for ${predecessor.name} so corrective V-model chains do not overlap.`,
-          evidenceRefs: [predecessor.id],
-          correlationId: ticket.source.correlationId,
-          causationId: predecessor.id,
-        }]);
-        ticket = TicketSchema.parse({
-          ...built.ticket,
-          dependencyTicketIds: [...ticket.dependencyTicketIds, predecessor.id],
-        });
-        await this.repository.commit([...built.events, ticket]);
-      }
-      registered.push(ticket);
-      predecessor = ticket;
+    const batch = await Promise.all(ids.map(id => this.requireTicket(id)));
+    if (batch.some(ticket => ticket.phaseId !== batch[0]?.phaseId || ticket.projectId !== batch[0]?.projectId)) {
+      throw new Error('A delivery-gate Ticket batch cannot cross Phase boundaries');
     }
+    const registered: Ticket[] = [];
+    for (const id of ids) registered.push(await this.register(id));
     return registered;
+  }
+
+  /** Recover only ordering and whole-gate replay edges for which the original PM left provenance. */
+  async recoverGateWaits(phaseId: ObjectId): Promise<void> {
+    const phase = await this.repository.read(phaseId);
+    if (phase.objectType !== 'phase') throw new Error('Gate wait recovery requires a Phase');
+    const tickets = (await this.repository.list({ objectType: 'ticket', projectId: phase.projectId }))
+      .filter((ticket): ticket is Ticket => ticket.objectType === 'ticket' && ticket.phaseId === phaseId);
+    const active = tickets.filter(ticket => isActiveTicket(ticket) &&
+      (ticket.type === 'bug' || ticket.type === 'enhancement' || ticket.type === 'change-request') &&
+      (ticket.dependencyTicketIds.length || (ticket.type === 'bug' && ticket.state === 'deliver' && ticket.blockedByTicketIds.length)));
+    if (!active.length) return;
+    const traces = await this.repository.list({ objectType: 'ticket-trace-event', projectId: phase.projectId });
+    const pm = await this.projectManager(phase.projectId);
+    for (const ticket of active) {
+      const ordering = new Set<ObjectId>();
+      const replay = new Set<ObjectId>();
+      for (const trace of traces) {
+        if (trace.objectType !== 'ticket-trace-event' || trace.ticketId !== ticket.id || !trace.causationId) continue;
+        const edge = trace.causationId;
+        if (trace.reasonCode === 'pm.delivery_gate_batch_order' && trace.initiatorActorId === pm.id &&
+          ticket.dependencyTicketIds.includes(edge)) ordering.add(edge);
+        if (trace.reasonCode !== 'ticket.blocked_by_defect' || ticket.type !== 'bug' || ticket.state !== 'deliver' ||
+          !isPhaseDeliveryGateBug(ticket) || !ticket.blockedByTicketIds.includes(edge)) continue;
+        // Whole-gate reporter replays reused the original Bug correlation ID for a new assessment.
+        // A normal Phase gate gets a fresh correlation ID. An in-Step corrective child has another origin.
+        const review = phase.problemReviews.find(item => item.origin === 'phase-delivery-gate' &&
+          item.ticketIds?.includes(edge) && item.correlationId === ticket.source.correlationId &&
+          item.phaseGateAssessmentId && item.phaseGateAssessmentId !== ticket.failure.details?.phaseGateAssessmentId);
+        if (review) replay.add(edge);
+      }
+      if (!ordering.size && !replay.size) continue;
+      const built = await this.traces.build(ticket, [{ eventType: 'correction', initiatorActorId: pm.id,
+        initiatorRole: pm.roleId, reasonCode: 'pm.gate_waits_reconciled',
+        reason: 'Released historical batch ordering and independent reporter replay findings.',
+        evidenceRefs: [...ordering, ...replay], correlationId: ticket.source.correlationId }]);
+      await this.repository.commit([...built.events, TicketSchema.parse({ ...built.ticket,
+        dependencyTicketIds: ticket.dependencyTicketIds.filter(id => !ordering.has(id)),
+        blockedByTicketIds: ticket.blockedByTicketIds.filter(id => !replay.has(id)) })]);
+    }
   }
 
   /** Capacity is the only dispatch refusal which may leave a ready Ticket in the queue. */

@@ -245,9 +245,13 @@ describe('candidate content failure through Runtime, Runner and PM', () => {
   });
 });
 
-describe('source delivery of a Bug repair through the real Runner', () => {
-  it.each(['downstream-only', 'mixed', 'wrong-owner', 'attempted-replay'] as const)(
-    'keeps the S3 gate local while preserving downstream evidence (%s)', async ownership => {
+describe('source delivery of a correction through the real Runner', () => {
+  it.each([
+    ['debug', 'downstream-only'], ['debug', 'mixed'], ['debug', 'wrong-owner'], ['debug', 'attempted-replay'],
+    ['change-request', 'downstream-only'], ['change-request', 'mixed'], ['change-request', 'wrong-owner'],
+    ['change-request', 'legacy-blocker'],
+  ] as const)(
+    'keeps the S3 %s gate local while preserving downstream evidence (%s)', async (mode, ownership) => {
       const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-source-delivery-')));
       const envKeys = ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'] as const;
       const previous = envKeys.map(key => process.env[key]);
@@ -279,6 +283,10 @@ describe('source delivery of a Bug repair through the real Runner', () => {
             ? [{ tool: 'run_program', args: { args: ['-m', 'pytest', `${baselinePath}::test_contract`] } }]
             : [])], done: false },
         { thoughts: 'Assess the source repair and retain the historical finding.', bugResolutionPlan: planText,
+          ...(mode === 'change-request' ? { changeRequestDisposition: {
+            outcome: 'applied', reasonCategory: 'contract-applied',
+            rationale: 'Clarified the calculation boundary.', inspectedArtifacts: [contractPath], evidence: [contractPath],
+          } } : {}),
           actions: [], done: true, qualityAssessment: {
             completion: 1, upstreamAlignment: 1, metrics: {}, evidence: [contractPath, baselinePath],
             tolerance: { failedTests: 0, skippedTests: 0, warnings: 0 }, gaps: [], blockedBy: [], unavailableMetrics: [],
@@ -319,7 +327,14 @@ describe('source delivery of a Bug repair through the real Runner', () => {
         const verifier = graph.steps.find(step => step.type === 'INTEGRATION_TEST')!;
         const registration = new TicketRegistrationService(repository);
         const reporterId = await registration.discovererActorIdForStep(verifier.id);
-        const bug = await new TicketWorkflow(repository).openBug({
+        const workflow = new TicketWorkflow(repository);
+        const ticket = mode === 'change-request' ? await workflow.openChangeRequest({
+          changeKind: 'contract-change', creatorActorId: reporterId,
+          sourceTicketIds: [(await workflow.storyForStep(verifier.id)).id],
+          triggerStepId: verifier.id, sourceStepId: verifier.id, targetStepId: sourceStep.id, propagationStepIds: [sourceStep.id],
+          contractDelta: { summary: planText, before: [oldContract], after: [newContract], affectedArtifacts: [contractPath] },
+          implementationPlan: [planText], verificationGate: sourceStep.acceptance,
+        }) : await workflow.openBug({
           creatorActorId: reporterId, failedStep: verifier, targetStep: sourceStep, verificationStep: verifier,
           kind: 'test-failure', severity: 'high', summary: 'Calculation produced a different result.',
           message: 'Original integration run: expected 1, received 0.', category: 'test', code: 'test_command_failed',
@@ -327,8 +342,23 @@ describe('source delivery of a Bug repair through the real Runner', () => {
           ...bugContracts(verifier, sourceStep, verifier, { category: 'test', code: 'test_command_failed',
             testSelectors: [baselinePath + '::test_contract'] }),
         });
-        const assignment = await registration.routeAndAssign(bug.id);
-        const work = await new ProjectController(repository).start({ phase, step: sourceStep, ticket: assignment.ticket });
+        let assignment = await registration.routeAndAssign(ticket.id);
+        const controller = new ProjectController(repository);
+        let work = await controller.start({ phase, step: sourceStep, ticket: assignment.ticket });
+        const codeStep = graph.steps.find(step => step.type === 'CODE')!;
+        let legacyId: ObjectId | undefined;
+        if (ownership === 'legacy-blocker') {
+          const legacy = await controller.routeWorkCorrection({
+            requestingTicketId: ticket.id, reportingStepId: sourceStep.id, targetStepId: codeStep.id,
+            creatorActorId: assignment.assignment.assigneeActorId, finding: downstream,
+          });
+          legacyId = legacy.id;
+          expect(await repository.read(ticket.id)).toMatchObject({ state: 'pending', blockedByTicketIds: [legacyId] });
+          await repository.load();
+          expect(await controller.releaseCyclicCorrectiveBlockers(graph.project.id)).toBe(1);
+          assignment = await registration.routeAndAssign(ticket.id);
+          work = await controller.start({ phase: work.phase, step: work.step, ticket: assignment.ticket });
+        }
         const assignee = await registration.routingActorById(assignment.assignment.assigneeActorId);
         const projection = projectExecutionPlan(plan, work.phase, graph.steps);
         const executionStep = projection.byDomainStepId.get(sourceStep.id)!;
@@ -359,7 +389,7 @@ describe('source delivery of a Bug repair through the real Runner', () => {
         }, plan.language);
         await runner.initialize();
         const result = await runner.run({ plan: projection.plan, executionStep,
-          domainStep: work.step, ticket: work.ticket, mode: 'debug', assignee });
+          domainStep: work.step, ticket: work.ticket, mode, assignee });
 
         expect(execute).not.toHaveBeenCalled();
         if (ownership === 'attempted-replay') {
@@ -372,14 +402,32 @@ describe('source delivery of a Bug repair through the real Runner', () => {
         expect(calls, result.reason).toBe(2);
         expect(result.testOutcomes).toEqual([]);
         expect(result.executor?.toolCalls).toEqual([expect.objectContaining({ tool: 'replace_in_file', ok: true })]);
-        if (ownership === 'downstream-only') {
+        if (ownership === 'downstream-only' || ownership === 'legacy-blocker') {
           expect(result, result.reason).toMatchObject({ ok: true, assessment: { scope: 'source-delivery', passed: true },
-            gateFindings: [downstream] });
+            ...(mode === 'debug' ? { gateFindings: [downstream] } : { deferredSourceFindings: [downstream] }) });
           expect(await workspace.readFile(contractPath)).toBe(newContract);
         } else {
           expect(result, result.reason).toMatchObject({ ok: false, failure: { code: 'quality_gate_failed' },
             assessment: { scope: 'source-delivery', passed: false,
               findings: expect.arrayContaining([ownership === 'mixed' ? local : downstream]) } });
+        }
+        if (mode === 'change-request' && ownership !== 'wrong-owner') {
+          const processor = new AttemptResultProcessor({
+            repository, controller, tickets: registration, audit, onTransition: async () => {},
+          });
+          await processor.process({ phase, work, steps: graph.steps, result });
+          const requests = (await workflow.list()).filter(candidate => candidate.type === 'change-request' &&
+            candidate.sourceTicketIds.includes(ticket.id));
+          expect(requests).toEqual([expect.objectContaining({
+            type: 'change-request', changeKind: 'work-correction', independentSourceDelivery: true,
+            targetStepId: codeStep.id,
+            contractDelta: expect.objectContaining({ affectedArtifacts: downstream.affectedArtifacts, before: downstream.evidence }),
+            ...(legacyId ? { id: legacyId } : {}),
+          })]);
+          expect(await repository.read(ticket.id)).toMatchObject({
+            blockedByTicketIds: [], state: ownership === 'mixed' ? 'in_progress' : 'closed',
+          });
+          if (ownership === 'mixed') expect(result.assessment?.findings).toEqual([local]);
         }
       } finally {
         server.closeAllConnections();

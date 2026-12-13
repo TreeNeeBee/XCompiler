@@ -22,6 +22,7 @@ export const TicketReviewPayloadSchema = z.object({
   projectId: z.uuid(), phaseId: z.uuid(),
   subjectId: z.uuid(), candidateIdentity: z.string().min(1),
   evidence: z.array(z.object({ ref: z.string().min(1), content: z.string() }).strict()).min(1),
+  targetCorrection: z.object({ rejectedTargetStepId: z.uuid(), allowedTargetStepIds: z.array(z.uuid()).min(1) }).strict().optional(),
   confirmationMode: z.enum(['change-request-contradiction', 'rejected-diagnosis-review', 'rejected-diagnosis-investigation']).optional(),
 }).strict();
 export type TicketReviewPayload = z.infer<typeof TicketReviewPayloadSchema>;
@@ -59,7 +60,8 @@ export function buildTicketReviewMessages(payload: TicketReviewPayload): ChatMes
     : mode === 'rejected-diagnosis-review'
       ? ' Use the observed frozen-candidate replay. Confirm only if it disproves the original diagnosis, using ticketType "bug" and the supplied verification Step as targetStepId. Dismiss only if the replay establishes the original diagnosis. Cite executable replay evidence for either conclusion. If the evidence does not settle the diagnosis, use needs-evidence.'
       : '';
-  const template = payload.kind === 'ticket-propagation' ? PROPAGATION_TEMPLATE : TEMPLATE + criteria;
+  const template = payload.kind === 'ticket-propagation' ? PROPAGATION_TEMPLATE : TEMPLATE + criteria +
+    (payload.targetCorrection ? ' The previous target was outside this Phase. For a confirmed finding choose its owner from targetCorrection.allowedTargetStepIds. Cite the original evidence.' : '');
   return [{ role: 'system', content: template }, { role: 'user', content: JSON.stringify(TicketReviewPayloadSchema.parse(payload)) }];
 }
 

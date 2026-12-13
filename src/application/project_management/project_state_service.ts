@@ -123,6 +123,7 @@ export class ProjectStateService {
     ) {
       throw new Error(`Quality Assessment ${qualityAssessmentId} does not assess Phase ${phase.name}`);
     }
+    if (object.phaseGateExecution?.originalCheck) throw new Error('Phase delivery requires a complete gate assessment');
     if (!object.passed) {
       throw new Error(`Phase Quality Assessment ${object.name} did not pass: ${object.gaps.join('; ')}`);
     }

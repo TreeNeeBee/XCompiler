@@ -545,6 +545,7 @@ export interface Messages {
   // ───────── why a run stopped: records render these in English, the terminal in the user's language ─────────
   runStop: {
     gateWithoutRoutableFindings: () => string;
+    phaseWorkBlocked: (waits: string) => string;
     gateFindingsLeftNoWork: (codes: string) => string;
     sandboxBuildFailed: (detail: string) => string;
     pendingMergeIntegration: (status: string) => string;

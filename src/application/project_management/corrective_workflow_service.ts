@@ -34,6 +34,7 @@ import { normalizeGitPath } from '../execution/v_model_policy.js';
 import {
   buildBugFailureContracts,
   bugVerificationSatisfied,
+  isBugVerificationPrerequisite,
   isPhaseDeliveryGateBug,
 } from './bug_verification.js';
 
@@ -175,6 +176,7 @@ export class CorrectiveWorkflowService {
     targetStepId: ObjectId;
     creatorActorId: ObjectId;
     finding: DeliveryGateFinding;
+    independentSourceDelivery?: true;
   }): Promise<ChangeRequestTicket> {
     const reporting = await this.state.requireStep(input.reportingStepId);
     const target = await this.state.requireStep(input.targetStepId);
@@ -184,6 +186,7 @@ export class CorrectiveWorkflowService {
     }
     const request = await this.tickets.openChangeRequest({
       changeKind: 'work-correction', creatorActorId: input.creatorActorId,
+      independentSourceDelivery: input.independentSourceDelivery,
       sourceTicketIds: [source.id], triggerStepId: reporting.id, sourceStepId: reporting.id,
       targetStepId: target.id, propagationStepIds: [target.id],
       contractDelta: {
@@ -199,7 +202,7 @@ export class CorrectiveWorkflowService {
       sourceExternalId: JSON.stringify(['work-correction', source.id, target.id, input.finding.category, input.finding.code]),
     });
     await this.registration.register(request.id);
-    await this.state.moveStepPending(reporting, 'quality-gap');
+    if (!input.independentSourceDelivery) await this.state.moveStepPending(reporting, 'quality-gap');
     await this.activateChangeRequest(request.id);
     return request;
   }
@@ -420,10 +423,8 @@ export class CorrectiveWorkflowService {
     let step = await this.state.requireStep(input.work.step.id);
     const verifiesHere = bug.verificationContract.verificationStepId === step.id && !isPhaseDeliveryGateBug(bug);
     if (verifiesHere && (!isVerificationStep(step) || !bugVerificationSatisfied(bug, step, input.testOutcomes))) return false;
-    const openChain = (await this.tickets.list()).some((ticket) => ticket.type === 'change-request' &&
-      ticket.sourceTicketIds.includes(bug.id) &&
-      ((ticket.state !== 'closed' && ticket.state !== 'cancelled') || isChangeRequestPropagationPending(ticket)));
-    if (openChain) return false;
+    const prerequisites = await this.tickets.bugVerificationRequests(bug);
+    if (prerequisites.some(ticket => ticket.state !== 'closed' || isChangeRequestPropagationPending(ticket))) return false;
     await this.state.requirePassingQualityAssessment(step, input.qualityAssessmentId);
     step = await this.state.attachQuality(step, input.qualityAssessmentId);
     if (step.state === 'pending' || step.state === 'reopened' || step.state === 'created') {
@@ -567,19 +568,14 @@ export class CorrectiveWorkflowService {
       if (!this.acceptance.replayBugGate) throw new Error('Original Phase gate verification is not configured');
       const replay = await this.acceptance.replayBugGate(bug);
       if (!replay.passed) {
-        const recurring = replay.findings.find(finding => finding.code === bug.failure.code && finding.target === bug.failure.details?.findingTarget);
-        if (recurring) {
+        if (replay.recurring) {
+          const message = replay.reason ?? `Original Phase check failed again for ${bug.name}`;
           await this.routeFailure({ failedStepId: step.id, targetStepId: bug.failure.targetStepId,
-            creatorActorId: bug.reporterActorId!, message: recurring.evidence.join('\n'), summary: recurring.summary,
-            failure: { kind: 'execution', category: bug.failure.category, code: bug.failure.code, message: recurring.evidence.join('\n'), retryable: true, switchProvider: false },
+            creatorActorId: bug.reporterActorId!, message, summary: message,
+            failure: { kind: 'execution', category: bug.failure.category, code: bug.failure.code, message, retryable: true, switchProvider: false },
             bugKind: bug.bugKind, correlationId: bug.source.correlationId, tool: bug.failure.tool,
-            affectedArtifacts: bug.verificationContract.artifactTargets,
+            bugReplay: { ticketId: bug.id, verdict: 'recurrence' },
           });
-        } else if (replay.blockingTicketIds?.length) {
-          for (const id of replay.blockingTicketIds) {
-            await this.repository.commit(await this.blockers.prepare(await this.state.requireTicket(bug.id), id, 'defect'));
-          }
-          await this.state.moveStepPending(await this.state.requireStep(step.id), 'defect');
         } else {
           const reason = replay.reason ?? 'Original external verification is incomplete';
           throw new OriginalVerificationUnavailableError(replay.stop ?? { code: 'gate_unjudged', detail: reason }, reason);
@@ -656,11 +652,11 @@ export class CorrectiveWorkflowService {
     const ticket = await this.state.requireTicket(ticketId);
     if (ticket.type !== 'change-request') throw new Error(`Ticket ${ticketId} is not a Change Request`);
     if (!isActiveTicket(ticket) || ticket.state === 'rejected') return ticket;
-    await this.ensureVerificationStoryBlocked(ticket);
+    let step = await this.state.requireStep(ticket.targetStepId);
+    await this.ensureVerificationStoryBlocked(ticket, step);
     if (ticket.state === 'deliver') {
       return ticket;
     }
-    let step = await this.state.requireStep(ticket.targetStepId);
     if (step.state === 'closed' || step.state === 'delivered') {
       step = await this.state.transitionStep(step, 'reopened');
       await this.state.checkpoint(step, `Reopened for incremental ${ticket.name}`);
@@ -668,29 +664,29 @@ export class CorrectiveWorkflowService {
     return ticket;
   }
 
-  /** Keeps the discovering verification Story parked for the lifetime of every active CR hop. */
-  private async ensureVerificationStoryBlocked(request: ChangeRequestTicket): Promise<void> {
+  /** Parks the discovering Story while a source still needs this CR to reach verification. */
+  private async ensureVerificationStoryBlocked(request: ChangeRequestTicket, target: Step): Promise<void> {
+    const stories = new Map<ObjectId, 'defect' | 'quality-gap' | undefined>();
     for (const sourceTicketId of request.sourceTicketIds) {
       const source = await this.state.requireTicket(sourceTicketId);
-      const stepId = source.type === 'bug'
-        ? source.failure.failedStepId
-        : source.type === 'enhancement'
-          ? source.verificationStepId
-          : undefined;
-      if (!stepId) continue;
+      if (source.type !== 'bug' && source.type !== 'enhancement') continue;
+      const stepId = source.type === 'bug' ? source.failure.failedStepId : source.verificationStepId;
+      const reason = source.type === 'enhancement' ? 'quality-gap'
+        : isBugVerificationPrerequisite(source, target) ? 'defect' : undefined;
+      stories.set(stepId, stories.get(stepId) ?? reason);
+    }
+    for (const [stepId, reason] of stories) {
       const story = await this.tickets.storyForStep(stepId);
-      if (
-        story.state === 'closed' ||
-        story.state === 'cancelled' ||
-        story.blockedByTicketIds.includes(request.id) ||
-        await this.hopWaitsOnDiscoveringStep(request, stepId)
-      ) continue;
-      const objects = await this.blockers.prepare(
-        story,
-        request.id,
-        source.type === 'bug' ? 'defect' : 'quality-gap',
-      );
-      await this.repository.commit(objects);
+      if (!isActiveTicket(story)) continue;
+      if (!reason) {
+        // A Story named as a source can independently need the work correction.
+        if (!request.sourceTicketIds.includes(story.id)) {
+          await this.blockers.releaseFrom(story, request.id, { resume: false });
+        }
+        continue;
+      }
+      if (story.blockedByTicketIds.includes(request.id) || await this.hopWaitsOnDiscoveringStep(target, stepId)) continue;
+      await this.repository.commit(await this.blockers.prepare(story, request.id, reason));
     }
   }
 
@@ -705,14 +701,13 @@ export class CorrectiveWorkflowService {
    * other, and the Phase stops with every actor idle.
    */
   private async hopWaitsOnDiscoveringStep(
-    request: ChangeRequestTicket,
+    target: Step,
     discoveringStepId: ObjectId,
   ): Promise<boolean> {
     const discovering = await this.state.requireStep(discoveringStepId);
     if (stepSatisfiesDependency(discovering)) return false;
-    const target = await this.state.requireStep(request.targetStepId);
     if (target.id === discoveringStepId) return false;
-    const steps = await this.repository.list({ objectType: 'step', projectId: request.projectId });
+    const steps = await this.repository.list({ objectType: 'step', projectId: target.projectId });
     const byId = new Map(steps
       .filter((object): object is Step => object.objectType === 'step')
       .map((step) => [step.id, step]));

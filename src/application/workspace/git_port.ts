@@ -24,6 +24,12 @@ export interface GitCommitRecord {
   message: string;
 }
 
+export interface GitFileChange {
+  path: string;
+  /** Git object identity and mode after the change. Missing when the path was removed. */
+  result?: string;
+}
+
 /** A merge candidate could not be assembled because source and target edit the same paths. */
 export class MergeConflictError extends Error {
   constructor(
@@ -52,6 +58,11 @@ export interface GitMergePort extends GitWorktreePort {
   revision(ref: string): Promise<string>;
   /** Reads immutable commit evidence used to reconcile an interrupted merge transaction. */
   readCommit(ref: string): Promise<GitCommitRecord>;
+  /** The source commits absent from the target, with ancestor commits first. */
+  introducedRevisions(target: string, source: string): Promise<string[]>;
+  mergeBase(left: string, right: string): Promise<string>;
+  /** Exact changed paths and resulting Git entries, with a rename represented as two paths. */
+  fileChanges(before: string, after: string): Promise<GitFileChange[]>;
   /** Merges `source` into the working copy at `root`, returning the resulting commit. */
   mergeInto(root: string, source: string): Promise<string>;
   deleteBranch(branch: string, options?: { force?: boolean }): Promise<void>;
@@ -65,6 +76,8 @@ export interface GitMergePort extends GitWorktreePort {
     targetBranch: string;
     sourceBranch: string;
     expectedTargetRevision: string;
+    expectedSourceRevision?: string;
+    expectedCandidateRevision?: string;
     message: string;
   }): Promise<string>;
 }

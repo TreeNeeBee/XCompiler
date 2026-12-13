@@ -143,6 +143,7 @@ export class AttemptResultProcessor {
         await this.routeTicket(phase, work, request.id, request.type, request.source.correlationId);
       }
     } else if (work.ticket.type === 'change-request') {
+      await this.routeDeferredSourceFindings(work, steps, result);
       const completion = await this.options.controller.completeChangeRequestStep({
         work,
         qualityAssessmentId: result.assessment.id,
@@ -316,6 +317,7 @@ export class AttemptResultProcessor {
     // Development work is not a verifier's defect report. The original Ticket already owns this
     // failed attempt and its candidate; another Bug/Enhancement would block it behind itself.
     if (STEP_TYPE_ORDER[work.step.type] <= STEP_TYPE_ORDER.CODE) {
+      await this.routeDeferredSourceFindings(work, steps, result);
       const changes = gateFindings.filter((finding) => finding.category === 'change-request' &&
         resolveFindingTarget(steps, work.step, finding).id !== work.step.id);
       if (changes.length > 0) await this.routeGateFindings(phase, work, steps, result, changes);
@@ -593,6 +595,18 @@ export class AttemptResultProcessor {
       creatorActorId: await this.options.tickets.ownerActorId(work.ticket.id), finding,
     });
     return request.id;
+  }
+
+  private async routeDeferredSourceFindings(work: ScheduledWork, steps: readonly Step[], result: AttemptResult) {
+    if (work.ticket.type !== 'change-request' || result.assessment?.scope !== 'source-delivery') return;
+    const findings = deduplicateGateFindings(result.deferredSourceFindings ?? []);
+    for (const finding of findings) {
+      const target = resolveFindingTarget(steps, work.step, finding);
+      await this.options.controller.routeWorkCorrection({
+        requestingTicketId: work.ticket.id, reportingStepId: work.step.id, targetStepId: target.id,
+        creatorActorId: await this.options.tickets.ownerActorId(work.ticket.id), finding, independentSourceDelivery: true,
+      });
+    }
   }
 
   private async routeGateFindings(

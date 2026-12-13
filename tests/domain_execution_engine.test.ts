@@ -19,7 +19,7 @@ import { FileProjectProjectionWriter } from '../src/infrastructure/projections/f
 import { PluginHost } from '../src/plugins/host.js';
 import { Workspace } from '../src/workspace/workspace.js';
 import { reviseActor } from '../src/domain/project_management/index.js';
-import { TicketSchema, VALIDATION_CONTRACT_DEFECT_CODE, bindTicketWorkspace, type BugTicket, type ChangeRequestTicket } from '../src/domain/tickets/ticket.js';
+import { failureIdentityKey, TicketSchema, VALIDATION_CONTRACT_DEFECT_CODE, bindTicketWorkspace, type BugTicket, type ChangeRequestTicket } from '../src/domain/tickets/ticket.js';
 import { failedTestOutcome, passedTestOutcome } from './helpers/ticket_fixtures.js';
 import { AuditPersistenceError } from '../src/audit/errors.js';
 import { classifyFailure } from '../src/application/execution/failure_classification.js';
@@ -27,6 +27,7 @@ import { reviseObjectEnvelope } from '../src/domain/objects/object_envelope.js';
 import { setLocale } from '../src/i18n/index.js';
 import { TicketWorkflow } from '../src/application/project_management/ticket_workflow.js';
 import { TicketBlockerService } from '../src/application/project_management/ticket_blocker_service.js';
+import { TicketTraceService } from '../src/application/project_management/ticket_trace_service.js';
 import { TicketRegistrationService } from '../src/application/project_management/ticket_registration_service.js';
 import { ProjectStateService } from '../src/application/project_management/project_state_service.js';
 import { DomainAuditTrail } from '../src/application/observability/domain_audit_trail.js';
@@ -283,13 +284,13 @@ describe('ProjectOrchestrator', () => {
       let gateRuns = 0;
       const engine = new ProjectOrchestrator({
         ...options(setup.workspace, setup.repository, passingRunner(setup.repository, calls)),
-        finalGate: async () => {
+        finalGate: scriptedGate(async () => {
           gateRuns += 1;
           if (gateRuns > 6) throw new Error('the delivery gate is being rerun without a repair');
           return gateRuns <= 2
             ? { ok: false, reason: 'scenario failed', evidence: ['scenario failed'], findings: [finding] }
             : { ok: true, evidence: ['scenario passes'] };
-        },
+        }),
       }, setup.plan);
 
       const result = await engine.run(setup.graph.phases[0]!.id);
@@ -318,11 +319,11 @@ describe('ProjectOrchestrator', () => {
           },
         }),
         audit: { event: async (_kind: string, _message: string, data: Record<string, unknown>) => { events.push(data); } } as never,
-        finalGate: async () => {
+        finalGate: scriptedGate(async () => {
           gateRuns += 1;
           if (gateRuns > 3) throw new Error('the delivery gate is being rerun after an unchanged repair');
           return { ok: false, reason: 'scenario failed', evidence: ['scenario failed'], findings: [finding] };
-        },
+        }),
       }, setup.plan);
 
       const result = await engine.run(setup.graph.phases[0]!.id);
@@ -364,9 +365,9 @@ describe('ProjectOrchestrator', () => {
             return input.mode !== 'normal' ? { ...attempt, changedFiles: changed } : attempt;
           },
         }),
-        finalGate: async () => gates.shift()
+        finalGate: scriptedGate(async () => gates.shift()
           ? { ok: true, evidence: ['scenario passed'], findings: [] }
-          : { ok: false, reason: 'scenario failed', evidence: ['scenario failed'], findings: [finding] },
+          : { ok: false, reason: 'scenario failed', evidence: ['scenario failed'], findings: [finding] }),
       }, setup.plan).run(setup.graph.phases[0]!.id);
 
       try {
@@ -536,7 +537,7 @@ describe('ProjectOrchestrator', () => {
       let gateRuns = 0;
       const engine = new ProjectOrchestrator({
         ...options(setup.workspace, setup.repository, passingRunner(setup.repository, [])),
-        finalGate: async () => {
+        finalGate: scriptedGate(async () => {
           gateRuns += 1;
           if (gateRuns > 3) throw new Error('the delivery gate is being rerun');
           if (gateRuns === 1) return { ok: false, reason: 'scenario failed', evidence: ['scenario failed'], findings: [finding] };
@@ -549,7 +550,7 @@ describe('ProjectOrchestrator', () => {
             await setup.repository.commit([TicketSchema.parse({ ...bug, ...reviseObjectEnvelope(bug), solution: { ...bug.solution!, status: 'proposed' } })]);
           }
           return { ok: true, evidence: ['scenario passes'] };
-        },
+        }),
       }, setup.plan);
 
       const result = await engine.run(setup.graph.phases[0]!.id);
@@ -587,7 +588,7 @@ describe('ProjectOrchestrator', () => {
           }
           return { status: 'nothing-to-merge' };
         },
-        finalGate: async () => {
+        finalGate: scriptedGate(async () => {
           gateRuns += 1;
           if (gateRuns === 1) return { ok: false, findings: [s8Finding], evidence: s8Finding.evidence };
           if (gateRuns === 2) {
@@ -598,7 +599,7 @@ describe('ProjectOrchestrator', () => {
             trace.push('replay original Phase gate');
           }
           return { ok: true, evidence: ['Functional verification fixture and scenario agree.'] };
-        },
+        }),
       }, setup.plan);
 
       const result = await engine.run(phase.id);
@@ -680,9 +681,9 @@ describe('ProjectOrchestrator', () => {
             }
             return base.reviewTicket!(input);
           },
-          finalGate: async () => ++gateRuns === 1 ? {
+          finalGate: scriptedGate(async () => ++gateRuns === 1 ? {
             ok: false, findings: [{ ...finding, category: 'test-defect', code: 's8_fixture', target: 'functional-test' }],
-          } : { ok: true },
+          } : { ok: true }),
         }, setup.plan);
 
         if (restart) {
@@ -746,31 +747,74 @@ describe('ProjectOrchestrator', () => {
       expect(bugs[0]!.solution!.verification.some((line) => line.startsWith('Phase delivery gate passed'))).toBe(false);
     });
 
-    it('closes a repaired Bug only once a gate passes, not when another scenario fails instead', async () => {
+    it('closes the original Bug on its own check before the full gate reports an independent failure', async () => {
       const setup = await fixture();
-      const other = { ...finding, code: 'scenario_failed:other-scenario', summary: 'another scenario failed' };
-      let gateRuns = 0;
-      let stateWhileOtherFailed: string | undefined;
+      const other = { ...finding, code: 'scenario_expectation_failed:other', summary: 'another scenario failed' };
+      const verified: string[] = [];
+      let fullRuns = 0;
       const engine = new ProjectOrchestrator({
         ...options(setup.workspace, setup.repository, passingRunner(setup.repository, [])),
-        finalGate: async () => {
-          gateRuns += 1;
-          if (gateRuns > 5) throw new Error('the delivery gate is being rerun');
-          if (gateRuns === 1) return { ok: false, reason: 'scenario failed', evidence: ['scenario failed'], findings: [finding] };
-          if (gateRuns === 2) return { ok: false, reason: 'scenario failed', evidence: ['scenario failed'], findings: [other] };
-          const first = objectsOf(await setup.repository.list({ objectType: 'ticket', projectId: setup.graph.project.id }), 'ticket')
-            .find((ticket): ticket is TicketOf<'bug'> => ticket.type === 'bug' && ticket.failure.code === finding.code);
-          stateWhileOtherFailed ??= first?.state;
-          return { ok: true, evidence: ['scenarios pass'] };
+        finalGate: async bug => {
+          if (bug) {
+            verified.push(bug.failure.code);
+            return { ok: true, evidence: [`Observed ${bug.failure.code}`], execution: {
+              gateDigest: `sha256:${'a'.repeat(64)}`, candidateRevision: 'b'.repeat(40), scenes: [], scenarioFindings: [],
+              originalCheck: { ticketId: bug.id, failureIdentityKey: failureIdentityKey(bug.failure.identity),
+                name: bug.failure.code, status: 'passed' },
+            } };
+          }
+          fullRuns++;
+          if (fullRuns === 1) return { ok: false, findings: [finding] };
+          const first = objectsOf(await setup.repository.list({ objectType: 'ticket' }), 'ticket')
+            .find(ticket => ticket.type === 'bug' && ticket.failure.code === finding.code);
+          expect(first?.state).toBe('closed');
+          return fullRuns === 2 ? { ok: false, findings: [other] } : { ok: true };
         },
       }, setup.plan);
+      expect((await engine.run(setup.graph.phases[0]!.id)).projectDelivered).toBe(true);
+      expect(verified).toEqual([finding.code, other.code]);
+      expect(fullRuns).toBe(3);
+      const scoped = objectsOf(await setup.repository.list({ objectType: 'quality-assessment' }), 'quality-assessment')
+        .find(qa => qa.phaseGateExecution?.originalCheck);
+      await expect(new ProjectStateService(setup.repository).requirePassingPhaseQualityAssessment(setup.graph.phases[0]!, scoped!.id))
+        .rejects.toThrow('complete gate');
+    });
 
+    it('recovers a historical batch ordering edge at startup while preserving an explicit prerequisite', async () => {
+      const setup = await fixture();
+      const { repository, graph } = setup;
+      const phase = graph.phases[0]!;
+      const base = options(setup.workspace, repository, passingRunner(repository, []));
+      const engine = new ProjectOrchestrator(base, setup.plan);
+      await new TicketRegistrationService(repository).registerProjectTickets(graph.project.id);
+      const controller = engine['scheduler'];
+      const batch = await controller.intakeProblems({ projectId: graph.project.id, phaseId: phase.id,
+        origin: 'phase-delivery-gate', correlationId: phase.id, reports: [finding, { ...finding, code: 'other-check' }] });
+      const [first, second] = batch;
+      const real = (await new TicketWorkflow(repository).storyForStep(graph.steps[0]!.id)).id;
+      const historical = await new TicketTraceService(repository).build(second!, [{
+        eventType: 'queued', initiatorActorId: graph.project.pmActorId, initiatorRole: 'project-manager',
+        reasonCode: 'pm.delivery_gate_batch_order', reason: 'Historical PM batch order', causationId: first!.id,
+        correlationId: phase.id, evidenceRefs: [first!.id],
+      }]);
+      await repository.commit([...historical.events, TicketSchema.parse({ ...historical.ticket, dependencyTicketIds: [first!.id, real] })]);
+      vi.spyOn(controller, 'resume').mockResolvedValue(undefined);
+      await engine.run(phase.id);
+      expect(await repository.read(second!.id)).toMatchObject({ dependencyTicketIds: [real] });
+      const repairs = async () => (await new TicketTraceService(repository).list(second!.id)).filter(e => e.reasonCode === 'pm.gate_waits_reconciled');
+      expect(await repairs()).toHaveLength(1);
+      await engine.run(phase.id);
+      expect(await repairs()).toHaveLength(1);
+    });
+
+    it('shows unresolved Steps and Stories before spending a delivery gate run', async () => {
+      const setup = await fixture();
+      const gate = vi.fn(async () => ({ ok: true }));
+      const engine = new ProjectOrchestrator({ ...options(setup.workspace, setup.repository, passingRunner(setup.repository, [])), finalGate: gate }, setup.plan);
+      vi.spyOn(engine['scheduler'], 'resume').mockResolvedValue(undefined);
       const result = await engine.run(setup.graph.phases[0]!.id);
-      expect(result.failedStepId, JSON.stringify(result)).toBeUndefined();
-      expect(stateWhileOtherFailed).toBe('deliver');
-      const bugs = objectsOf(await setup.repository.list({ objectType: 'ticket', projectId: setup.graph.project.id }), 'ticket')
-        .filter((ticket): ticket is TicketOf<'bug'> => ticket.type === 'bug');
-      expect(bugs.map((bug) => bug.state)).toEqual(['closed', 'closed']);
+      expect(result.stop).toMatchObject({ code: 'phase_work_blocked', waits: expect.arrayContaining([expect.stringContaining('S008')]) });
+      expect(gate).not.toHaveBeenCalled();
     });
 
     it('stops with the reason instead of rerunning the gate when nothing was scheduled', async () => {
@@ -830,7 +874,7 @@ describe('ProjectOrchestrator', () => {
     const base = options(setup.workspace, setup.repository, passingRunner(setup.repository, calls));
     const engine = new ProjectOrchestrator({
       ...base,
-      finalGate: async () => {
+      finalGate: scriptedGate(async () => {
         gateRuns += 1;
         if (gateRuns > 1) {
           const tickets = await setup.repository.list({
@@ -889,7 +933,7 @@ describe('ProjectOrchestrator', () => {
             },
           ],
         };
-      },
+      }),
     }, setup.plan);
 
     const result = await engine.run(setup.graph.phases[0]!.id);
@@ -908,6 +952,9 @@ describe('ProjectOrchestrator', () => {
     expect(tickets.filter((ticket) => ticket.type === 'change-request' &&
       ticket.name.startsWith('DEP-') &&
       ticket.description.includes('Schema validation'))).toHaveLength(1);
+    const fromGate = tickets.filter(ticket => ticket.source.kind === 'pm-intake');
+    const fromGateIds = new Set(fromGate.map(ticket => ticket.id));
+    expect(fromGate.flatMap(ticket => ticket.dependencyTicketIds.filter(id => fromGateIds.has(id)))).toEqual([]);
     // One finding opens one chain. Counted at the head, because every hop now carries the same
     // change: a child that described only what the previous Step did reached CODE saying a document
     // it does not own was accepted, and CODE closed it without touching the product.
@@ -970,7 +1017,7 @@ describe('ProjectOrchestrator', () => {
     expect(events).toContainEqual(expect.objectContaining({ messageId: 'domain.repair_recurred_unchanged', targetStepName: code.name }));
   });
 
-  it('routes a test failure to Debug and propagates one CR through every downstream gate', async () => {
+  it('replays a repaired Bug with its original reporter before verifying later CRs at their own gates', async () => {
     const setup = await fixture();
     const calls: string[] = [];
     const persistedWikiTickets: string[] = [];
@@ -986,7 +1033,7 @@ describe('ProjectOrchestrator', () => {
             projectId: setup.graph.project.id,
           });
           const sourceBug = tickets.find((ticket) => ticket.objectType === 'ticket' && ticket.type === 'bug');
-          expect(sourceBug?.objectType === 'ticket' && sourceBug.state).toBe('pending');
+          expect(sourceBug?.objectType === 'ticket' && sourceBug.state).toBe('closed');
           const activeRequest = tickets.find((ticket) =>
             ticket.objectType === 'ticket' &&
             ticket.type === 'change-request' &&
@@ -996,8 +1043,8 @@ describe('ProjectOrchestrator', () => {
             ticket.objectType === 'ticket' &&
             ticket.type === 'story' &&
             ticket.stepId === setup.graph.steps.find((step) => step.type === 'UNIT_TEST')!.id);
-          expect(activeRequest?.objectType).toBe('ticket');
-          expect(failedStory?.objectType === 'ticket' && failedStory.blockedByTicketIds).toContain(sourceBug!.id);
+          expect(activeRequest).toMatchObject({ objectType: 'ticket', sourceTicketIds: [sourceBug!.id] });
+          expect(failedStory).toMatchObject({ objectType: 'ticket', blockedByTicketIds: [] });
         }
         if (input.domainStep.type === 'UNIT_TEST' && input.mode === 'normal' && !failedUnit) {
           failedUnit = true;
@@ -1030,6 +1077,7 @@ describe('ProjectOrchestrator', () => {
     expect(result.failedStepId, JSON.stringify(result)).toBeUndefined();
     expect(calls).toContain('P1-S004:debug');
     expect(calls).toContain('P1-S005:change-request');
+    expect(calls).toContain('P1-S005:verification');
     expect(calls).toContain('P1-S008:change-request');
     const tickets = objectsOf(await setup.repository.list({ objectType: 'ticket', projectId: setup.graph.project.id }), 'ticket');
     const bug = tickets.find((ticket) => ticket.objectType === 'ticket' && ticket.type === 'bug');
@@ -1048,6 +1096,14 @@ describe('ProjectOrchestrator', () => {
         .toBeGreaterThan(0);
     }
     const hops = rootRequests.filter((ticket): ticket is TicketOf<'change-request'> => ticket.type === 'change-request');
+    expect(hops.every(hop => hop.state === 'closed')).toBe(true);
+    const originalGate = setup.graph.steps.find(step => step.type === 'UNIT_TEST')!;
+    expect(bug).toMatchObject({
+      verificationRecords: [{
+        verificationStepId: originalGate.id,
+        acceptedChangeRequestIds: hops.filter(hop => hop.targetStepId === originalGate.id).map(hop => hop.id),
+      }],
+    });
     const downstream = hops.filter((hop) => hop.parentChangeRequestId);
     expect(downstream.length).toBeGreaterThan(0);
     for (const hop of downstream) {
@@ -1065,9 +1121,9 @@ describe('ProjectOrchestrator', () => {
       : undefined;
     expect(bugChange?.objectType === 'changelist' && bugChange.commit).toBe(createHash('sha1').update('P1-S004').digest('hex'));
     expect(persistedWikiTickets).toEqual([bug!.id]);
-    expect(calls.findIndex((call) => call.startsWith('wiki:'))).toBeGreaterThan(
-      calls.lastIndexOf('P1-S008:change-request'),
-    );
+    const savedVerification = calls.indexOf(`wiki:${bug!.id}`);
+    expect(savedVerification).toBeGreaterThan(calls.indexOf('P1-S005:verification'));
+    expect(savedVerification).toBeLessThan(calls.indexOf('P1-S006:change-request'));
   });
 
   // A live P2 functional Step repaired its own supplement. The Bug's contract names that very Step for
@@ -2114,6 +2170,18 @@ describe('ProjectOrchestrator', () => {
       }));
     });
   });
+
+// Script the external check in engine tests. Runtime tests exercise the actual audit callback.
+function scriptedGate(run: NonNullable<ProjectOrchestratorOptions['finalGate']>): NonNullable<ProjectOrchestratorOptions['finalGate']> {
+  return async bug => {
+    const result = await run(bug);
+    if (!bug) return result;
+    const recurring = result.findings?.some(finding => finding.code === bug.failure.code);
+    return { ...result, execution: { candidateRevision: 'b'.repeat(40), gateDigest: `sha256:${'a'.repeat(64)}`,
+      scenes: [], scenarioFindings: [], originalCheck: { ticketId: bug.id, failureIdentityKey: failureIdentityKey(bug.failure.identity),
+        name: bug.failure.code, status: result.ok ? 'passed' : recurring ? 'recurring' : 'unverified' } } };
+  };
+}
 
 function options(
   workspace: Workspace,

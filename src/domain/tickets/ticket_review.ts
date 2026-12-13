@@ -81,6 +81,7 @@ export const ProblemReviewSchema = z.object({
   recheck: z.object({ afterRequestId: z.uuid(), requestedAt: z.string().datetime({ offset: true }) }).strict().optional(),
   rounds: z.array(z.object({
     requestId: z.uuid(),
+    targetCorrection: z.object({ requestId: z.uuid(), rejected: ProblemConfirmationVerdictSchema }).strict().optional(),
     investigation: z.object({ requestId: z.uuid(), verdict: ProblemConfirmationVerdictSchema.optional() }).strict().optional(),
     evidence: z.array(z.object({ ref: z.string().min(1), content: z.string() }).strict()).min(1),
     verdict: ProblemConfirmationVerdictSchema.optional(),

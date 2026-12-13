@@ -10,6 +10,9 @@ import { TicketChangeSetService } from '../../src/application/workspace/ticket_c
 import { MergeGateService } from '../../src/application/workspace/merge_gate_service.js';
 import { MergeIntegrationService } from '../../src/application/workspace/merge_integration_service.js';
 import { ProjectOrchestrator, type ProjectOrchestratorOptions } from '../../src/application/project_management/orchestrator.js';
+import { ProjectController } from '../../src/application/project_management/project_controller.js';
+import { TicketRegistrationService } from '../../src/application/project_management/ticket_registration_service.js';
+import { TicketWorkflow } from '../../src/application/project_management/ticket_workflow.js';
 import { QualityAssessmentService } from '../../src/application/execution/quality_assessment_service.js';
 import { GitRepositoryService } from '../../src/infrastructure/git/git_repository_service.js';
 import { DomainObjectRepository } from '../../src/infrastructure/repository/domain_object_repository.js';
@@ -22,9 +25,13 @@ import { PLAN_VERSION, type Plan } from '../../src/domain/planning/execution_pla
 import { STEP_TYPES } from '../../src/domain/steps/step.js';
 import {
   TicketSchema,
+  failureIdentityKey,
+  appendTicketCommit,
   bindTicketWorkspace,
   type Ticket,
 } from '../../src/domain/tickets/ticket.js';
+import { phaseGateDigest } from '../../src/domain/quality/phase_gate_execution.js';
+import { resolvePhaseDeliveryGate } from '../../src/domain/phases/phase.js';
 import { transitionChangeSet } from '../../src/domain/workspace/change_set.js';
 import { passedTestOutcome } from '../helpers/ticket_fixtures.js';
 
@@ -120,6 +127,105 @@ describe('TicketChangeSetService', () => {
     expect(resolved.root).toBe(canonical);
     expect(resolved.changeSet).toBeUndefined();
     expect(await repository.list({ objectType: 'ticket-change-set' })).toEqual([]);
+  });
+
+  it('starts an independently routed CODE correction from mainline instead of either pending branch', async () => {
+    const { repository, service, canonical, design, designStory, coding, story, gitRepository } = await fixture();
+    const canonicalGit = simpleGit({ baseDir: canonical });
+    const baseRevision = await gitRepository.head();
+    const parent = await registerChangeRequest(repository, designStory);
+    await fs.writeFile(path.join(canonical, 'design-candidate.md'), '# Unmerged design\n');
+    await canonicalGit.add('.');
+    await canonicalGit.commit('design candidate');
+    const parentWorkspace = await service.preserveRejectedCandidate({
+      ticketId: parent.id, baseRevision, candidateRevision: await gitRepository.head(),
+    });
+    await canonicalGit.raw(['reset', '--hard', baseRevision]);
+    const codeWorkspace = await service.ensureFor(story, coding);
+    await fs.writeFile(path.join(codeWorkspace.root, 'code-candidate.ts'), 'export const pending = true;\n');
+    const codeGit = simpleGit({ baseDir: codeWorkspace.root });
+    await codeGit.add('.');
+    await codeGit.commit('code candidate');
+
+    const request = await new ProjectController(repository).routeWorkCorrection({
+      requestingTicketId: parent.id, reportingStepId: design.id, targetStepId: coding.id,
+      creatorActorId: await new TicketRegistrationService(repository).discovererActorIdForStep(design.id),
+      finding: { category: 'product-defect', code: 'independent-code-defect', summary: 'Correct an existing product defect.',
+        evidence: ['The accepted code misses a constraint.'], target: 'code', affectedArtifacts: ['src/index.ts'],
+        dependencyPackages: [] },
+      independentSourceDelivery: true,
+    });
+    const targetWorkspace = await service.ensureFor(request, coding);
+    expect(targetWorkspace.changeSet).toMatchObject({ rootTicketId: request.id, baseRevision });
+    expect(targetWorkspace.root).not.toBe(parentWorkspace.root);
+    expect(targetWorkspace.root).not.toBe(codeWorkspace.root);
+    await expect(fs.stat(path.join(targetWorkspace.root, 'design-candidate.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.stat(path.join(targetWorkspace.root, 'code-candidate.ts'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('holds a mixed branch until the owner of the rejected code also passes its Step gate', async () => {
+    const { repository, service, canonical, graph, design, coding, story, projectContainer, gitRepository } = await fixture();
+    const controller = new ProjectController(repository);
+    const registration = new TicketRegistrationService(repository);
+    const workflow = new TicketWorkflow(repository);
+    const codeWorkspace = await service.ensureFor(story, coding);
+    const branch = projectContainer.ticket(story.id, codeWorkspace.changeSet!.sourceBranch).workspace;
+    const branchGit = new GitService(branch);
+    const codePath = 'src/parser.ts';
+    const designPath = design.outputs[0]!;
+    const base = await gitRepository.head();
+
+    const record = async (ticketId: ObjectId, stepId: ObjectId, kind: 'attempt' | 'verified', attempt: number) => {
+      const revision = await branchGit.snapshot(stepId, attempt, kind);
+      const ticket = await repository.read(ticketId);
+      if (ticket.objectType !== 'ticket') throw new Error('Expected fixture Ticket');
+      const latest = appendTicketCommit(ticket, { revision, stepId, kind, attempt, summary: kind, recordedAt: new Date().toISOString() });
+      await repository.update(TicketSchema.parse({ ...latest, ...reviseObjectEnvelope(ticket) }), ticket.state);
+      await service.recordRevision(codeWorkspace.changeSet!.id, revision);
+      return revision;
+    };
+    await branch.writeFile(codePath, 'export const parse = () => 1;\n');
+    await record(story.id, coding.id, 'attempt', 1);
+    const request = await workflow.openChangeRequest({
+      changeKind: 'contract-change', creatorActorId: await registration.discovererActorIdForStep(design.id),
+      sourceTicketIds: [story.id], triggerStepId: coding.id, sourceStepId: coding.id,
+      targetStepId: design.id, propagationStepIds: [design.id],
+      contractDelta: { summary: 'Clarify the accepted design', before: [], after: ['clarified'], affectedArtifacts: [designPath] },
+      verificationGate: design.acceptance, implementationPlan: ['Update the design'],
+    });
+    expect((await service.ensureFor(request, design)).root).toBe(codeWorkspace.root);
+    const assignment = await registration.routeAndAssign(request.id);
+    const work = await controller.start({ phase: graph.phases[0]!, step: design, ticket: assignment.ticket });
+    await branch.writeFile(designPath, '# Updated design\n');
+    const revision = await record(request.id, design.id, 'verified', 1);
+    const kpis = await Promise.all(design.kpiIds.map(id => repository.read(id)));
+    const assessment = await new QualityAssessmentService(repository).assessStep({
+      step: work.step, scope: 'source-delivery',
+      metrics: kpis.flatMap(kpi => kpi.objectType === 'kpi' ? [{ metric: kpi.metric, value: kpi.target }] : []),
+    });
+    expect(await controller.completeChangeRequestStep({
+      work, qualityAssessmentId: assessment.id, summary: 'Design gate passed', commit: revision,
+      entries: [{ path: designPath, operation: 'create' }],
+    })).toMatchObject({ closed: true });
+
+    const integration = new MergeIntegrationService({
+      repository, git: gitRepository, targetBranch: projectContainer.canonicalBranch,
+      gates: new MergeGateService(repository, projectContainer, gitRepository, projectContainer.canonicalBranch),
+      mayMerge: true, releaseChangeSet: async id => { await service.release(id); },
+      runChecks: async () => [{ name: 'compile', ok: true, kind: 'execution', summary: 'Compile passed' }],
+    });
+    expect(await integration.integrateTicket(story.projectId, request.id)).toMatchObject({
+      status: 'blocked', reason: expect.stringContaining(codePath), mergedRevisions: [],
+    });
+    expect(await gitRepository.head()).toBe(base);
+    await expect(fs.stat(path.join(canonical, designPath))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.stat(path.join(codeWorkspace.root, codePath))).resolves.toBeDefined();
+
+    await record(story.id, coding.id, 'verified', 2);
+    const resumed = await integration.integrateTicket(story.projectId, story.id);
+    expect(resumed.status, resumed.reason).toBe('merged');
+    expect(await fs.readFile(path.join(canonical, codePath), 'utf8')).toContain('parse');
+    expect(await fs.readFile(path.join(canonical, designPath), 'utf8')).toContain('Updated design');
   });
 
   it('promotes a rejected canonical commit into the corrective worktree before mainline rollback', async () => {
@@ -246,6 +352,13 @@ describe('TicketChangeSetService', () => {
             await canonicalGit.commit('S8 repair candidate');
             commit = await gitRepository.head();
             await service.preserveRejectedCandidate({ ticketId: bugId, candidateRevision: commit, baseRevision: originalHead });
+            const ticket = await repository.read(bugId);
+            if (ticket.objectType !== 'ticket') throw new Error('Expected fixture Bug');
+            const verified = appendTicketCommit(ticket, {
+              revision: commit, stepId: input.domainStep.id, kind: 'verified', attempt: input.domainStep.attempts,
+              summary: 'Fixture Step gate passed', recordedAt: new Date().toISOString(),
+            });
+            await repository.update(TicketSchema.parse({ ...verified, ...reviseObjectEnvelope(ticket) }), ticket.state);
             await canonicalGit.reset(['--hard', originalHead]);
             changedFiles = [repairPath];
           } else if (input.mode === 'verification') {
@@ -272,13 +385,21 @@ describe('TicketChangeSetService', () => {
         return integration.integrateTicket(project.id, id);
       },
       integratePendingAuthorization: phaseId => integration.integratePendingAuthorization(project.id, phaseId),
-      finalGate: async () => ++phaseGateRuns === 1 ? {
-        ok: false, findings: [{
-          category: 'test-defect', target: 'functional-test', code: 'functional_fixture_incomplete',
-          summary: 'Functional fixture is incomplete', evidence: ['Fixture lacked the required input'],
-          affectedArtifacts: [], dependencyPackages: [],
-        }],
-      } : { ok: true },
+      finalGate: async original => {
+        if (++phaseGateRuns === 1) return {
+          ok: false, findings: [{
+            category: 'test-defect', target: 'functional-test', code: 'functional_fixture_incomplete',
+            summary: 'Functional fixture is incomplete', evidence: ['Fixture lacked the required input'],
+            affectedArtifacts: [repairPath], dependencyPackages: [],
+          }],
+        };
+        expect(await workspace.readFile(repairPath)).toBe(repairContent);
+        if (!original) return { ok: true };
+        return { ok: true, execution: { gateDigest: phaseGateDigest(resolvePhaseDeliveryGate(phase)),
+          candidateRevision: await gitRepository.head(), scenes: [], scenarioFindings: [], originalCheck: {
+            name: 'functional fixture', ticketId: original.id, failureIdentityKey: failureIdentityKey(original.failure.identity), status: 'passed',
+          } } };
+      },
     }, plan);
 
     await expect(makeEngine().run(phase.id)).rejects.toThrow('Interrupted before opening the Bug merge gate');

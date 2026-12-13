@@ -33,7 +33,11 @@ import { silentRuntimeIO } from '../../src/runtime/io.js';
 import { createSandbox } from '../../src/sandbox/factory.js';
 import type { ExecResult, Sandbox } from '../../src/sandbox/types.js';
 import { ProjectContainer } from '../../src/workspace/project_container.js';
-import type { ObjectId } from '../../src/domain/identity/object_id.js';
+import { bugContracts } from '../helpers/ticket_fixtures.js';
+import { TicketWorkflow } from '../../src/application/project_management/ticket_workflow.js';
+import { TicketRegistrationService } from '../../src/application/project_management/ticket_registration_service.js';
+import { GitService } from '../../src/workspace/git.js';
+import { createObjectId, type ObjectId } from '../../src/domain/identity/object_id.js';
 
 type FinalGate = Awaited<ReturnType<NonNullable<ProjectOrchestratorOptions['finalGate']>>>;
 const controlled = vi.hoisted(() => ({ workflow: vi.fn(), gates: [] as FinalGate[] }));
@@ -219,6 +223,38 @@ describe('Runtime run connects the Phase gate to retained scenario judgement', (
     expect(events.some(event => event.messageId === 'domain.phase_delivery_gate_unjudged')).toBe(false);
   });
 
+  it('replays only the reported document on the current candidate and leaves the Phase report for delivery', async () => {
+    const current = await fixture('http://127.0.0.1:1');
+    const ws = current.container.canonical().workspace;
+    let head: string | undefined;
+    controlled.workflow.mockImplementation(async (options: ProjectOrchestratorOptions, phaseId: ObjectId) => {
+      const phase = await options.repository.read(phaseId);
+      if (phase.objectType !== 'phase') throw new Error('Expected Phase');
+      const step = await options.repository.read(phase.stepIds.at(-1)!);
+      if (step.objectType !== 'step') throw new Error('Expected Step');
+      const file = 'docs/quickstart.md';
+      const code = 'required_delivery_document_missing';
+      const bug = await new TicketWorkflow(options.repository).openBug({
+        creatorActorId: await new TicketRegistrationService(options.repository).discovererActorIdForStep(step.id),
+        failedStep: step, targetStep: step, verificationStep: step, kind: 'delivery-gate', severity: 'high',
+        message: 'Missing document', summary: 'Missing document', code, category: 'test', retryable: true, switchProvider: false,
+        details: { reportOrigin: 'phase-delivery-gate', findingTarget: 'current-step' }, correlationId: createObjectId(),
+        ...bugContracts(step, step, step, { code, category: 'test', artifactTargets: [file] }),
+      });
+      await ws.writeFile(file, '# Delivery instructions');
+      await fs.rm(ws.abs('docs/08-functional-test.md'), { force: true });
+      await new GitService(ws).snapshot(step.id, 0, 'candidate ready for original check');
+      head = (await simpleGit(ws.root).revparse(['HEAD'])).trim();
+      controlled.gates.push(await options.finalGate!(bug));
+      return { phaseId, totalSteps: 8, executedSteps: 1, failedStepId: 'BOUNDARY', failureReason: 'Controlled stop.' };
+    });
+    await current.run();
+    expect(controlled.gates).toMatchObject([{ ok: true, execution: { candidateRevision: head, originalCheck: { name: 'quickstart', status: 'passed' } } }]);
+    expect((await simpleGit(ws.root).revparse(['HEAD'])).trim()).toBe(head);
+    expect(await ws.exists('docs/delivery/P1-delivery-gate.md')).toBe(false);
+    expect(current.sandbox.runTests).not.toHaveBeenCalled();
+  });
+
   // A P2 gate failed 39 tests; the P1 assertions among them had no owner in P2, and the gate routed
   // every failure to CODE. A test only the earlier Phase declares now reaches this Phase's Step of its level.
   it('routes a failing test only an earlier Phase declares to this Phase\'s Step of its level', async () => {
@@ -244,7 +280,7 @@ describe('Runtime run connects the Phase gate to retained scenario judgement', (
     await current.run();
     expect(controlled.gates).toHaveLength(1);
     expect(controlled.gates[0]!.findings).toEqual([expect.objectContaining({ code: 'delivery_check_failed:tests:high-level-design',
-      target: 'high-level-design', affectedArtifacts: ['tests/test_module_p1.py'] })]);
+      target: 'high-level-design', testSelectors: ['tests/test_module_p1.py::test_contract'], affectedArtifacts: ['tests/test_module_p1.py'] })]);
     const report = await current.container.canonical().workspace.readFile('docs/delivery/P2-delivery-gate.md');
     expect(report).toContain('`tests/test_module_p1.py`');
     expect(report).toContain('表头为 19 列且前 16 列与 P1 一致');

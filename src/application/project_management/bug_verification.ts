@@ -1,6 +1,6 @@
 import type { TestOutcome } from '../execution/test_outcome.js';
 import type { AttemptFailure } from '../execution/failure_classification.js';
-import type { Step } from '../../domain/steps/step.js';
+import { STEP_TYPE_ORDER, type Step } from '../../domain/steps/step.js';
 import {
   BugVerificationContractSchema,
   FailureIdentitySchema,
@@ -67,6 +67,11 @@ export function buildBugFailureContracts(input: {
 
 export function isPhaseDeliveryGateBug(bug: BugTicket): boolean {
   return bug.source.kind === 'pm-intake' && bug.failure.details?.reportOrigin === 'phase-delivery-gate';
+}
+
+/** A later Step owns its own verification even when a Bug caused the change. */
+export function isBugVerificationPrerequisite(bug: BugTicket, target: Pick<Step, 'type'>): boolean {
+  return STEP_TYPE_ORDER[target.type] <= STEP_TYPE_ORDER[bug.verificationContract.verificationStepType];
 }
 
 /** Binds a diagnosis to exact cases observed failing in its own executable receipt. */

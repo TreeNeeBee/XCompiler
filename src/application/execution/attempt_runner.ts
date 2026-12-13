@@ -280,6 +280,8 @@ export interface AttemptResult {
   testOutcomes: TestOutcome[];
   /** Independent problems found before/past assessment persistence. */
   gateFindings?: DeliveryGateFinding[];
+  /** Findings carried to later owners while a CR is evaluated against its local source gate. */
+  deferredSourceFindings?: DeliveryGateFinding[];
 }
 
 export class DomainAttemptRunner {
@@ -756,14 +758,14 @@ export class DomainAttemptRunner {
           },
         );
       }
+      const changeRequest = input.mode === 'change-request' && input.ticket.type === 'change-request' ? input.ticket : undefined;
       const downstreamFindings = environment.baselineGateExecution.mode === 'defer' &&
-        input.mode === 'debug' && input.ticket.type === 'bug'
-        ? sourceDeliveryDownstreamFindings(input, scopedAssessment?.findings ?? [])
+        ((input.mode === 'debug' && input.ticket.type === 'bug') || changeRequest)
+        ? sourceDeliveryDownstreamFindings(input, scopedAssessment?.findings ?? [], environment.earlierTestOwners)
         : [];
       const localAssessment = scopedAssessment && downstreamFindings.length > 0
         ? { ...scopedAssessment, findings: scopedAssessment.findings?.filter(finding => !downstreamFindings.includes(finding)) }
         : scopedAssessment;
-      const changeRequest = input.mode === 'change-request' && input.ticket.type === 'change-request' ? input.ticket : undefined;
       const lastWrite = result.toolCalls.reduce((index, call, current) =>
         call.ok && isOutputMutationTool(call.tool) ? current : index, -1);
       const verificationRuns = changeRequest ? collectVerificationRuns(result.toolCalls, lastWrite) : undefined;
@@ -779,7 +781,8 @@ export class DomainAttemptRunner {
           reason: `Quality gate failed: ${qualityFailure.summary}`,
           failureLog: qualityFailure.detail,
           assessment,
-          gateFindings: [...assessment.findings, ...downstreamFindings],
+          gateFindings: changeRequest ? assessment.findings : [...assessment.findings, ...downstreamFindings],
+          deferredSourceFindings: changeRequest ? downstreamFindings : undefined,
           failure: {
             kind: 'execution',
             category: 'quality',
@@ -872,7 +875,8 @@ export class DomainAttemptRunner {
         wikiEntryIds: wikiMatches.map((match) => match.entry.id),
         executor: result,
         testOutcomes: collectTestOutcomes(result.toolCalls, input.domainStep.type),
-        gateFindings: downstreamFindings,
+        gateFindings: changeRequest ? [] : downstreamFindings,
+        deferredSourceFindings: changeRequest ? downstreamFindings : undefined,
       };
     } catch (error) {
       if (isAttemptCancellation(error, this.options.abortSignal)) {
@@ -1062,6 +1066,7 @@ export class DomainAttemptRunner {
       hints: expanded.hints,
       verificationScope,
       baselineGateExecution,
+      earlierTestOwners,
     };
   }
 
@@ -1805,6 +1810,7 @@ export class DomainAttemptRunner {
         failureCategory: brief.category,
         structuredFailure: classified,
         ...(failure.gateFindings?.length ? { gateFindings: failure.gateFindings } : {}),
+        ...(failure.deferredSourceFindings?.length ? { deferredSourceFindings: failure.deferredSourceFindings } : {}),
         changeRequestDisposition: failure.changeRequestDisposition,
         diagnosisRevision,
         testOutcomes,
@@ -1834,6 +1840,7 @@ export class DomainAttemptRunner {
         diagnosisRevision,
         testOutcomes,
         gateFindings: failure.gateFindings ?? failure.assessment?.findings ?? [],
+        deferredSourceFindings: failure.deferredSourceFindings,
         workspaceDisposition: preserveCandidate && (!isCanonical || workspaceBinding)
           ? 'candidate-preserved'
           : 'rolled-back',
@@ -1946,18 +1953,28 @@ function findingBelongsToStep(finding: DeliveryGateFinding, step: Step): boolean
 }
 
 /** Only evidence tied to a named downstream owner's outputs can leave the source gate. */
-function sourceDeliveryDownstreamFindings(input: AttemptInput, findings: readonly DeliveryGateFinding[]): DeliveryGateFinding[] {
+function sourceDeliveryDownstreamFindings(
+  input: AttemptInput,
+  findings: readonly DeliveryGateFinding[],
+  earlierOwners: readonly TestAssetOwnerStep[],
+): DeliveryGateFinding[] {
   const sourceOrder = STEP_TYPE_ORDER[input.domainStep.type];
+  const sourceOutputs = [
+    ...input.executionStep.outputs,
+    ...inheritedTestAssets(input.domainStep.type, earlierOwners, input.plan.language),
+  ];
   return findings.filter(finding => {
     if (finding.category !== 'product-defect' && finding.category !== 'test-defect') return false;
     if (finding.target === 'current-step' || finding.target === 'paired-source') return false;
     const target = FINDING_TARGET_STEP_TYPE[finding.target];
     if (STEP_TYPE_ORDER[target] <= sourceOrder) return false;
     const owner = input.plan.steps.find(step => step.phase === target && step.iterationId === input.executionStep.iterationId);
-    return owner !== undefined && finding.affectedArtifacts.length > 0 && finding.affectedArtifacts.every(artifact =>
+    if (!owner || finding.affectedArtifacts.length === 0) return false;
+    const ownerOutputs = [...owner.outputs, ...inheritedTestAssets(target, earlierOwners, input.plan.language)];
+    return finding.affectedArtifacts.every(artifact =>
       !path.posix.isAbsolute(artifact) && !path.win32.isAbsolute(artifact) &&
       !artifact.includes('\\') && !artifact.split('/').includes('..') &&
-      isAllowedWrite(artifact, owner.outputs) && !isAllowedWrite(artifact, input.executionStep.outputs));
+      isAllowedWrite(artifact, ownerOutputs) && !isAllowedWrite(artifact, sourceOutputs));
   });
 }
 

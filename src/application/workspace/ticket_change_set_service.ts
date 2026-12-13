@@ -83,7 +83,9 @@ export class TicketChangeSetService {
     if (step.type !== 'CODE') {
       return this.bindCanonical(current, current.workspaceBinding ? 'recovered' : 'initial');
     }
-    const rootTicketId = await this.codeStoryId(step, current);
+    const rootTicketId = current.type === 'change-request' && current.independentSourceDelivery
+      ? current.id
+      : await this.codeStoryId(step, current);
     const existing = await this.findActiveChangeSet(current.projectId, rootTicketId);
     if (existing) {
       const workspace = await this.requireWorkspace(existing.workspaceId);
@@ -455,6 +457,7 @@ export class TicketChangeSetService {
       if (matched) return matched;
       const object = await this.repository.read(id).catch(() => undefined);
       if (!object || object.objectType !== 'ticket') continue;
+      if (object.type === 'change-request' && object.independentSourceDelivery) continue;
       if (object.parentTicketId) queue.push(object.parentTicketId);
       if (object.source.causationId) queue.push(object.source.causationId);
       if (object.type === 'change-request') queue.push(...object.sourceTicketIds);

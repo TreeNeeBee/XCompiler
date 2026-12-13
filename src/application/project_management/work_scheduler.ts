@@ -4,6 +4,7 @@ import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.j
 import type { ActorRegistration } from '../../domain/project_management/index.js';
 import { STEP_TYPE_ORDER, stepSatisfiesDependency, type Step } from '../../domain/steps/step.js';
 import { isActiveTicket, isCorrectiveTicket, isDiagnosisWithdrawn, workStepId, type ChangeRequestTicket, type Ticket, type WorkTicket } from '../../domain/tickets/ticket.js';
+import { isBugVerificationPrerequisite } from './bug_verification.js';
 import { TicketRegistrationService } from './ticket_registration_service.js';
 import { TicketWorkflow } from './ticket_workflow.js';
 
@@ -50,7 +51,7 @@ export class WorkScheduler {
     const tickets = await this.tickets.list();
     const activeStep = inProgress[0];
     const recheck = firstIncompleteRecheck(phase.id, steps, tickets);
-    const repairs = recheck ? recheckBlockerWork(recheck.ticket, tickets) : new Set<ObjectId>();
+    const repairs = recheck ? recheckBlockerWork(recheck.ticket, tickets, steps) : new Set<ObjectId>();
     // Resume can expose only the active Step. Read waiting forward hops from the durable queue
     // so a first-pass Story selected on the previous run can still finish after restart.
     const prerequisites = new Map<ObjectId, { step: Step; ticket: Ticket }>();
@@ -193,20 +194,7 @@ export class WorkScheduler {
   }
 
   private async ticketDependenciesReady(ticket: Ticket, tickets: readonly Ticket[]): Promise<boolean> {
-    return ticket.dependencyTicketIds.every((dependencyId) => {
-      const dependency = tickets.find((candidate) => candidate.id === dependencyId);
-      if (dependency?.type === 'change-request' && dependency.changeKind === 'step-recheck') {
-        return stepRecheckIntegrated(dependency);
-      }
-      if (ticket.type === 'change-request' && ticket.changeKind === 'step-recheck' && dependency?.type === 'bug') {
-        return dependency.state === 'closed';
-      }
-      return !!dependency && (dependency.state === 'resolved' || dependency.state === 'closed' ||
-        // PM gate-batch predecessors serialize real corrective work. A proven misdiagnosis no
-        // longer consumes that ordering slot; source Bug acceptance has its own stricter rule.
-        (isCorrectiveTicket(ticket.type) && ticket.projectId === dependency.projectId &&
-          ticket.phaseId === dependency.phaseId && isDiagnosisWithdrawn(dependency)));
-    });
+    return ticket.dependencyTicketIds.every(id => ticketDependencySatisfied(ticket, tickets.find(other => other.id === id)));
   }
 
   private async requirePhase(id: ObjectId): Promise<Phase> {
@@ -214,6 +202,16 @@ export class WorkScheduler {
     if (object.objectType !== 'phase') throw new Error(`Object ${id} is not a Phase`);
     return object;
   }
+}
+
+/** Readiness and PM's waiting report use the same rules for delivery, rechecks and withdrawals. */
+export function ticketDependencySatisfied(ticket: Ticket, dependency: Ticket | undefined): boolean {
+  if (!dependency) return false;
+  if (dependency.type === 'change-request' && dependency.changeKind === 'step-recheck') return stepRecheckIntegrated(dependency);
+  if (ticket.type === 'change-request' && ticket.changeKind === 'step-recheck' && dependency.type === 'bug') return dependency.state === 'closed';
+  return dependency.state === 'resolved' || dependency.state === 'closed' ||
+    (isCorrectiveTicket(ticket.type) && ticket.projectId === dependency.projectId &&
+      ticket.phaseId === dependency.phaseId && isDiagnosisWithdrawn(dependency));
 }
 
 /** A passing stage delivery releases downstream work after integration has been reconciled. */
@@ -252,9 +250,10 @@ function followsPhaseOrder(
   return steps.every(candidate => STEP_TYPE_ORDER[candidate.type] >= targetOrder || stepSatisfiesDependency(candidate));
 }
 
-function recheckBlockerWork(recheck: Ticket, tickets: readonly Ticket[]): Set<ObjectId> {
+function recheckBlockerWork(recheck: Ticket, tickets: readonly Ticket[], steps: readonly Step[]): Set<ObjectId> {
   const byId = new Map(tickets.filter(ticket => ticket.projectId === recheck.projectId &&
     ticket.phaseId === recheck.phaseId).map(ticket => [ticket.id, ticket]));
+  const stepsById = new Map(steps.map(step => [step.id, step]));
   const children = new Map<ObjectId, ObjectId[]>();
   for (const ticket of byId.values()) {
     if (ticket.type !== 'change-request' || !ticket.parentChangeRequestId) continue;
@@ -262,26 +261,34 @@ function recheckBlockerWork(recheck: Ticket, tickets: readonly Ticket[]): Set<Ob
     siblings.push(ticket.id);
     children.set(ticket.parentChangeRequestId, siblings);
   }
-  const required = new Set<ObjectId>();
-  const pending = [...recheck.blockedByTicketIds];
+  const visited = new Map<ObjectId, boolean>();
+  const pending = recheck.blockedByTicketIds.map(id => ({ id, followPropagation: true }));
   while (pending.length) {
-    const id = pending.pop()!;
-    if (required.has(id)) continue;
+    const { id, followPropagation } = pending.pop()!;
+    if (visited.get(id) === true || (visited.has(id) && !followPropagation)) continue;
     const ticket = byId.get(id);
     if (!ticket) continue;
-    required.add(id);
-    pending.push(...ticket.blockedByTicketIds, ...ticket.dependencyTicketIds);
-    if (ticket.type === 'bug' || ticket.type === 'enhancement') pending.push(...ticket.changeRequestTicketIds);
-    if (ticket.type === 'change-request') pending.push(...(children.get(ticket.id) ?? []));
+    visited.set(id, followPropagation);
+    const dependencies = [...ticket.blockedByTicketIds, ...ticket.dependencyTicketIds];
+    if (ticket.type === 'enhancement') dependencies.push(...ticket.changeRequestTicketIds);
+    if (ticket.type === 'change-request' && followPropagation) dependencies.push(...(children.get(id) ?? []));
+    pending.push(...dependencies.map(dependency => ({ id: dependency, followPropagation: true })));
+    if (ticket.type !== 'bug') continue;
+    for (const request of byId.values()) {
+      if (request.type !== 'change-request' || !request.sourceTicketIds.includes(id)) continue;
+      const target = stepsById.get(request.targetStepId);
+      if (target && isBugVerificationPrerequisite(ticket, target)) {
+        // Direct links identify every required CR. Following its children would also pull in later stages.
+        pending.push({ id: request.id, followPropagation: false });
+      }
+    }
   }
-  return required;
+  return new Set(visited.keys());
 }
 
 function activeCorrectiveTickets(step: Step, tickets: readonly Ticket[]): Ticket[] {
-  // A Bug linked to a Change Request is carried by it — while that Change Request is still open. Once
-  // every one has closed, a Bug the delivery gate reopened has nothing carrying it: a live Phase
-  // reran its gate every five seconds, parking a new duplicate each time, because the reopened Bug
-  // still counted as the closed Change Request's work.
+  // Open Change Requests own the repair handoff. A delivered Bug has already passed its
+  // prerequisites and can return to its reporter while later changes continue.
   const openChangeRequests = new Set(tickets
     .filter((ticket) => ticket.type === 'change-request' && isActiveTicket(ticket))
     .map((ticket) => ticket.id));
@@ -300,7 +307,8 @@ function activeCorrectiveTickets(step: Step, tickets: readonly Ticket[]): Ticket
       // old application does not complete a candidate the reporter sent back for another attempt.
       ((ticket.type === 'bug' || ticket.type === 'enhancement') &&
         workStepId(ticket) === step.id &&
-        (ticket.state === 'in_progress' || ticket.state === 'reopened' || !ticket.changeRequestTicketIds.some((id) => openChangeRequests.has(id)))) ||
+        (workModeFor(ticket) === 'verification' || ticket.state === 'in_progress' || ticket.state === 'reopened' ||
+          !ticket.changeRequestTicketIds.some((id) => openChangeRequests.has(id)))) ||
       (ticket.type === 'change-request' &&
         ticket.targetStepId === step.id &&
         (ticket.state === 'reopened' ||

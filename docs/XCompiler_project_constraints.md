@@ -99,12 +99,19 @@ only authority that changes Ticket state.
   and append-only trace history remain explicit and globally identifiable.
 - Every Bug preserves the original stage, operation, target, structured failure identity, raw
   evidence reference, and an executable verification contract. Exact replay proof is append-only and
-  remains attached to the Bug; final proof must follow acceptance of all associated CRs.
-- A repaired Bug with downstream CRs enters `pending / change-request` under PM custody. After
-  every associated CR closes, or after its own delivery when no CR is required, it enters `deliver`
-  and is assigned to its original S5-S8 reporter. It closes only after that reporter passes the
-  original failure scope with a full verification assessment. Phase-gate Bugs also require their
-  original external gate to pass. A different test passing, a source-delivery assessment, a cancelled
+  remains attached to the Bug. Final proof follows acceptance of the CRs required for its original
+  verification. Among CRs linked by Bug provenance, those targeting its original verification Step
+  or an earlier Step are prerequisites. CRs targeting later Steps keep their provenance and are
+  verified by their target Steps before Phase delivery.
+- A repaired Bug waits in `pending / change-request` under PM custody while any prerequisite CR is
+  unresolved. Once the prerequisites close and their propagation decisions have been recorded, or
+  after its own repair delivery when no CR is required, it enters `deliver` and is assigned to its
+  original S5-S8 reporter. It closes only after that reporter passes the
+  original failure scope with a full verification assessment. For a Phase-gate Bug the reporter also needs a passing receipt for its original
+  external check on the current clean candidate. The receipt binds the Ticket, structural failure
+  hash, gate digest and candidate revision. A historical test finding with file-only scope requires
+  completed, passing cases in each recorded file. A later failure in that scope with ambiguous
+  identity remains unverified. Independent checks are assessed separately at Phase delivery. A different test passing, a source-delivery assessment, a cancelled
   CR, or a CR reporter's acceptance is never Bug closure proof. The same failure reuses the original
   Bug and its budgets; failures and evidence remain append-only.
   A delivered Bug's pending integration is reconciled before the original reporter starts a
@@ -135,9 +142,10 @@ only authority that changes Ticket state.
   the upstream owner receives a work-correction CR and the Bug waits to rerun its gate.
 - PM tracks downstream propagation separately from CR closure. It retains a propagation request
   tied to the same stage delivery and uses the original proposer to decide the next hop. PM
-  persists any child CR before completing the propagation request. An associated Bug stays in PM
-  custody while propagation is outstanding and proceeds to its original reporter after the chain
-  has closed. The next hop's own gate belongs to its target Step.
+  persists any child CR before completing the propagation request. Each child retains the source
+  Ticket links and its own gate. A later Step's CR does not block the Bug's original verification
+  or the discovering Story. Restart recovers eligible active Bug handoffs and clears those
+  obsolete Story blockers through the standard audited transitions.
 - Restart resumes an interrupted stage submission or propagation by its persisted identity.
   `run --retry-cr <ticket>` authorizes a successor for the current Phase's pending propagation
   after a proven terminal provider failure or a retained response with invalid evidence references.
@@ -224,6 +232,12 @@ only authority that changes Ticket state.
   ownership is retained as correction evidence. The source's gate evaluates local work, and its
   corrective CR carries the downstream evidence. Runtime does not execute the Bug's original
   verification in that source attempt, including through a recognized test command in `run_program`.
+  During a deferred CR, a typed product or test defect confined to a later Step's artifacts is
+  handed to that owner as a separate work-correction CR. It waits for the usual forward Step order
+  and uses the integrated revision. The source CR retains the evidence and completes only after
+  its local gate passes. Required executable gates and upstream or local findings still apply to
+  the source. Rediscovering a matching, unattempted correction can reuse its Ticket and release
+  its outdated source blocker.
 - Step completion checks local responsibility: S1-S4 finish or hand off their current processing
   work; S5-S8 finish their acceptance work. PM-held and other-Step Tickets do not prevent completion
   of the local responsibility. Newly reported Bugs can trigger a V-model return.
@@ -332,6 +346,9 @@ only authority that changes Ticket state.
   selector outside the Runtime-owned gate is an explicit refusal with no executed test verdict,
   never a substituted gate pass. A corrected invocation can resolve this misuse without erasing
   any real test failure or its audit evidence.
+- PM schedules independent findings from a batch using the existing ready queue. Only causal
+  prerequisites become Ticket dependencies. An empty ready queue with open Steps, Stories or
+  corrective work stops with the outstanding waits. Phase delivery requires a complete assessment.
 - Phase delivery gates validate complete deliverables and real user scenarios, including real network
   behavior when the scenario requires it. External gate findings go to PM problem intake, which may
   request verification-Actor confirmation for multiple independent Tickets and restart corrective V-model work.
@@ -463,6 +480,12 @@ claims of unchanged meaning. Concrete supported cases and their proofs still nee
   worktrees are temporary candidate changes forked from the authoritative tree.
 - PM's file-tree projection records only the authoritative tree. Candidate changes are represented by
   Ticket, ChangeSet, merge-gate, and audit metadata; after merge, the authoritative tree is rescanned.
+- Before squashing a ChangeSet, Runtime accounts for every path that would change on mainline
+  using the contributing Ticket's passing Step evidence. A CR must have its own accepted stage
+  delivery. Edits from a retained attempt require a later passing revision from the same Ticket
+  and Step that contains those edits. A passing gate on one Ticket cannot authorize other
+  candidates on its branch. When any path lacks evidence, Runtime reports the paths and keeps the
+  branch pending. The squash and merge recovery are bound to the tree the merge gate evaluated.
 - A merge is complete only when Git leaves no unmerged paths; a conflict is reported as a conflict,
   never as a merged candidate. A generation that conflicts with the mainline is not repaired in place.
   It is abandoned (its branch kept as evidence) when its open owner, which has not delivered onto it,

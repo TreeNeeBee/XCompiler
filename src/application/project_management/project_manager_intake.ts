@@ -322,6 +322,7 @@ export class ProjectManagerIntakeService {
             details: {
               reportOrigin: input.origin,
               findingTarget: report.target,
+              findingCategory: report.category,
               affectedArtifacts: report.affectedArtifacts ?? [],
               evidence: report.evidence,
               scene: report.scene,
@@ -329,6 +330,7 @@ export class ProjectManagerIntakeService {
             },
           },
           correlationId: input.correlationId,
+          ...(input.origin === 'phase-delivery-gate' ? { verificationSelectors: report.testSelectors } : {}),
           ...(source ? { parentChangeRequestId: source.id, causationId: source.id, discoveringStepId: source.targetStepId,
             verificationSelectors: source.originFailures.flatMap(failure => failure.identity.testSelectors) } : {}),
           sourceKind: 'pm-intake',
@@ -406,14 +408,22 @@ export class ProjectManagerIntakeService {
           kind: 'problem-confirmation' as const, projectId: actor.projectId, phaseId, subjectId: record.id,
           candidateIdentity: record.candidateIdentity,
           ...(record.origin === 'change-request-contradiction' ? { confirmationMode: record.origin } : {}),
+          ...(round.targetCorrection ? { targetCorrection: { rejectedTargetStepId: round.targetCorrection.rejected.targetStepId!,
+            allowedTargetStepIds: steps.map(step => step.id) } } : {}),
           evidence: [...round.evidence, { ref: 'phase-step-contracts', content: JSON.stringify(steps.map(step => ({ id: step.id, type: step.type, outputs: step.outputs, acceptance: step.acceptance }))) }],
         };
         const verdict = ProblemConfirmationVerdictSchema.parse(await this.review.reviewTicket({
-          logicalRequestId: round.requestId,
+          logicalRequestId: round.targetCorrection?.requestId ?? round.requestId,
           actor: { actorId: actor.id, role: actor.roleId, roleVersion: actor.roleVersion, modelPool: actor.modelPool }, payload,
         }));
-        if (verdict.evidenceRefs.some(ref => !payload.evidence.some(item => item.ref === ref)) ||
-          (verdict.targetStepId && !steps.some(step => step.id === verdict.targetStepId))) throw new Error('Problem confirmation has invalid evidence or target');
+        if (verdict.evidenceRefs.some(ref => !payload.evidence.some(item => item.ref === ref))) throw new Error('Problem confirmation has invalid evidence');
+        if (verdict.targetStepId && !steps.some(step => step.id === verdict.targetStepId)) {
+          if (round.targetCorrection) throw new Error(`Problem review ${record.id} still selected a Step outside the Phase: ${verdict.targetStepId} (request ${round.targetCorrection.requestId})`);
+          record = { ...record, rounds: [...record.rounds.slice(0, -1), { ...round,
+            targetCorrection: { requestId: createObjectId(), rejected: verdict } }] };
+          await this.saveProblem(phaseId, record);
+          continue;
+        }
         record = { ...record, rounds: [...record.rounds.slice(0, -1), { ...round, verdict }] };
         await this.saveProblem(phaseId, record);
       }
@@ -487,6 +497,7 @@ function deduplicateReports(reports: readonly DeliveryGateFinding[]): DeliveryGa
       code: report.code,
       target: report.target,
       affectedArtifacts: [...(report.affectedArtifacts ?? [])].sort(),
+      selectors: [...new Set(report.testSelectors ?? [])].sort(),
       packages: [...report.dependencyPackages].sort(),
       scenario: report.scene?.scenario.name,
     });

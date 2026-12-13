@@ -15,9 +15,20 @@ class Cases:
     def __init__(self):
         self.call_outcomes = {}
         self.completed = {}
+        self.collected = []
 
     def pytest_configure(self, config):
         self.root = config.rootpath
+
+    def pytest_collection_finish(self, session):
+        for item in session.items:
+            file, _, node = item.nodeid.partition('::')
+            try:
+                relative = (self.root / file).resolve().relative_to(workspace)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if node:
+                self.collected.append(f'{relative.as_posix()}::{node}')
 
     def pytest_runtest_logreport(self, report):
         if report.when == 'setup':
@@ -40,12 +51,14 @@ class Cases:
 cases = Cases()
 sys.argv = ['pytest', *args]
 status = pytest.main(args, plugins=[cases])
-print(marker + '\\t' + json.dumps({key: sorted(node for node, value in cases.completed.items()
-    if value == key) for key in ('passed', 'failed')}, separators=(',', ':')), flush=True)
+report = {key: sorted(node for node, value in cases.completed.items() if value == key)
+    for key in ('passed', 'failed')}
+report['collected'] = sorted(cases.collected)
+print(marker + '\\t' + json.dumps(report, separators=(',', ':')), flush=True)
 raise SystemExit(status)
 `;
 
-const CaseResults = z.object({ passed: z.array(z.string().min(1)), failed: z.array(z.string().min(1)) }).strict();
+const CaseResults = z.object({ collected: z.array(z.string().min(1)), passed: z.array(z.string().min(1)), failed: z.array(z.string().min(1)) }).strict();
 
 /** Collect explicit case verdicts while preserving the process's suite verdict and output. */
 export async function runPytestWithCaseReport(

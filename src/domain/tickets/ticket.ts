@@ -357,6 +357,8 @@ export const ChangeRequestTicketSchema = TicketBaseSchema.extend({
   // repository refuse those objects, and the refusal surfaced as an unhandled error at startup that
   // no operator could tell apart from a damaged workspace. Corrective is what those Tickets were.
   changeKind: z.enum(['corrective', 'work-correction', 'dependency', 'contract-change', 'step-recheck']).default('corrective'),
+  /** The later owner handles a finding outside a deferred source gate on the integrated revision. */
+  independentSourceDelivery: z.literal(true).optional(),
   restoredStageRecheck: z.literal(true).optional(),
   sourceTicketIds: z.array(ObjectIdSchema).min(1),
   parentChangeRequestId: ObjectIdSchema.optional(),

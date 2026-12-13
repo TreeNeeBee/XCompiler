@@ -899,6 +899,7 @@ const messages: Messages = {
   },
   runStop: {
     gateWithoutRoutableFindings: () => 'Phase 交付门禁未通过，且没有可派发的问题',
+    phaseWorkBlocked: waits => `阶段交付正在等待未完成的工作：${waits}`,
     gateFindingsLeftNoWork: (codes) => `Phase 交付门禁未通过，其问题没有产生可调度的工作：${codes}`,
     sandboxBuildFailed: (detail) => `沙箱构建失败：${detail}`,
     pendingMergeIntegration: (status) => `待处理的合并集成状态为 ${status}`,

@@ -18,8 +18,9 @@ import { DomainObjectRepository } from '../../src/infrastructure/repository/doma
 import { FileDebugWiki } from '../../src/infrastructure/knowledge/file_debug_wiki.js';
 import { buildDebugBrief } from '../../src/application/execution/debug_brief.js';
 import { ProjectContainer } from '../../src/workspace/project_container.js';
-import { createObjectId } from '../../src/domain/identity/object_id.js';
-import { TicketSchema, bindTicketWorkspace, type Ticket } from '../../src/domain/tickets/ticket.js';
+import { createObjectId, type ObjectId } from '../../src/domain/identity/object_id.js';
+import { reviseObjectEnvelope } from '../../src/domain/objects/object_envelope.js';
+import { TicketSchema, appendTicketCommit, bindTicketWorkspace, type Ticket } from '../../src/domain/tickets/ticket.js';
 import type { GateCheckResult } from '../../src/domain/workspace/merge_request.js';
 import type { TicketChangeSet } from '../../src/domain/workspace/change_set.js';
 import { PLAN_VERSION, type Plan } from '../../src/domain/planning/execution_plan.js';
@@ -190,6 +191,7 @@ describe('ticket delivery loop', () => {
     const opened = withField(withField(await changeSets.ensureFor(story, world.coding), 'changeSet'), 'workspace');
     const revision = await commit(opened.root, 'src/parser.ts', 'export const parse = () => ({ ok: true });\n');
     await changeSets.recordRevision(opened.changeSet.id, revision);
+    await recordVerifiedRevision(repository, story.id, world.coding.id, revision);
 
     const beforeMerge = await git.revision('master');
     const integration = new MergeIntegrationService({
@@ -248,6 +250,7 @@ describe('ticket delivery loop', () => {
       'export const parse = () => ({ source: "first" });\n',
     );
     await changeSets.recordRevision(original.changeSet.id, firstRevision);
+    await recordVerifiedRevision(repository, story.id, world.coding.id, firstRevision);
     expect((await integration.integrateTicket(story.projectId, story.id)).status).toBe('merged');
 
     const bug = await openBug(world);
@@ -260,6 +263,7 @@ describe('ticket delivery loop', () => {
       'export const parse = () => ({ source: "repaired" });\n',
     );
     await changeSets.recordRevision(repair.changeSet.id, repairRevision);
+    await recordVerifiedRevision(repository, bug.id, world.coding.id, repairRevision);
     expect((await integration.integrateTicket(story.projectId, bug.id)).status).toBe('merged');
 
     expect(await fs.readFile(path.join(world.canonical, 'src/parser.ts'), 'utf8'))
@@ -340,6 +344,17 @@ async function commit(root: string, file: string, content: string): Promise<stri
   await git.add('.');
   await git.commit(`[xcompiler] ${file}`);
   return (await git.revparse(['HEAD'])).trim();
+}
+
+async function recordVerifiedRevision(
+  repository: DomainObjectRepository, ticketId: ObjectId, stepId: ObjectId, revision: string,
+) {
+  const ticket = await repository.read(ticketId);
+  if (ticket.objectType !== 'ticket') throw new Error('Expected fixture Ticket');
+  const verified = appendTicketCommit(ticket, {
+    revision, stepId, kind: 'verified', attempt: 1, summary: 'Fixture Step gate passed', recordedAt: new Date().toISOString(),
+  });
+  await repository.update(TicketSchema.parse({ ...verified, ...reviseObjectEnvelope(ticket) }), ticket.state);
 }
 
 async function openBug(world: Awaited<ReturnType<typeof fixture>>): Promise<Ticket> {

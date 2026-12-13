@@ -13,7 +13,7 @@ import {
   type MergeRequest,
 } from '../../domain/workspace/merge_request.js';
 import type { MergeGateService } from './merge_gate_service.js';
-import { MergeConflictError, type GitMergePort } from './git_port.js';
+import { MergeConflictError, type GitFileChange, type GitMergePort } from './git_port.js';
 
 export type IntegrationStatus =
   | 'merged'
@@ -286,6 +286,19 @@ export class MergeIntegrationService {
     run: MergeGateRun,
     mergedRevisions: string[],
   ): Promise<IntegrationOutcome | undefined> {
+    try {
+      const unverified = await this.unverifiedMergePaths(changeSet, run);
+      if (unverified.length > 0) {
+        return {
+          status: 'blocked',
+          reason: `Merge ${changeSet.name} contains changes without passing Ticket evidence: ${unverified.map(file => JSON.stringify(file)).join(', ')}`,
+          mergedRevisions,
+        };
+      }
+    } catch (error) {
+      return blockedOutcome('merge evidence could not be checked', error, mergedRevisions);
+    }
+
     if (!this.options.mayMerge) {
       if (!this.options.authorizeMerge) {
         return {
@@ -331,6 +344,8 @@ export class MergeIntegrationService {
         targetBranch: this.options.targetBranch,
         sourceBranch: changeSet.sourceBranch,
         expectedTargetRevision: run.targetRevision,
+        expectedSourceRevision: run.sourceRevision,
+        expectedCandidateRevision: run.candidateRevision,
         message: `${mergeCommitMarker(changeSet.id)} ${changeSet.name}`,
       });
     } catch (error) {
@@ -371,6 +386,86 @@ export class MergeIntegrationService {
     return undefined;
   }
 
+  private async unverifiedMergePaths(changeSet: TicketChangeSet, run: MergeGateRun): Promise<string[]> {
+    const { git, repository } = this.options;
+    if (!run.candidateRevision) throw new Error('Passing merge gate has no candidate revision');
+    const actual = await git.fileChanges(run.targetRevision, run.candidateRevision);
+    if (actual.length === 0) return [];
+    const [base, introduced, ...contributors] = await Promise.all([
+      git.mergeBase(run.targetRevision, run.sourceRevision),
+      git.introducedRevisions(run.targetRevision, run.sourceRevision),
+      ...[...new Set([changeSet.rootTicketId, ...changeSet.correctiveTicketIds])].map(id => repository.read(id)),
+    ]);
+    const candidateRevisions = new Set(introduced);
+    const sourceChanges = new Map((await git.fileChanges(base, run.sourceRevision)).map(change => [change.path, change]));
+    const approved = new Set<string>();
+    for (const ticket of contributors) {
+      if (ticket.objectType !== 'ticket' || ticket.projectId !== changeSet.projectId || ticket.state === 'cancelled') continue;
+      for (const revision of await this.passingTicketRevisions(ticket, candidateRevisions)) approved.add(revision);
+    }
+    const lastEdits = new Map<string, { change: GitFileChange; revision: string }>();
+    const landingPaths = new Set(actual.map(change => change.path));
+    for (const revision of introduced) {
+      const commit = await git.readCommit(revision);
+      if (commit.parents.length !== 1) continue;
+      for (const change of await git.fileChanges(commit.parents[0]!, revision)) {
+        if (landingPaths.has(change.path)) lastEdits.set(change.path, { change, revision });
+      }
+    }
+    // Git may combine independent edits in the same file. Account for the source contribution,
+    // while the passing gate and squash both use the exact combined tree.
+    return actual.flatMap(({ path }) => {
+      const source = sourceChanges.get(path);
+      const edit = lastEdits.get(path);
+      return source && edit && source.result === edit.change.result && approved.has(edit.revision) ? [] : [path];
+    });
+  }
+
+  private async passingTicketRevisions(ticket: Ticket, candidateRevisions: ReadonlySet<string>): Promise<string[]> {
+    const ownStep = ticket.type === 'bug' ? ticket.failure.targetStepId : workStepId(ticket);
+    const commits = ticket.commits.filter(commit => commit.stepId === ownStep && candidateRevisions.has(commit.revision));
+    let verified = commits.filter(commit => commit.kind === 'verified');
+    if (ticket.type === 'change-request') {
+      if (ticket.state !== 'closed' || ticket.solution?.status !== 'verified') return [];
+      const application = ticket.applications.filter(entry => entry.stepId === ownStep).at(-1);
+      if (!application?.verificationAssessmentId || !ticket.changelistIds.includes(application.changelistId)) return [];
+      const delivery = ticket.deliveries.at(-1);
+      if (delivery) {
+        const accepted = ticket.stageClosure
+          ? ticket.stageClosure.deliveryRequestId === delivery.requestId
+          : ticket.acceptanceRecords.some(record =>
+            record.requestId === delivery.requestId && record.verdict.decision === 'accept');
+        if (!accepted || delivery.changelistId !== application.changelistId ||
+          delivery.assessmentId !== application.verificationAssessmentId) return [];
+      }
+      const [change, assessment] = await Promise.all([
+        this.options.repository.read(application.changelistId),
+        this.options.repository.read(application.verificationAssessmentId),
+      ]);
+      if (change.objectType !== 'changelist' || change.projectId !== ticket.projectId ||
+        change.ticketId !== ticket.id || change.stepId !== ownStep ||
+        assessment.objectType !== 'quality-assessment' || assessment.projectId !== ticket.projectId || !assessment.passed ||
+        assessment.subject.id !== ownStep || assessment.subject.objectType !== 'step' ||
+        (delivery && delivery.candidateRevision !== change.commit)) return [];
+      verified = verified.filter(commit =>
+        commit.revision === change.commit && Date.parse(commit.recordedAt) <= Date.parse(application.appliedAt));
+    }
+    // Earlier retained edits can pass when the same Ticket and Step verify a later snapshot.
+    // Merely inheriting that earlier snapshot through another Ticket conveys no such authority.
+    const approved = new Set(verified.map(commit => commit.revision));
+    for (const attempt of commits) {
+      if (attempt.kind !== 'attempt') continue;
+      for (const verifiedCommit of verified) {
+        if (verifiedCommit.attempt > attempt.attempt &&
+          await this.options.git.mergeBase(attempt.revision, verifiedCommit.revision) === attempt.revision) {
+          approved.add(attempt.revision);
+          break;
+        }
+      }
+    }
+    return [...approved];
+  }
+
   /** Completes the domain half of a squash that landed before the process could persist it. */
   private async reconcileMergeIntent(
     changeSet: TicketChangeSet,
@@ -399,13 +494,15 @@ export class MergeIntegrationService {
     if (
       head.parents.length !== 1 ||
       head.parents[0] !== gateObject.targetRevision ||
-      !head.message.includes(mergeCommitMarker(changeSet.id))
+      !head.message.includes(mergeCommitMarker(changeSet.id)) ||
+      !gateObject.candidateRevision ||
+      (await this.options.git.fileChanges(gateObject.candidateRevision, head.revision)).length > 0
     ) {
       return {
         status: 'blocked',
         reason:
           `cannot reconcile ${changeSet.name}: ${this.options.targetBranch} moved to ${head.revision} ` +
-          'without the expected XCompiler merge marker',
+          'without the expected XCompiler merge marker and candidate tree',
         mergedRevisions,
       };
     }

@@ -8,6 +8,7 @@ import type { Phase } from '../../domain/phases/phase.js';
 import type { Project } from '../../domain/projects/project.js';
 import {
   StepSchema,
+  stepSatisfiesDependency,
   VERIFICATION_STEP_TYPES,
   type Step,
 } from '../../domain/steps/step.js';
@@ -41,7 +42,7 @@ import type { AttemptFailure } from '../execution/failure_classification.js';
 import type { TestOutcome } from '../execution/test_outcome.js';
 import { latestChangeRequestRejection } from '../execution/ticket_prompt_context.js';
 import { buildDebugBrief, buildFailureSignature } from '../execution/debug_brief.js';
-import { WorkScheduler, workModeFor, type ScheduledWork } from './work_scheduler.js';
+import { ticketDependencySatisfied, WorkScheduler, workModeFor, type ScheduledWork } from './work_scheduler.js';
 import { CorrectiveWorkflowService } from './corrective_workflow_service.js';
 import { TicketAcceptanceService, type TicketAcceptanceOptions } from './ticket_acceptance_service.js';
 import {
@@ -667,6 +668,29 @@ export class ProjectController {
       }
       if (path.length > 0) await this.saveTicketTransitionPath(story, path);
     }
+  }
+
+  /** Read the durable queue again after recovery and before spending a Phase gate run. */
+  async phaseDeliveryWaits(phaseId: ObjectId): Promise<string[]> {
+    const phase = await this.requirePhase(phaseId);
+    const steps = await this.scheduler.phaseSteps(phase);
+    const tickets = await this.tickets.list();
+    const names = new Map([...steps, ...tickets].map(object => [object.id, object.name]));
+    const outstanding = tickets.filter(ticket => ticket.phaseId === phaseId && (
+      (ticket.type === 'story' && ticket.workKind === 'v-model-step' && ticket.state !== 'closed') ||
+      ((ticket.type === 'bug' || ticket.type === 'change-request' || ticket.type === 'enhancement') && isActiveTicket(ticket)) ||
+      (ticket.type === 'change-request' && isChangeRequestPropagationPending(ticket))));
+    const openSteps = steps.filter(step => step.state !== 'closed');
+    const byId = new Map(tickets.map(ticket => [ticket.id, ticket]));
+    return [
+      ...openSteps.map(step => ({ object: step, waits: step.dependencyStepIds.filter(id =>
+        !steps.some(other => other.id === id && stepSatisfiesDependency(other))) })),
+      ...outstanding.map(ticket => ({ object: ticket, waits: [...new Set([
+        ...ticket.blockedByTicketIds, ...(ticket.duplicateOfTicketId ? [ticket.duplicateOfTicketId] : []),
+        ...ticket.dependencyTicketIds.filter(id => !ticketDependencySatisfied(ticket, byId.get(id))),
+      ])] })),
+    ].map(({ object, waits }) =>
+      `${object.name} (${object.state})${waits.length ? ' → ' + waits.map(id => names.get(id) ?? id).join(', ') : ''}`);
   }
 
   async completePhase(phaseId: ObjectId): Promise<{ nextPhaseId?: ObjectId; projectDelivered: boolean }> {

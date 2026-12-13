@@ -2,7 +2,6 @@ import type { ObjectId } from '../../domain/identity/object_id.js';
 import type { DomainObjectRepositoryPort } from '../../domain/ports/repository.js';
 import { STEP_TYPE_ORDER, VERIFICATION_STEP_TYPES, type Step } from '../../domain/steps/step.js';
 import { isActiveTicket, isCorrectiveTicket, type BugTicket, type ChangeRequestTicket } from '../../domain/tickets/ticket.js';
-import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
 import { developmentBaselineTestAssetPaths, testAssetContext } from '../../domain/quality/test_assets.js';
 import { changedTestSupportPaths } from '../execution/execution_context.js';
 import type { TicketDelivery } from '../../domain/tickets/ticket_review.js';
@@ -23,7 +22,7 @@ export interface TicketAcceptanceOptions {
   replayRejection?: (review: ProblemReview, source: ChangeRequestTicket) => Promise<{
     status: 'observed' | 'unavailable'; evidence: TicketReviewPayload['evidence'];
   }>;
-  replayBugGate?: (bug: BugTicket) => Promise<{ passed: boolean; assessmentId: ObjectId; findings: readonly DeliveryGateFinding[]; reason?: string; stop?: RunStop; blockingTicketIds?: readonly ObjectId[] }>;
+  replayBugGate?: (bug: BugTicket) => Promise<{ passed: boolean; assessmentId: ObjectId; recurring: boolean; reason?: string; stop?: RunStop }>;
 }
 
 export class TicketAcceptanceService {
@@ -144,6 +143,7 @@ export class TicketAcceptanceService {
       const proposedTarget = proposed.targetStepId;
       const child = await workflow.openChangeRequest({
         changeKind: ticket.changeKind === 'dependency' ? 'work-correction' : ticket.changeKind,
+        independentSourceDelivery: ticket.independentSourceDelivery,
         creatorActorId: pending.actorId, sourceTicketIds: ticket.sourceTicketIds,
         triggerStepId: ticket.triggerStepId, sourceStepId: ticket.targetStepId,
         targetStepId: proposedTarget, propagationStepIds: [proposedTarget],

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { isRuntimeArtifactPath, restoreRuntimeIgnoreRules } from '../../workspace/git.js';
 import { simpleGit, type SimpleGit } from 'simple-git';
 import { MergeConflictError } from '../../application/workspace/git_port.js';
-import type { GitCommitRecord } from '../../application/workspace/git_port.js';
+import type { GitCommitRecord, GitFileChange } from '../../application/workspace/git_port.js';
 
 /**
  * Whether XCompiler created this repository, which decides how much branch policy it may impose.
@@ -245,6 +245,28 @@ export class GitRepositoryService {
     };
   }
 
+  async introducedRevisions(target: string, source: string): Promise<string[]> {
+    return (await this.git.raw(['rev-list', '--topo-order', '--reverse', source, '^' + target])).trim().split('\n').filter(Boolean);
+  }
+
+  async mergeBase(left: string, right: string): Promise<string> {
+    return (await this.git.raw(['merge-base', left, right])).trim();
+  }
+
+  async fileChanges(before: string, after: string): Promise<GitFileChange[]> {
+    const raw = await this.git.raw(['diff', '--raw', '-z', '--no-renames', '--no-abbrev', before, after, '--']);
+    const entries = raw.split('\0');
+    const changes: GitFileChange[] = [];
+    for (let index = 0; index < entries.length - 1; index += 2) {
+      const header = /^:\d+ (\d+) [a-f\d]+ ([a-f\d]+) [ADMT]$/u.exec(entries[index]!);
+      const file = entries[index + 1];
+      if (!header || !file) throw new Error('Git returned an invalid file delta');
+      const [, mode, objectId] = header;
+      changes.push({ path: file, result: mode === '000000' ? undefined : `${mode} ${objectId}` });
+    }
+    return changes;
+  }
+
   /** Merges `source` into the working copy at `root`, producing the candidate a gate judges. */
   async mergeInto(root: string, source: string): Promise<string> {
     const worktree = simpleGit({ baseDir: root });
@@ -270,6 +292,8 @@ export class GitRepositoryService {
     targetBranch: string;
     sourceBranch: string;
     expectedTargetRevision: string;
+    expectedSourceRevision?: string;
+    expectedCandidateRevision?: string;
     message: string;
   }): Promise<string> {
     const current = await this.revision(input.targetBranch);
@@ -278,6 +302,9 @@ export class GitRepositoryService {
         `Target ${input.targetBranch} moved from ${input.expectedTargetRevision} to ${current}; ` +
         'the gate verdict no longer describes what would land',
       );
+    }
+    if (input.expectedSourceRevision && await this.revision(input.sourceBranch) !== input.expectedSourceRevision) {
+      throw new Error(`Source ${input.sourceBranch} moved since the gate passed`);
     }
     const head = (await this.git.revparse(['--abbrev-ref', 'HEAD'])).trim();
     if (head !== input.targetBranch) {
@@ -309,8 +336,18 @@ export class GitRepositoryService {
       );
     }
     try {
-      await runMerge(this.git, input.sourceBranch, ['merge', '--squash', input.sourceBranch]);
+      await runMerge(this.git, input.sourceBranch, ['merge', '--squash', input.expectedSourceRevision ?? input.sourceBranch]);
+      const expectedTree = input.expectedCandidateRevision
+        ? await this.revision(`${input.expectedCandidateRevision}^{tree}`)
+        : undefined;
+      if (expectedTree) {
+        const actualTree = (await this.git.raw(['write-tree'])).trim();
+        if (actualTree !== expectedTree) throw new Error('Squash result differs from the validated merge candidate');
+      }
       await this.git.raw(['commit', '-m', input.message]);
+      if (expectedTree && await this.revision('HEAD^{tree}') !== expectedTree) {
+        throw new Error('Merge commit differs from the validated merge candidate');
+      }
     } catch (error) {
       try {
         await this.git.raw(['reset', '--hard', input.expectedTargetRevision]);

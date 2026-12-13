@@ -244,7 +244,67 @@ describe('PM WorkScheduler', () => {
     expect(routed.assignment.id).toBe(activeAssignmentId);
   });
 
-  it.each(['ordinary', 'intermediate first pass'] as const)('resumes an owned downstream Story in recheck order (%s)', async mode => {
+  it('dispatches a delivered Bug to its reporter while a later corrective CR remains open', async () => {
+    const fixture = await setup();
+    const { controller, graph, registration, repository } = fixture;
+    const phase = graph.phases[0]!;
+    for (let index = 0; index < 4; index += 1) await deliverPassing(fixture, await startNext(fixture));
+    const unit = await startNext(fixture);
+    const integration = graph.steps.find(step => step.type === 'INTEGRATION_TEST')!;
+    const bug = await controller.routeFailure({
+      creatorActorId: await registration.discovererActorIdForStep(unit.step.id),
+      failedStepId: unit.step.id,
+      targetStepId: unit.step.id,
+      message: 'The unit report omitted the declared boundary case.',
+      summary: 'Restore the declared unit boundary case.',
+      failure: { kind: 'execution', category: 'test', code: 'unit_contract_failed',
+        message: 'Missing boundary case.', retryable: true, switchProvider: false },
+      correlationId: createObjectId(),
+      bugKind: 'test-failure',
+    });
+    const seated = await registration.routeAndAssign(bug.id, { forStepId: unit.step.id });
+    const repaired = await controller.start({ phase, step: unit.step, ticket: seated.ticket });
+    const metrics = await Promise.all(repaired.step.kpiIds.map(id => repository.read(id)));
+    const assessment = await new QualityAssessmentService(repository).assessStep({
+      step: repaired.step,
+      metrics: metrics.flatMap(metric => metric.objectType === 'kpi' ? [{ metric: metric.metric, value: 1 }] : []),
+    });
+    const state = new ProjectStateService(repository);
+    await state.transitionStep(await state.attachQuality(repaired.step, assessment.id), 'delivered');
+    const workflow = new TicketWorkflow(repository);
+    await workflow.setSolution(bug.id, {
+      status: 'proposed', approach: 'Restore the boundary case.', rationale: 'Matched the unit contract.',
+      changes: [], verification: [], updatedAt: new Date().toISOString(),
+    });
+    const request = await workflow.openChangeRequest({
+      creatorActorId: bug.reporterActorId!,
+      sourceTicketIds: [bug.id],
+      triggerStepId: unit.step.id,
+      sourceStepId: unit.step.id,
+      targetStepId: integration.id,
+      propagationStepIds: [integration.id],
+      contractDelta: { summary: 'Check the downstream report.', before: [], after: ['Include the boundary case.'],
+        affectedArtifacts: integration.outputs },
+      implementationPlan: ['Recheck integration reporting.'],
+      verificationGate: ['The integration gate passes.'],
+    });
+    await registration.register(request.id);
+    expect(await repository.read(bug.id)).toMatchObject({ changeRequestTicketIds: [request.id] });
+
+    // The lifecycle establishes replay readiness. Model the durable handoff here so this
+    // scheduler test isolates how it treats the inherited, still-open backlink.
+    const pending = asObject(await repository.read(bug.id), 'ticket');
+    if (pending.state === 'pending') await new TicketLifecycleService(repository).transition(pending, 'deliver');
+    expect(await repository.read(request.id)).toMatchObject({ state: 'created', attempts: 0 });
+
+    const restarted = new DomainObjectRepository(new Workspace(fixture.root));
+    await restarted.load();
+    const work = await new ProjectController(restarted).resume(phase.id);
+    expect(work).toMatchObject({ ticket: { id: bug.id, state: 'deliver' }, step: { id: unit.step.id } });
+    expect(work && workModeFor(work.ticket)).toBe('verification');
+  });
+
+  it.each(['ordinary', 'intermediate first pass', 'post-reporter provenance'] as const)('enforces recheck order (%s)', async mode => {
     const fixture = await setup();
     const { controller, graph, registration, repository } = fixture;
     const phase = graph.phases[0]!;
@@ -253,7 +313,8 @@ describe('PM WorkScheduler', () => {
     }
     const module = await startNext(fixture);
     const state = new ProjectStateService(repository);
-    await state.moveStepPending(module.step, 'defect');
+    if (mode === 'post-reporter provenance') await deliverPassing(fixture, module);
+    else await state.moveStepPending(module.step, 'defect');
 
     const design = graph.steps.find(step => step.type === 'DETAILED_DESIGN')!;
     const code = graph.steps.find(step => step.type === 'CODE')!;
@@ -291,6 +352,44 @@ describe('PM WorkScheduler', () => {
       implementationPlan: ['Verify the implementation against the design'], verificationGate: ['Pass the code gate'],
     });
     await registration.register(recheck.id);
+
+    if (mode === 'post-reporter provenance') {
+      const unit = graph.steps[4]!;
+      const functional = graph.steps[7]!;
+      const reporter = await registration.discovererActorIdForStep(unit.id);
+      const bug = await workflow.openBug({
+        creatorActorId: reporter, failedStep: unit, targetStep: unit, verificationStep: unit,
+        kind: 'test-failure', severity: 'high', message: 'Unit boundary case failed.', summary: 'Fix the unit boundary case.',
+        category: 'test', code: 'unit_boundary_failed', retryable: true, switchProvider: false,
+        correlationId: createObjectId(), ...bugContracts(unit, unit, unit, { category: 'test', code: 'unit_boundary_failed' }),
+      });
+      await registration.routeAndAssign(bug.id);
+      await workflow.setSolution(bug.id, {
+        status: 'proposed', approach: 'Restore the boundary.', rationale: 'Confirmed by the unit gate.',
+        changes: [], verification: [], updatedAt: new Date().toISOString(),
+      });
+      const forward = await workflow.openChangeRequest({
+        creatorActorId: reporter, sourceTicketIds: [bug.id], triggerStepId: unit.id,
+        sourceStepId: unit.id, targetStepId: functional.id, propagationStepIds: [functional.id],
+        contractDelta: { summary: 'Update functional documentation.', before: [], after: [], affectedArtifacts: functional.outputs },
+        implementationPlan: ['Update the downstream documentation'], verificationGate: ['Pass functional verification'],
+      });
+      await registration.register(forward.id);
+      const blockers = new TicketBlockerService(repository);
+      const block = async (ticketId: ObjectId, blockerId: ObjectId) => repository.commit(
+        await blockers.prepare(asObject(await repository.read(ticketId), 'ticket'), blockerId, 'defect'),
+      );
+      // Model a blocked reporter and earlier recheck. Their wait says nothing about whether
+      // the Bug's downstream documentation hop may run out of ordinary stage order.
+      await block(recheck.id, bug.id);
+      await block(bug.id, recheck.id);
+      await expect(controller.resume(phase.id)).rejects.toThrow('has no eligible work');
+      expect(await repository.read(forward.id)).toMatchObject({ state: 'created', attempts: 0 });
+
+      await block(recheck.id, forward.id);
+      await expect(controller.resume(phase.id)).resolves.toMatchObject({ ticket: { id: forward.id }, step: { id: functional.id } });
+      return;
+    }
 
     if (mode === 'intermediate first pass') {
       const unit = graph.steps[4]!;

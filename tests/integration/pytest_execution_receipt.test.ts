@@ -3,6 +3,9 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
+import { runProjectAudit } from '../../src/application/delivery/project_audit.js';
+import { getLanguageProfile } from '../../src/application/execution/language_support.js';
+import type { Plan } from '../../src/domain/planning/execution_plan.js';
 import { SubprocessSandbox } from '../../src/sandbox/subprocess.js';
 import { collectTestOutcomes } from '../../src/application/execution/test_outcome.js';
 import { runProgramTool, runTestsTool } from '../../src/tools/sandbox.js';
@@ -14,6 +17,32 @@ import type { Step } from '../../src/domain/steps/step.js';
 const pytestPython = ['python3', 'python'].map(executable => spawnSync(executable,
   ['-c', 'import sys; import pytest; print(sys.executable)'], { encoding: 'utf8', timeout: 2000 }))
   .find(result => result.status === 0)?.stdout.trim();
+
+it.skipIf(!pytestPython)('replays the Phase finding on collected cases without crediting a skipped or missing original case', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-phase-bug-'));
+  try {
+    const ws = new Workspace(path.join(root, 'project'));
+    const sandbox = new SubprocessSandbox({ ws, language: 'python', environmentRoot: path.join(root, 'env'),
+      limits: { cpu: 1, memory_mb: 256, wall_seconds: 10, network: 'off' } });
+    await fs.mkdir(path.dirname(sandbox.pythonInVenv), { recursive: true });
+    await fs.symlink(pytestPython!, sandbox.pythonInVenv);
+    const file = 'tests/test_contract.py', second = 'tests/test_api.py';
+    await ws.writeFile(file, "import pytest\ndef test_fixed(): assert True\ndef test_other(): assert False\n@pytest.mark.skip(reason='skip')\ndef test_skipped(): pass\n");
+    await ws.writeFile(second, "def test_api(): assert True\n");
+    const replay = async (testSelectors: string[], artifactTargets: string[]) => {
+      const bug = { failure: { identity: { testSelectors, artifactTargets } } } as BugTicket;
+      const result = await runProjectAudit({ ws, sandbox, plan: { language: 'python', phaseId: 'P2', steps: [] } as unknown as Plan,
+        profile: getLanguageProfile('python'), originalCheck: { name: 'tests:high-level-design', bug } });
+      return result.checks[0]?.caseVerdict?.status;
+    };
+    expect(await replay([`${file}::test_fixed`, `${second}::test_api`], [file, second])).toBe('passed');
+    expect(await replay([`${file}::test_other`], [file])).toBe('recurring');
+    expect(await replay([`${file}::test_removed`], [file])).toBe('unverified');
+    expect(await replay([`${file}::test_skipped`], [file])).toBe('unverified');
+    expect(await replay([], [second])).toBe('passed');
+    expect(await replay([], [file, second])).toBe('unverified');
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
 
 it.skipIf(!pytestPython)('records an executed pytest test and keeps an all-skipped exit zero as scope only', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xcompiler-pytest-receipt-'));

@@ -18,8 +18,13 @@ import {
   type ScenarioRepairTarget,
   type ScenarioArtifactSnapshot,
 } from '../../domain/quality/delivery_gate.js';
-import { prepareInspectionFiles } from './inspection_files.js';
+import { testSelectorPath } from '../../domain/tickets/failure_identity.js';
+import { resolveWorkspacePath } from '../../tools/path_guard.js';
+import { isProjectFileArgument, prepareInspectionFiles } from './inspection_files.js';
 import { testAssetOwnerPhase, type TestAssetOwnerStep } from '../../domain/quality/test_assets.js';
+
+import { docCheckName, phaseBugTestVerdict } from './phase_bug_check.js';
+import type { BugTicket } from '../../domain/tickets/ticket.js';
 
 type InspectionReceipt = NonNullable<DeliveryGateScene['inspections']>[number];
 
@@ -29,6 +34,8 @@ export interface ProjectAuditCheck {
   ok: boolean;
   summary: string;
   detail?: string;
+  /** Positive or incomplete verdict for a replay of the frozen owner test scope. */
+  caseVerdict?: ReturnType<typeof phaseBugTestVerdict>;
   /** Structured PM-routing input when this check fails. */
   finding?: DeliveryGateFinding;
   /** Captured real-user execution scene for audit and later PM intake. */
@@ -74,6 +81,7 @@ export async function runProjectAudit(opts: {
   plan: Plan;
   profile: LanguageProfile;
   earlierTestOwners?: readonly TestAssetOwnerStep[];
+  originalCheck?: { name: string; bug: BugTicket };
   scenarios?: readonly DeliveryGateScenario[];
   requirePassingScenarioInspections?: boolean;
   runLiveScenario?: <T>(operation: () => Promise<T>) => Promise<T>;
@@ -101,6 +109,7 @@ async function runQualityAudit(opts: {
   profile: LanguageProfile;
   /** The Steps of earlier Phases, whose regression tests this Phase's Steps inherit by level. */
   earlierTestOwners?: readonly TestAssetOwnerStep[];
+  originalCheck?: { name: string; bug: BugTicket };
   scope: 'project' | 'iteration';
   iterationId?: string;
   scenarios?: readonly DeliveryGateScenario[];
@@ -112,20 +121,26 @@ async function runQualityAudit(opts: {
 }): Promise<ProjectAuditResult> {
   const checks: ProjectAuditCheck[] = [];
 
+  const only = opts.originalCheck;
+  const includes = (name: string) => !only || only.name === name;
   checks.push(
     ...await checkDocumentationBundle(
       opts.ws,
       opts.plan.projectType ?? 'application',
       // The Phase being delivered owns its delivery documents. Checking the root copies passed every later
       // Phase on what the first one had written.
-      opts.scope === 'iteration' ? opts.iterationId : opts.plan.phaseId,
+      opts.scope === 'iteration' ? opts.iterationId : opts.plan.phaseId, includes,
     ),
   );
-  checks.push(await checkTestFiles(opts.ws));
-  checks.push(...await runTestAudit(opts.sandbox, opts.plan, opts.profile, opts.earlierTestOwners ?? []));
-  checks.push(await runEntrypointAudit(opts.ws, opts.sandbox, opts.profile));
+  if (includes('test-files')) checks.push(await checkTestFiles(opts.ws));
+  if (only?.name.startsWith('tests:') && opts.profile.id === 'python') {
+    checks.push(await replayOwnerTests(opts.ws, opts.sandbox, only));
+  } else if (includes('tests')) {
+    checks.push(...await runTestAudit(opts.sandbox, opts.plan, opts.profile, opts.earlierTestOwners ?? []));
+  }
+  if (includes('entrypoint')) checks.push(await runEntrypointAudit(opts.ws, opts.sandbox, opts.profile));
 
-  const scenarios = opts.scenarios ?? [];
+  const scenarios = (opts.scenarios ?? []).filter(scenario => includes(`scenario:${scenario.name}`));
   if (scenarios.length > 0 && !opts.judgeScenarioOutcome) {
     throw new Error('Phase delivery scenarios require an LLM outcome judge');
   }
@@ -147,25 +162,45 @@ async function runQualityAudit(opts: {
     checks.push(await (opts.runLiveScenario ? opts.runLiveScenario(operation) : operation()));
   }
 
-  if (opts.plan.language === 'typescript') {
-    checks.push(...await runTypeScriptAudit(opts.ws, opts.sandbox));
+  if (opts.plan.language === 'typescript' && (!only || ['build', 'package-json', 'lint'].includes(only.name))) {
+    checks.push(...await runTypeScriptAudit(opts.ws, opts.sandbox, only?.name));
   }
 
+  if (only && !checks.some(check => check.name === only.name)) {
+    checks.push({ name: only.name, severity: 'error', ok: false, summary: 'Original check did not run on this candidate' });
+  }
   const warnings = checks.filter((check) => check.severity === 'warn' && !check.ok).length;
   const errors = checks.filter((check) => check.severity === 'error' && !check.ok).length;
   return { ok: errors === 0, warnings, errors, checks, scope: opts.scope, iterationId: opts.iterationId };
 }
 
+async function replayOwnerTests(ws: Workspace, sandbox: Sandbox, scope: { name: string; bug: BugTicket }): Promise<ProjectAuditCheck> {
+  const { testSelectors, artifactTargets } = scope.bug.failure.identity;
+  const files = testSelectors.length ? testSelectors.map(testSelectorPath) : artifactTargets.filter(file => file.endsWith('.py'));
+  const args = [...new Set(files)];
+  for (const file of args) {
+    const confined = isProjectFileArgument(file) && await resolveWorkspacePath(ws, file, 'Phase Bug replay', { mustExist: true });
+    if (!confined || !confined.ok || confined.rel !== file || !file.endsWith('.py')) {
+      return { name: scope.name, severity: 'error', ok: false, summary: `Original test file unavailable: ${file}` };
+    }
+  }
+  if (!args.length) return { name: scope.name, severity: 'error', ok: false, summary: 'Missing original test scope' };
+  const result = await sandbox.runTests(['--', ...args], { timeoutMs: 120_000, capturePytestCases: true });
+  const verdict = phaseBugTestVerdict(scope.bug, result);
+  return { name: scope.name, ok: verdict.status === 'passed', severity: 'error', summary: verdict.status,
+    detail: [...verdict.evidence, tailText(result.stderr || result.stdout)].join('\n'), caseVerdict: verdict };
+}
+
 async function checkDocumentationBundle(
   ws: Workspace,
   projectType: ProjectType,
-  iterationId?: string,
+  iterationId: string | undefined, includes: (name: string) => boolean,
 ): Promise<ProjectAuditCheck[]> {
   const docs = iterationId
     ? deliveryDocsForIteration(projectType, iterationId)
     : deliveryDocsForProjectType(projectType);
   const checks: ProjectAuditCheck[] = [];
-  for (const doc of docs) {
+  for (const doc of docs.filter(file => includes(docCheckName(file)))) {
     const exists = await ws.exists(doc);
     checks.push({
       name: docCheckName(doc),
@@ -186,14 +221,6 @@ async function checkDocumentationBundle(
     });
   }
   return checks;
-}
-
-function docCheckName(pathName: string): string {
-  if (pathName === 'README.md') return 'readme';
-  if (pathName === 'docs/quickstart.md') return 'quickstart';
-  if (pathName === 'docs/api-guide.md') return 'api-guide';
-  if (pathName === 'docs/08-functional-test.md') return 'functional-test-doc';
-  return `doc:${pathName}`;
 }
 
 async function checkTestFiles(ws: Workspace): Promise<ProjectAuditCheck> {
@@ -275,6 +302,7 @@ async function runTestAudit(
       finding: {
         category: 'product-defect',
         code: `delivery_check_failed:${name}`,
+        testSelectors: owned.map(failing => failing.id),
         summary: `${owned.length} of ${summary.cases.length} failing delivery tests belong to ${target}; the gate has not ` +
           'classified them. Update each assertion an accepted contract change made stale; report every other failure ' +
           'as a product-defect finding for its owner, naming its case ids. One defect can fail cases owned elsewhere too.',
@@ -682,7 +710,7 @@ function renderSceneEvidence(scene: DeliveryGateScene): string[] {
   ];
 }
 
-async function runTypeScriptAudit(ws: Workspace, sandbox: Sandbox): Promise<ProjectAuditCheck[]> {
+async function runTypeScriptAudit(ws: Workspace, sandbox: Sandbox, only?: string): Promise<ProjectAuditCheck[]> {
   const pkg = await readPackageJson(ws);
   if (!pkg) {
     return [{
@@ -701,15 +729,16 @@ async function runTypeScriptAudit(ws: Workspace, sandbox: Sandbox): Promise<Proj
       },
     }];
   }
+  if (only === 'package-json') return [{ name: only, severity: 'info', ok: true, summary: 'package.json loaded' }];
   const scripts =
     pkg.scripts && typeof pkg.scripts === 'object' && !Array.isArray(pkg.scripts)
       ? (pkg.scripts as Record<string, unknown>)
       : {};
   const checks: ProjectAuditCheck[] = [];
-  if (typeof scripts.build === 'string' && scripts.build.trim()) {
+  if (only !== 'lint' && typeof scripts.build === 'string' && scripts.build.trim()) {
     const result = await sandbox.exec('npm', ['run', '--silent', 'build'], { timeoutMs: 120_000 });
     checks.push(toExecCheck('build', result, 'error'));
-  } else {
+  } else if (only !== 'lint') {
     checks.push({
       name: 'build-script',
       severity: 'warn',
@@ -717,10 +746,10 @@ async function runTypeScriptAudit(ws: Workspace, sandbox: Sandbox): Promise<Proj
       summary: t().execute.auditScriptMissing('build'),
     });
   }
-  if (typeof scripts.lint === 'string' && scripts.lint.trim()) {
+  if (only !== 'build' && typeof scripts.lint === 'string' && scripts.lint.trim()) {
     const result = await sandbox.exec('npm', ['run', '--silent', 'lint'], { timeoutMs: 120_000 });
     checks.push(toExecCheck('lint', result, 'warn'));
-  } else {
+  } else if (only !== 'build') {
     checks.push({
       name: 'lint-script',
       severity: 'warn',

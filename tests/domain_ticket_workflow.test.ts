@@ -20,6 +20,7 @@ import { TicketSchema, bindTicketWorkspace, type Ticket } from '../src/domain/ti
 import { ProjectGraphPersistenceService } from '../src/application/planning/project_graph_persistence_service.js';
 import { TicketRegistrationService } from '../src/application/project_management/ticket_registration_service.js';
 import { TicketLifecycleService } from '../src/application/project_management/ticket_lifecycle_service.js';
+import { TicketBlockerService } from '../src/application/project_management/ticket_blocker_service.js';
 import { QualityAssessmentService } from '../src/application/execution/quality_assessment_service.js';
 import type { Step } from '../src/domain/steps/step.js';
 import { DomainObjectRepository } from '../src/infrastructure/repository/domain_object_repository.js';
@@ -307,6 +308,29 @@ describe('TicketWorkflow', () => {
     expect(reviewTicket).toHaveBeenCalledTimes(2);
     const phase = asObject(await repository.read(code.phaseId), 'phase');
     expect(phase.problemReviews[0]?.ticketIds).toEqual([ticket!.id]);
+  });
+
+  it('retains one corrected target selection across restart without losing the original finding', async () => {
+    const { graph, repository } = await setup();
+    const step = graph.steps.find(step => step.type === 'CODE')!;
+    const verdict = { kind: 'problem-confirmation' as const, decision: 'confirmed' as const, ticketType: 'bug' as const,
+      reason: 'Observed implementation defect', evidenceRefs: ['original-finding'], targetStepId: step.id };
+    const reviewer = vi.fn<TicketReviewPort>().mockImplementationOnce(async input => ({ ...verdict, targetStepId: input.payload.subjectId as typeof step.id }))
+      .mockRejectedValueOnce(new Error('interrupted correction')).mockResolvedValue(verdict);
+    const intake = new ProjectManagerIntakeService(repository, { reviewTicket: reviewer });
+    const input = { projectId: graph.project.id, phaseId: step.phaseId, origin: 'phase-delivery-gate' as const, correlationId: createObjectId(),
+      reports: [{ category: 'product-defect' as const, code: 'entrypoint_smoke_failed', target: 'code' as const, summary: 'Entry failed',
+        evidence: ['exit=1'], affectedArtifacts: ['src/'], dependencyPackages: [] }] };
+    await expect(intake.accept(input)).rejects.toThrow('interrupted correction');
+    await repository.load();
+    await intake.resume(step.phaseId);
+    const [first, correction, resumed] = reviewer.mock.calls.map(([call]) => call);
+    expect(correction!.logicalRequestId).not.toBe(first!.logicalRequestId);
+    expect(correction!.payload.targetCorrection?.allowedTargetStepIds).toContain(step.id);
+    expect(correction!.payload.evidence).toEqual(first!.payload.evidence);
+    expect(resumed).toEqual(correction);
+    expect(await intake.accept(input)).toHaveLength(1);
+    expect(reviewer).toHaveBeenCalledTimes(3);
   });
 
   it('retests a PM finding only when its verifier requests evidence and records both review rounds', async () => {
@@ -609,7 +633,7 @@ describe('TicketWorkflow', () => {
     expect(await repository.read(bug.id)).toMatchObject({ state: 'deliver', reporterActorId: originalReporter, verificationRecords: [] });
   });
 
-  it.each(['integration', 'functional'] as const)('orders nested repair propagation through %s before resuming the blocked Step recheck', async target => {
+  it.each(['integration', 'functional'] as const)('replays the original nested Bug before later %s propagation', async target => {
       const f = await prepareRevisedS3ForModuleBug();
       const { repository, phase, registration, workflow, designRequest, code, unit, integration, revision, startNext } = f;
       const repairTarget = target === 'functional' ? f.graph.steps[7]! : integration;
@@ -644,29 +668,22 @@ describe('TicketWorkflow', () => {
       expect(nested.ticket.id).toBe(child.id);
       await controller.completeChangeRequestStep({ work: nested, qualityAssessmentId: await passingAssessment(repository, unit), summary: 'Unit correction', entries: [], commit: 'c'.repeat(40) });
       await controller.resumePropagation(child.id);
+      const downstream = (await workflow.list()).find(t => t.type === 'change-request' &&
+          t.parentChangeRequestId === child.id && t.targetStepId === repairTarget.id)!;
+      expect(downstream).toMatchObject({ sourceTicketIds: [bug.id], deliveries: [] });
       if (target === 'functional') {
-          const intermediate = await startNext(controller);
-          expect(intermediate).toMatchObject({ step: { id: integration.id }, ticket: { changeKind: 'step-recheck' } });
-          await controller.completeChangeRequestStep({ work: intermediate, qualityAssessmentId: await passingAssessment(repository, integration),
-              summary: 'Integration recheck passed', entries: [], commit: revision });
-          await controller.resumePropagation(intermediate.ticket.id);
-          await repository.load();
-          expect(await repository.read(f.module.id)).toMatchObject({ state: 'pending' });
-          await expect(new ProjectController(repository).resume(phase.id)).rejects.toThrow('intermediate Step P1-S007');
-          return;
+          const intermediate = (await workflow.list()).find(t => t.type === 'change-request' &&
+              t.parentChangeRequestId === child.id && t.targetStepId === integration.id)!;
+          expect(intermediate).toMatchObject({ changeKind: 'step-recheck' });
+          expect(downstream.dependencyTicketIds).toContain(intermediate.id);
       }
-      const downstream = (await workflow.list()).find(t => t.type === 'change-request' && t.parentChangeRequestId === child.id && t.targetStepId === integration.id)!;
       await repository.load();
-      expect(await new ProjectController(repository).resume(phase.id)).toMatchObject({ ticket: { id: downstream.id } });
-      const next = await startNext(controller);
-      expect(next.ticket.id).toBe(downstream.id);
-      await controller.completeChangeRequestStep({ work: next, qualityAssessmentId: await passingAssessment(repository, integration),
-          summary: 'Integration correction passes', entries: [], commit: 'c'.repeat(40) });
-      await controller.resumePropagation(next.ticket.id);
+      expect(await new ProjectController(repository).resume(phase.id)).toMatchObject({ ticket: { id: bug.id } });
       const verification = await startNext(controller);
       expect(verification.ticket.id).toBe(bug.id);
       await expect(controller.verifyDeliveredBug({ work: verification, qualityAssessmentId: await passingAssessment(repository, unit),
           testOutcomes: [passedTestOutcome(unit, ['tests/unit/regression.test.ts'])] })).resolves.toBe(true);
+      expect(await repository.read(downstream.id)).toMatchObject({ state: downstream.state, deliveries: [] });
       const resumed = await startNext(controller);
       expect(resumed.ticket.id).toBe(unitCheck.ticket.id);
       await controller.completeChangeRequestStep({ work: resumed, qualityAssessmentId: await passingAssessment(repository, unit),
@@ -1951,21 +1968,22 @@ describe('TicketWorkflow', () => {
       objectType: 'ticket', id: 'story-1', projectId: 'p1', type: 'story',
       state: 'pending', stepId: 'step-design', blockedByTicketIds: ['bug-1'],
     };
+    const bug = {
+      objectType: 'ticket', id: 'bug-1', projectId: 'p1', type: 'bug',
+      state: 'pending', blockedByTicketIds: [],
+      verificationContract: { verificationStepType: 'UNIT_TEST' },
+    };
+    const hopAndSteps = [
+      {
+        objectType: 'ticket', id: 'cr-1', projectId: 'p1', type: 'change-request',
+        state: 'created', targetStepId: 'step-unit', sourceTicketIds: ['bug-1'], blockedByTicketIds: [],
+      },
+      { objectType: 'step', id: 'step-design', projectId: 'p1', state: 'reopened', dependencyStepIds: [] },
+      { objectType: 'step', id: 'step-unit', projectId: 'p1', type: 'UNIT_TEST', state: 'pending', dependencyStepIds: ['step-design'] },
+    ];
     const released: Array<{ id: string; resume: boolean | undefined }> = [];
     const workflow = new TicketWorkflow({
-      list: async () => [
-        story,
-        {
-          objectType: 'ticket', id: 'bug-1', projectId: 'p1', type: 'bug',
-          state: 'pending', blockedByTicketIds: [],
-        },
-        {
-          objectType: 'ticket', id: 'cr-1', projectId: 'p1', type: 'change-request',
-          state: 'created', targetStepId: 'step-unit', sourceTicketIds: ['bug-1'], blockedByTicketIds: [],
-        },
-        { objectType: 'step', id: 'step-design', projectId: 'p1', state: 'reopened', dependencyStepIds: [] },
-        { objectType: 'step', id: 'step-unit', projectId: 'p1', state: 'pending', dependencyStepIds: ['step-design'] },
-      ],
+      list: async () => [story, bug, ...hopAndSteps],
       read: async () => story,
       commit: async () => {},
     } as never);
@@ -1977,6 +1995,18 @@ describe('TicketWorkflow', () => {
     expect(await workflow.releaseCyclicCorrectiveBlockers('p1' as never)).toBe(1);
     expect(released).toEqual([{ id: 'bug-1', resume: false }]);
 
+    const laterHop = new TicketWorkflow({
+      list: async () => [
+        story, { ...bug, verificationContract: { verificationStepType: 'CODE' } }, ...hopAndSteps,
+      ],
+      read: async () => story,
+      commit: async () => {},
+    } as never);
+    const releaseLaterHop = vi.fn();
+    (laterHop as unknown as { blockers: { releaseFrom: unknown } }).blockers = { releaseFrom: releaseLaterHop };
+    expect(await laterHop.releaseCyclicCorrectiveBlockers('p1' as never)).toBe(0);
+    expect(releaseLaterHop).not.toHaveBeenCalled();
+
     // Edge recovery itself consumes no actor capacity. Even with no current headroom, the Ticket
     // stays pending and the scheduler can choose the prerequisite work before resuming this one.
     const parked = { ...story, activeAssignmentId: 'asg-1' };
@@ -1984,16 +2014,8 @@ describe('TicketWorkflow', () => {
     const bounded = new TicketWorkflow({
       list: async () => [
         parked,
-        {
-          objectType: 'ticket', id: 'bug-1', projectId: 'p1', type: 'bug',
-          state: 'pending', blockedByTicketIds: [],
-        },
-        {
-          objectType: 'ticket', id: 'cr-1', projectId: 'p1', type: 'change-request',
-          state: 'created', targetStepId: 'step-unit', sourceTicketIds: ['bug-1'], blockedByTicketIds: [],
-        },
-        { objectType: 'step', id: 'step-design', projectId: 'p1', state: 'reopened', dependencyStepIds: [] },
-        { objectType: 'step', id: 'step-unit', projectId: 'p1', state: 'pending', dependencyStepIds: ['step-design'] },
+        bug,
+        ...hopAndSteps,
         {
           objectType: 'ticket-assignment', id: 'asg-1', projectId: 'p1',
           assigneeActorId: 'actor-1', capacityConsumed: true,
@@ -3167,10 +3189,20 @@ describe('Change Request hop merging', () => {
     expect(asTicket(await repository.read(second.id), 'bug').state).toBe('closed');
   });
 
-  it('requires fresh reporter verification after downstream impact work finishes', async () => {
+  it('resumes an S6 Bug with fresh reporter proof while its S8 propagation remains open', async () => {
     const { graph, repository, workflow, registration } = await setup();
+    const phase = graph.phases[0]!;
     const integration = graph.steps.find((step) => step.type === 'INTEGRATION_TEST')!;
     const functional = graph.steps.find((step) => step.type === 'FUNCTIONAL_TEST')!;
+    const testFile = 'tests/integration/adapter.test.ts';
+    const selector = `${testFile}::returns source`;
+    const baseline = new ProjectController(repository);
+    for (let index = 0; index < 5; index += 1) {
+      const scheduled = (await baseline.next(phase.id))!;
+      const assigned = await registration.routeAndAssign(scheduled.ticket.id);
+      const work = await baseline.start({ ...scheduled, ticket: assigned.ticket });
+      await baseline.deliverNormal(work, await passingAssessment(repository, work.step));
+    }
     const bug = await bugOn(
       repository,
       workflow,
@@ -3178,50 +3210,143 @@ describe('Change Request hop merging', () => {
       graph,
       'The adapter source contract failed.',
       'adapter_source_contract_failed',
-      ['tests/integration/adapter.test.ts::returns source'],
+      [selector],
     );
     await expect(workflow.recordBugVerification(
-      bug.id, integration, [passedTestOutcome(integration, ['tests/integration/adapter.test.ts'])],
+      bug.id, integration, [passedTestOutcome(integration, [selector])],
       await passingAssessment(repository, integration),
     )).rejects.toThrow('Only the original verification reporter');
     const staleAssessmentId = await passingAssessment(repository, integration);
-    const request = await workflow.openChangeRequest({
-      ...hopFor(graph, 'FUNCTIONAL_TEST'),
+    const prerequisite = await workflow.openChangeRequest({
+      ...hopFor(graph, 'INTEGRATION_TEST'),
       sourceTicketIds: [bug.id],
       contractDelta: {
-        summary: 'Confirm the repaired adapter contract at functional acceptance.',
+        summary: 'Apply the repaired adapter contract at integration.',
         before: ['source may be absent'],
         after: ['source is required'],
         affectedArtifacts: ['src/adapter.ts'],
       },
     });
-    await registration.routeAndAssign(request.id);
-    await workflow.setSolution(request.id, {
-      status: 'verified',
-      approach: 'Apply the accepted adapter delta to functional acceptance.',
-      rationale: 'Downstream impact remains after the original integration failure is disproved.',
-      changes: ['tests/functional/acceptance.test.ts'],
-      verification: ['functional gate passed'],
-      updatedAt: new Date().toISOString(),
+    const reviewTicket: TicketReviewPort = async (input) => input.payload.subjectId === prerequisite.id
+      ? {
+        kind: 'ticket-propagation',
+        reason: 'Functional acceptance reads the repaired adapter output.',
+        evidenceRefs: [prerequisite.id],
+        propagation: {
+          targetStepId: functional.id, summary: 'Recheck functional acceptance against the repaired adapter.',
+          affectedArtifacts: functional.outputs, implementationPlan: ['Apply the adapter contract'],
+          verificationGate: ['Functional gate passes'],
+        },
+      }
+      : noFurtherPropagation(input);
+    const controller = new ProjectController(repository, { reviewTicket });
+    const assigned = await registration.routeAndAssign(prerequisite.id);
+    const prerequisiteWork = await controller.start({ phase, step: integration, ticket: assigned.ticket });
+    const prerequisiteAssessmentId = await passingAssessment(repository, integration);
+    await controller.completeChangeRequestStep({
+      work: prerequisiteWork, qualityAssessmentId: prerequisiteAssessmentId,
+      summary: 'Verified the integration correction', entries: [], commit: 'a'.repeat(40),
     });
-    await workflow.recordChange({
-      ticketId: request.id,
-      stepId: functional.id,
-      summary: 'Verified downstream functional impact.',
-      entries: [{ path: 'tests/functional/acceptance.test.ts', operation: 'update' }],
-      verificationAssessmentId: await passingAssessment(repository, functional),
+    expect(await repository.read(bug.id)).toMatchObject({
+      state: 'pending', pendingReason: 'change-request', verificationRecords: [],
     });
 
-    await acceptRecordedChange(repository, request.id);
-    expect(asTicket(await repository.read(bug.id), 'bug')).toMatchObject({ state: 'deliver', verificationRecords: [] });
-    const routed = await registration.routeAndAssign(bug.id);
-    await expect(workflow.recordBugVerification(bug.id, integration, [passedTestOutcome(integration, ['tests/integration/adapter.test.ts'])], staleAssessmentId)).rejects.toThrow('predates the accepted repair');
-    expect(await new CorrectiveWorkflowService(repository).verifyDeliveredBug({
-      work: { phase: graph.phases[0]!, step: integration, ticket: routed.ticket },
-      qualityAssessmentId: await passingAssessment(repository, integration),
-      testOutcomes: [passedTestOutcome(integration, ['tests/integration/adapter.test.ts'])],
-    })).toBe(true);
-    expect(asTicket(await repository.read(bug.id), 'bug').verificationRecords).toHaveLength(1);
+    const interruption = new Error('Interrupted after S6 propagation review was saved');
+    const close = TicketWorkflow.prototype.closeVerified;
+    const hook = vi.spyOn(TicketWorkflow.prototype, 'closeVerified').mockImplementation(async function (this: TicketWorkflow, ...args) {
+      if (args[0] === prerequisite.id) throw interruption;
+      return close.apply(this, args);
+    });
+    try { await expect(controller.resumePropagation(prerequisite.id)).rejects.toBe(interruption); } finally { hook.mockRestore(); }
+    const downstream = (await workflow.list()).find(ticket => ticket.type === 'change-request' &&
+      ticket.parentChangeRequestId === prerequisite.id && ticket.targetStepId === functional.id)!;
+    expect(downstream).toMatchObject({ sourceTicketIds: [bug.id], deliveries: [] });
+    expect(['closed', 'cancelled']).not.toContain(downstream.state);
+    const blockers = new TicketBlockerService(repository);
+    await repository.commit(await blockers.prepare(await workflow.storyForStep(integration.id), bug.id, 'defect'));
+    await repository.commit(await blockers.prepare(await workflow.storyForStep(integration.id), downstream.id, 'defect'));
+    await repository.load();
+    expect(await repository.read(prerequisite.id)).toMatchObject({
+      state: 'closed', propagationReview: { completedAt: expect.any(String) },
+    });
+    expect(await repository.read(bug.id)).toMatchObject({ state: 'pending', pendingReason: 'change-request' });
+    expect((await workflow.storyForStep(integration.id)).blockedByTicketIds).toEqual([bug.id, downstream.id]);
+
+    const resumed = new ProjectController(repository, { reviewTicket });
+    await resumed.reconcileClosedCorrectiveTickets(graph.project.id);
+    expect(await repository.read(bug.id)).toMatchObject({ state: 'deliver', verificationRecords: [] });
+    expect((await workflow.storyForStep(integration.id)).blockedByTicketIds).toEqual([bug.id]);
+    const scheduled = (await resumed.next(phase.id))!;
+    expect(scheduled).toMatchObject({ step: { id: integration.id }, ticket: { id: bug.id } });
+    const reporter = await registration.routeAndAssign(bug.id);
+    expect(reporter.assignment.assigneeActorId).toBe(bug.reporterActorId);
+    const verification = await resumed.start({ ...scheduled, ticket: reporter.ticket });
+    const originalTest = {
+      ...passedTestOutcome(integration, [testFile]), caseEvidenceRequested: true, passedCaseSelectors: [selector],
+    };
+    await expect(workflow.recordBugVerification(bug.id, integration, [originalTest], staleAssessmentId))
+      .rejects.toThrow('predates the accepted repair');
+    const freshAssessmentId = await passingAssessment(repository, integration);
+    await expect(resumed.verifyDeliveredBug({
+      work: verification, qualityAssessmentId: freshAssessmentId,
+      testOutcomes: [{ ...originalTest, passedCaseSelectors: [`${testFile}::returns fallback`] }],
+    })).resolves.toBe(false);
+    await expect(resumed.verifyDeliveredBug({
+      work: verification, qualityAssessmentId: freshAssessmentId, testOutcomes: [originalTest],
+    })).resolves.toBe(true);
+    const verifiedBug = asTicket(await repository.read(bug.id), 'bug');
+    expect(verifiedBug).toMatchObject({
+      state: 'closed',
+      verificationRecords: [{
+        reporterActorId: bug.reporterActorId, verificationStepId: integration.id, qualityAssessmentId: freshAssessmentId,
+        acceptedChangeRequestIds: [prerequisite.id], executedTestSelectors: [selector],
+      }],
+    });
+    expect((await workflow.storyForStep(integration.id)).blockedByTicketIds).toEqual([]);
+    const openDownstream = asTicket(await repository.read(downstream.id), 'change-request');
+    expect(openDownstream).toMatchObject({ sourceTicketIds: [bug.id], applications: [], deliveries: [] });
+    expect(['closed', 'cancelled']).not.toContain(openDownstream.state);
+
+    const downstreamOwner = await registration.routeAndAssign(downstream.id);
+    const downstreamWork = await resumed.start({ phase, step: functional, ticket: downstreamOwner.ticket });
+    await expect(resumed.completeChangeRequestStep({
+      work: downstreamWork, qualityAssessmentId: freshAssessmentId,
+      summary: 'A different Step passed', entries: [],
+    })).rejects.toThrow(`does not assess Step ${functional.name}`);
+    const functionalAssessmentId = await passingAssessment(repository, functional);
+    await resumed.completeChangeRequestStep({
+      work: downstreamWork, qualityAssessmentId: functionalAssessmentId,
+      summary: 'Verified functional impact', entries: [], commit: 'b'.repeat(40),
+    });
+    expect(await repository.read(downstream.id)).toMatchObject({
+      state: 'closed', sourceTicketIds: [bug.id],
+      deliveries: [{ stepId: functional.id, assessmentId: functionalAssessmentId }],
+    });
+    expect(asTicket(await repository.read(bug.id), 'bug').verificationRecords).toEqual(verifiedBug.verificationRecords);
+  });
+
+  it.each(['new', 'retained'] as const)('releases a %s Bug whose only linked CR targets a later Step', async state => {
+    const { graph, repository, registration, workflow } = await setup();
+    const bug = await bugOn(repository, workflow, registration, graph, 'Adapter source is absent.', 'adapter_source_absent');
+    const downstream = await workflow.openChangeRequest({
+      ...hopFor(graph, 'FUNCTIONAL_TEST'),
+      sourceTicketIds: [bug.id],
+      contractDelta: {
+        summary: 'Update functional acceptance against the repaired adapter.',
+        before: ['source may be absent'], after: ['source is required'], affectedArtifacts: ['tests/functional/acceptance.test.ts'],
+      },
+    });
+    const delivered = asTicket(await repository.read(bug.id), 'bug');
+    if (state === 'retained') {
+      await new TicketLifecycleService(repository).transition(delivered, 'pending', { pendingReason: 'change-request' });
+      await repository.load();
+      expect(await repository.read(bug.id)).toMatchObject({ state: 'pending', pendingReason: 'change-request' });
+      await new ProjectController(repository).reconcileClosedCorrectiveTickets(graph.project.id);
+    }
+    expect(await repository.read(bug.id)).toMatchObject({
+      state: 'deliver', changeRequestTicketIds: [downstream.id], verificationRecords: [],
+    });
+    expect(await repository.read(downstream.id)).toMatchObject({ state: downstream.state, sourceTicketIds: [bug.id], deliveries: [] });
   });
 
   it.each(['same', 'independent', 'both', 'unobserved', 'skipped original', 'narrow file', 'unobserved legacy'] as const)(

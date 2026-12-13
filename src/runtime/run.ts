@@ -36,7 +36,8 @@ import {
 import { captureDeliveryScenario, runProjectAudit } from '../application/delivery/project_audit.js';
 import { earlierPhaseTestOwners } from '../application/execution/earlier_phase_test_owners.js';
 import { createObjectId, type ObjectId } from '../domain/identity/object_id.js';
-import { testSelectorPath } from '../domain/tickets/failure_identity.js';
+import { phaseBugCheckName, matchesPhaseBugFinding } from '../application/delivery/phase_bug_check.js';
+import { failureIdentityKey, testSelectorPath } from '../domain/tickets/failure_identity.js';
 import { PhaseGateCorrectionService, verifyPhaseGateComparison } from '../application/project_management/phase_gate_correction_service.js';
 import {
   failedInspectorSourcePaths, failedPhaseFindingScene, PhaseGateCandidateSchema, PhaseGateCorrectionRequestSchema, phaseGateDigest,
@@ -1021,11 +1022,14 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
         intent: plan.intent,
       });
     },
-    finalGate: async () => {
+    finalGate: async originalBug => {
       const current = await domainRepository.read(domainPhase.id);
       if (current.objectType !== 'phase') throw new Error('Delivery requires a canonical Phase');
       const phaseGate = resolvePhaseDeliveryGate(current);
       const gateCandidate = await repositoryGit.head();
+      const checkName = originalBug && phaseBugCheckName(originalBug);
+      if (originalBug && !checkName) return gateStop({ code: 'gate_unjudged', detail: `Unknown original check for ${originalBug.name}: ${originalBug.failure.code}` });
+      const scenarios = phaseGate.scenarios.filter(scenario => !originalBug || checkName === `scenario:${scenario.name}`);
       if (requestPermission) {
         const decision = await requestPermission({
           operationType: 'test_command',
@@ -1037,7 +1041,7 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
           denyBehavior: t().permissionRequest.projectAudit.denyBehavior,
         });
         if (!decision.approved) return gateStop({ code: 'gate_audit_permission_denied' });
-        if (phaseGate.scenarios.some((scenario) => scenario.environment === 'live')) {
+        if (scenarios.some((scenario) => scenario.environment === 'live')) {
           const networkDecision = await requestPermission({
             operationType: 'network_access',
             target: `${domainPhase.name} live delivery scenarios`,
@@ -1072,6 +1076,9 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
       // scenario outputs above all — can be set aside instead of blocking every merge after it.
       const gateEvaluatedAt = new Date().toISOString();
       const changedBeforeGate = new Set((await workingChanges(git.raw())).map((change) => change.path));
+      if (originalBug && (!PhaseGateCandidateSchema.safeParse(gateCandidate).success || changedBeforeGate.size)) {
+        return gateStop({ code: 'gate_unjudged', detail: `Original check for ${originalBug.name} requires a clean candidate` });
+      }
       const setAsideGateOutputs = async () => {
         const left = (await workingChanges(git.raw())).filter((change) => !changedBeforeGate.has(change.path));
         if (left.length === 0) return undefined;
@@ -1105,7 +1112,8 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
         plan,
         profile,
         earlierTestOwners: await earlierPhaseTestOwners(domainRepository, domainPhase.id),
-        scenarios: phaseGate.scenarios,
+        scenarios,
+        originalCheck: originalBug && checkName ? { name: checkName, bug: originalBug } : undefined,
         requirePassingScenarioInspections: !!current.deliveryGateCorrections?.length,
         runLiveScenario: (operation) => recordReplay.runWithMode('off', operation),
         snapshotArtifacts,
@@ -1147,8 +1155,24 @@ export async function runExecute(opts: ExecuteOptions): Promise<ExecuteResult> {
         });
         return gateStop({ code: 'gate_unjudged', detail: error instanceof Error ? error.message : String(error) });
       }
-      finalProjectAudit = auditResult;
       const setAside = await setAsideGateOutputs();
+      if (originalBug && checkName) {
+        const observed = auditResult.checks.find(check => check.name === checkName);
+        const currentCandidate = await repositoryGit.head() === gateCandidate && (await workingChanges(git.raw())).length === 0;
+        if (!currentCandidate) return gateStop({ code: 'gate_unjudged', detail: `Original check for ${originalBug.name} requires a clean, stable candidate` });
+        const status = observed?.caseVerdict?.status ?? (observed?.ok ? 'passed' :
+          observed?.finding && matchesPhaseBugFinding(originalBug, observed.finding) ? 'recurring' : 'unverified');
+        const detail = redactCredentialText([originalBug.name, checkName, observed?.summary ?? 'Original check was not executed', observed?.detail].filter(Boolean).join('\n'));
+        const execution: PhaseGateExecution = { gateDigest: phaseGateDigest(phaseGate), candidateRevision: gateCandidate,
+          originalCheck: { ticketId: originalBug.id, failureIdentityKey: failureIdentityKey(originalBug.failure.identity), name: checkName, status },
+          scenes: observed?.scene ? [redactPhaseGateScene(observed.scene)] : [], scenarioFindings: [] };
+        await audit.event('phase.delivery_gate', `${originalBug.name} original check: ${status}`, {
+          messageId: 'domain.original_phase_check_evaluated', projectId: domainProject.id, phaseId: current.id, ticketId: originalBug.id, execution, detail,
+        });
+        return { ok: status === 'passed', execution, evidence: [detail], reason: detail,
+          ...(status === 'unverified' ? gateStop({ code: 'gate_unjudged', detail }) : {}) };
+      }
+      finalProjectAudit = auditResult;
       await audit.event('phase.delivery_gate', `${domainPhase.name} delivery gate evaluated`, {
         messageId: 'domain.phase_delivery_gate_evaluated',
         projectId: domainProject.id,

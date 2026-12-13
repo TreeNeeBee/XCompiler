@@ -37,7 +37,7 @@ import { AttemptResultProcessor } from './attempt_result_processor.js';
 import { ProjectProgressGuard } from './progress_guard.js';
 import { isCancellationError } from '../../util/cancellation.js';
 import type { DeliveryGateFinding } from '../../domain/quality/delivery_gate.js';
-import type { TicketWorkspaceBinding } from '../../domain/tickets/ticket.js';
+import { failureIdentityKey, type BugTicket, type TicketWorkspaceBinding } from '../../domain/tickets/ticket.js';
 import { QualityAssessmentService } from '../execution/quality_assessment_service.js';
 import { workFor } from '../../domain/workflow/work.js';
 import { isUnchangedRepairRecurrence } from './ticket_workflow.js';
@@ -86,7 +86,7 @@ export interface ProjectOrchestratorOptions extends Omit<AttemptRunnerOptions, '
     synchronizeVerifiedBugResolutions?(projectId: ObjectId): Promise<void>;
     recordVerifiedBugResolution?(ticketId: ObjectId): Promise<void>;
   };
-  finalGate?: () => Promise<{
+  finalGate?: (originalBug?: BugTicket) => Promise<{
     ok: boolean;
     reason?: string;
     failureLog?: string;
@@ -184,17 +184,17 @@ export class ProjectOrchestrator {
       replayRejection: options.replayRejection,
       replayBugGate: async bug => {
         if (!this.options.finalGate) throw new Error('Original Phase gate replay is not configured');
-        const gate = await this.options.finalGate();
-        const assessment = await this.quality.assessPhase({ phase: await this.requirePhase(bug.phaseId), passed: gate.ok,
+        const gate = await this.options.finalGate(bug);
+        const check = gate.execution?.originalCheck;
+        if (check && (check.ticketId !== bug.id || check.failureIdentityKey !== failureIdentityKey(bug.failure.identity))) {
+          throw new Error('Original Phase check evaluated a different Bug');
+        }
+        const passed = gate.ok && check?.status === 'passed';
+        const assessment = await this.quality.assessPhase({ phase: await this.requirePhase(bug.phaseId), passed,
           evidence: gate.evidence ?? [gate.reason ?? 'Original Phase gate replay'], findings: gate.findings ?? [],
           phaseGateExecution: gate.execution });
-        const unrelated = (gate.findings ?? []).filter(finding => finding.code !== bug.failure.code || finding.target !== bug.failure.details?.findingTarget);
-        const blockers = !gate.ok && unrelated.length > 0 ? await this.scheduler.intakeProblems({
-          projectId: bug.projectId, phaseId: bug.phaseId, origin: 'phase-delivery-gate', reports: unrelated,
-          correlationId: bug.source.correlationId, phaseGateAssessmentId: assessment.id,
-          candidateIdentity: gate.execution?.candidateRevision ?? (await this.options.canonicalRevisionState?.())?.head ?? assessment.id,
-        }) : [];
-        return { passed: gate.ok, assessmentId: assessment.id, findings: gate.findings ?? [], reason: gate.reason, stop: gate.stop, blockingTicketIds: blockers.map(ticket => ticket.id) };
+        const recurring = check?.status === 'recurring';
+        return { passed: assessment.passed, recurring, assessmentId: assessment.id, reason: gate.reason, stop: gate.stop };
       },
       retestProblem: async (report, phaseId) => {
         if (report.origin === 'change-request-contradiction') {
@@ -599,6 +599,7 @@ export class ProjectOrchestrator {
         released: unparked,
       });
     }
+    await this.tickets.recoverGateWaits(phase.id);
     await this.scheduler.reconcileClosedCorrectiveTickets(phase.projectId);
     while (await this.scheduler.restoreMissingStageRechecks(phase.id, true)) {
       this.throwIfAborted();
@@ -734,6 +735,8 @@ export class ProjectOrchestrator {
         } catch (error) {
           return this.failure(phase.id, steps.length, executed, undefined, (error as Error).message);
         }
+        const waits = await this.scheduler.phaseDeliveryWaits(phase.id);
+        if (waits.length) return this.failure(phase.id, steps.length, executed, undefined, { code: 'phase_work_blocked', waits });
         const gate = this.options.finalGate
           ? await this.options.finalGate()
           : { ok: true, evidence: ['All Step and corrective Ticket gates are closed.'] };
